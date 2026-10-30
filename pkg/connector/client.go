@@ -78,6 +78,7 @@ func (wa *WhatsAppConnector) LoadUserLogin(ctx context.Context, login *bridgev2.
 	if w.Device != nil {
 		log := w.UserLogin.Log.With().Str("component", "whatsmeow").Logger()
 		w.Client = whatsmeow.NewClient(w.Device, waLog.Zerolog(log))
+		wa.attachCalls(w) // wa-rtc-bridge
 		w.Client.AddEventHandlerWithSuccessStatus(w.handleWAEvent)
 		w.Client.SynchronousAck = true
 		w.Client.EnableDecryptedEventBuffer = wa.Bridge.Config.PortalEventBuffer == 0
@@ -396,6 +397,7 @@ func (wa *WhatsAppClient) callStopLoops() {
 }
 
 func (wa *WhatsAppClient) Disconnect() {
+	wa.Main.calls.Detach(wa) // wa-rtc-bridge
 	wa.callStopLoops()
 	if cli := wa.Client; cli != nil {
 		cli.Disconnect()
@@ -403,6 +405,7 @@ func (wa *WhatsAppClient) Disconnect() {
 }
 
 func (wa *WhatsAppClient) LogoutRemote(ctx context.Context) {
+	wa.Main.calls.Detach(wa) // wa-rtc-bridge
 	if cli := wa.Client; cli != nil {
 		err := cli.Logout(ctx)
 		if err != nil {

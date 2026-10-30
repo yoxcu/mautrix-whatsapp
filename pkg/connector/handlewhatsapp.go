@@ -615,7 +615,7 @@ func (wa *WhatsAppClient) handleWALogout(ctx context.Context, reason events.Conn
 const callEventMaxAge = 15 * time.Minute
 
 func (wa *WhatsAppClient) handleWACallStart(ctx context.Context, group, sender, senderAlt types.JID, id, callType string, ts time.Time) bool {
-	if !wa.Main.Config.CallStartNotices || time.Since(ts) > callEventMaxAge {
+	if !wa.Main.Config.CallStartNotices || time.Since(ts) > callEventMaxAge || wa.Main.calls.Bridged(id) { // wa-rtc-bridge
 		return true
 	}
 	if sender.Server == types.DefaultUserServer && senderAlt.IsEmpty() {
@@ -645,7 +645,7 @@ func (wa *WhatsAppClient) handleWACallStart(ctx context.Context, group, sender, 
 		},
 		Data:               callType,
 		ID:                 waid.MakeFakeMessageID(chat, sender, "call-"+id),
-		ConvertMessageFunc: convertCallStart,
+		ConvertMessageFunc: wa.Main.callStartConverter(ts), // wa-rtc-bridge
 	}).Success
 }
 

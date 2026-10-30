@@ -196,6 +196,7 @@ func (wa *WhatsAppClient) wrapDMInfo(ctx context.Context, jid types.JID) *bridge
 		},
 		ExcludeChangesFromTimeline: true,
 	}
+	wa.Main.calls.PowerLevels(info.Members.PowerLevels.Events) // wa-rtc-bridge
 	var err error
 	info.UserBlocked, err = wa.isUserBlocked(ctx, jid)
 	if err != nil {

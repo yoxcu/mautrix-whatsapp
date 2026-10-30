@@ -63,6 +63,7 @@ type WhatsAppConnector struct {
 	stopMediaEditCacheLoop atomic.Pointer[context.CancelFunc]
 
 	unmigratedDMs *exsync.Set[networkid.PortalKey]
+	calls         *callHub // wa-rtc-bridge
 }
 
 func init() {
@@ -139,6 +140,7 @@ func (wa *WhatsAppConnector) Init(bridge *bridgev2.Bridge) {
 	if ok {
 		store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_PlatformType(platformID).Enum()
 	}
+	wa.initCalls() // wa-rtc-bridge
 }
 
 func (wa *WhatsAppConnector) Start(ctx context.Context) error {
