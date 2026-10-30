@@ -1,0 +1,379 @@
+package bridge
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/rs/zerolog"
+	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
+
+	"wa-rtc-bridge/pkg/lk"
+	"wa-rtc-bridge/pkg/logid"
+	"wa-rtc-bridge/pkg/matrix/rtc"
+	"wa-rtc-bridge/pkg/media"
+)
+
+const (
+	// sfuTimeout bounds the lk-jwt exchange; Matrix requests keep mautrix's own timeout.
+	sfuTimeout = 15 * time.Second
+	// leaveTimeout bounds the Matrix requests of a teardown; if they fail, the delayed
+	// leave removes us within rtc.DelayedLeave anyway.
+	leaveTimeout = 10 * time.Second
+
+	// Per-participant ring sizes (wa.DefaultRing's, which this package cannot import):
+	// they absorb LiveKit's 20 ms frames on one side and meowcaller's 60 ms pulls on the
+	// other, plus jitter.
+	participantPrefill = 100 * time.Millisecond
+	participantMax     = 300 * time.Millisecond
+)
+
+// MatrixRoom is the call room (standalone: the bot in the configured room; M5: the
+// contact's ghost in the portal).
+type MatrixRoom interface {
+	Notice(ctx context.Context, text string) error
+	JoinCall(ctx context.Context) (MatrixCall, error)
+}
+
+// MatrixCall is the room's MatrixRTC call joined by our identity.
+type MatrixCall interface {
+	Leg
+	Self() id.UserID // our user, to tell our own events apart
+	// IsService reports whether user is one of the room's service members at JoinCall
+	// (io.element.functional_members, e.g. the bridge bot): like Self, never a human in
+	// the call.
+	IsService(user id.UserID) bool
+	// ConnectMedia joins the media (LiveKit) and publishes what Play sets. JoinCall stops
+	// at the membership, so the room can be rung while this takes its seconds. On an
+	// error Hangup undoes what was done.
+	ConnectMedia(ctx context.Context) error
+	// Ring rings the room's other members for lifetime and returns the notification's
+	// event ID ("" when there is nobody to ring).
+	Ring(ctx context.Context, lifetime time.Duration) (id.EventID, error)
+	Present(ctx context.Context) (map[string]rtc.CallMember, error) // the call.member state now (rtc.CallMembers)
+	Bound() <-chan struct{}                                         // our track bound: media can flow
+	Stats() MatrixStats                                             // since the previous call; only the state machine calls it
+}
+
+// MatrixStats are a MatrixCall's counters since the previous Stats.
+type MatrixStats struct {
+	LK         lk.Stats
+	Membership rtc.MembershipStats
+	Rings      map[lk.RemoteTrack]media.RingStats // per-participant mixer input rings
+}
+
+// Matrix is the MatrixRoom of one client in one unencrypted room (D4); the client's
+// UserID and DeviceID are the call identity.
+type Matrix struct {
+	cli  *mautrix.Client
+	room id.RoomID
+	hc   *http.Client
+	log  zerolog.Logger
+}
+
+var _ MatrixRoom = (*Matrix)(nil)
+
+// OpenMatrix is room as cli's call room. It sends no request: JoinCall checks the room
+// and finds its LiveKit service for each call, so a problem fails that call with the
+// error that names the fix. hc is the plain client for lk-jwt (see rtc.GetSFU).
+func OpenMatrix(cli *mautrix.Client, room id.RoomID, hc *http.Client, log zerolog.Logger) *Matrix {
+	return &Matrix{cli: cli, room: room, hc: hc, log: log}
+}
+
+// NewMatrix is OpenMatrix after the same checks JoinCall makes, so a misconfiguration
+// of the standalone room fails at startup.
+func NewMatrix(ctx context.Context, cli *mautrix.Client, room id.RoomID, hc *http.Client, log zerolog.Logger) (*Matrix, error) {
+	info, err := rtc.Prepare(ctx, cli, room, log)
+	if err != nil {
+		return nil, err
+	}
+	svc, err := rtc.ServiceURL(ctx, cli)
+	if err != nil {
+		return nil, err
+	}
+	log.Info().Str("room_version", info.Version).Str("livekit_service_url", svc).
+		Strs("members", userStrings(info.Members)).Msg("room ready")
+	return OpenMatrix(cli, room, hc, log), nil
+}
+
+// Notice posts an m.notice in the room.
+func (m *Matrix) Notice(ctx context.Context, text string) error {
+	return SendNotice(ctx, m.cli, m.room, text)
+}
+
+// SendNotice posts an m.notice as cli, its body marked sensitive: mautrix logs every
+// request body otherwise (at debug, and on failure at error), and a notice names the
+// contact (m5-plan §10).
+func SendNotice(ctx context.Context, cli *mautrix.Client, room id.RoomID, text string) error {
+	_, err := cli.MakeFullRequest(ctx, mautrix.FullRequest{Method: http.MethodPut,
+		URL:              cli.BuildClientURL("v3", "rooms", room, "send", event.EventMessage.Type, cli.TxnID()),
+		RequestJSON:      &event.MessageEventContent{MsgType: event.MsgNotice, Body: text},
+		SensitiveContent: true})
+	return err
+}
+
+// JoinCall checks the room (members, power levels and encryption may have changed
+// since the last call), finds its LiveKit service and sends our call.member with its
+// delayed leave; ConnectMedia does the rest.
+func (m *Matrix) JoinCall(ctx context.Context) (MatrixCall, error) {
+	info, err := rtc.Prepare(ctx, m.cli, m.room, m.log)
+	if err != nil {
+		return nil, err
+	}
+	svc, err := rtc.ServiceURL(ctx, m.cli)
+	if err != nil {
+		return nil, err
+	}
+	mem, err := rtc.Join(ctx, m.cli, m.room, info, svc, m.log)
+	if err != nil {
+		return nil, fmt.Errorf("join the MatrixRTC call: %w", err)
+	}
+	m.log.Info().Str("state_key", logid.Mask(mem.StateKey())).Stringer("event_id", mem.EventID()).Msg("call.member sent")
+	c := newMatrixCall(m.cli, m.room, info, mem, m.log)
+	c.hc, c.svc = m.hc, svc
+	return c, nil
+}
+
+// ConnectMedia gets a LiveKit token, joins LiveKit and publishes our track. Remote
+// audio goes through one ring per participant into the call's mixer (AudioOut). Call
+// it once, on the call's goroutine.
+func (c *matrixCall) ConnectMedia(ctx context.Context) error {
+	sctx, cancel := context.WithTimeout(ctx, sfuTimeout)
+	sfu, err := rtc.GetSFU(sctx, c.hc, c.cli, c.svc, c.room)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("get a LiveKit token from lk-jwt: %w", err)
+	}
+	room, err := lk.Join(ctx, lk.Options{URL: sfu.URL, Token: sfu.JWT, Log: c.log.With().Str("mod", "lk").Logger(),
+		OnAudio: c.onAudio, OnAudioEnd: c.onAudioEnd})
+	if err != nil {
+		return err
+	}
+	c.lk = room
+	// Detached from ctx: the pacer runs until Hangup closes the room.
+	if err := room.Publish(context.WithoutCancel(ctx), "wa-rtc-bridge", &c.tx, media.RealClock{}); err != nil {
+		return fmt.Errorf("publish our track: %w", err)
+	}
+	go c.watch()
+	return nil
+}
+
+// membership is the part of *rtc.Membership a call uses, and lkRoom the part of
+// *lk.Room (interfaces so the teardown is testable offline).
+type membership interface {
+	EventID() id.EventID
+	Leave(ctx context.Context) error
+	Abandon(ctx context.Context) error
+	Take() rtc.MembershipStats
+}
+
+type lkRoom interface {
+	Bound() <-chan struct{}
+	Done() <-chan struct{}
+	Reason() string
+	Superseded() bool
+	Take() lk.Stats
+	Close()
+}
+
+// matrixCall is Matrix's MatrixCall.
+type matrixCall struct {
+	cli     *mautrix.Client
+	room    id.RoomID
+	self    id.UserID
+	members []id.UserID // whom Ring mentions: the joined members at JoinCall
+	service []id.UserID // the service members at JoinCall
+	mem     membership
+	hc      *http.Client // for lk-jwt (ConnectMedia)
+	svc     string
+	lk      lkRoom // nil until ConnectMedia joined LiveKit; set before any concurrent use
+	log     zerolog.Logger
+	mix     *media.Mixer
+	tx      media.Switch // what our track publishes
+
+	teardown sync.Once
+	done     chan struct{}
+
+	mu          sync.Mutex
+	rings       map[lk.RemoteTrack][]participant // live, oldest first
+	localReason string
+	reason      string
+}
+
+// participant is one remote track's mixer input.
+type participant struct {
+	ring   *media.Ring
+	remove func()
+}
+
+var _ MatrixCall = (*matrixCall)(nil)
+
+func newMatrixCall(cli *mautrix.Client, room id.RoomID, info *rtc.RoomInfo, mem membership, log zerolog.Logger) *matrixCall {
+	return &matrixCall{cli: cli, room: room, self: cli.UserID, members: info.Members, service: info.Service, mem: mem,
+		log: log, mix: media.NewMixer(), done: make(chan struct{}), rings: map[lk.RemoteTrack][]participant{}}
+}
+
+// onAudio is lk.Options.OnAudio: a new ring in the mixer for every track start.
+func (c *matrixCall) onAudio(t lk.RemoteTrack) media.Sink {
+	r := media.NewRing(media.Samples(participantPrefill), media.Samples(participantMax))
+	p := participant{ring: r, remove: c.mix.Add(r)}
+	c.mu.Lock()
+	c.rings[t] = append(c.rings[t], p)
+	c.mu.Unlock()
+	c.log.Info().Str("identity", logid.Mask(t.Identity)).Str("track_sid", t.TrackSID).Msg("remote audio track started")
+	return r
+}
+
+// onAudioEnd is lk.Options.OnAudioEnd. The same track can start again (SDK restart)
+// before the old reader saw EOF, so it removes the oldest ring of that track.
+func (c *matrixCall) onAudioEnd(t lk.RemoteTrack) {
+	c.mu.Lock()
+	ps := c.rings[t]
+	if len(ps) == 0 {
+		c.mu.Unlock()
+		return
+	}
+	if c.rings[t] = ps[1:]; len(c.rings[t]) == 0 {
+		delete(c.rings, t)
+	}
+	c.mu.Unlock()
+	ps[0].remove()
+	c.log.Info().Str("identity", logid.Mask(t.Identity)).Str("track_sid", t.TrackSID).Msg("remote audio track ended")
+}
+
+// watch closes Done when LiveKit disconnects by itself. It tears nothing down: that
+// is Hangup's, which must not run on an SDK goroutine (Close waits for the readers).
+func (c *matrixCall) watch() {
+	select {
+	case <-c.lk.Done():
+		c.finish("livekit: " + c.lk.Reason())
+	case <-c.done:
+	}
+}
+
+// Play sets what our track publishes from the next 20 ms frame on; nil = silence.
+func (c *matrixCall) Play(src media.Source) { c.tx.Set(src) }
+
+// AudioOut is the mix of every remote participant.
+func (c *matrixCall) AudioOut() media.Source { return c.mix }
+func (c *matrixCall) Done() <-chan struct{}  { return c.done }
+func (c *matrixCall) Self() id.UserID        { return c.self }
+
+func (c *matrixCall) IsService(user id.UserID) bool { return slices.Contains(c.service, user) }
+
+// Bound is nil (never ready) before ConnectMedia joined LiveKit.
+func (c *matrixCall) Bound() <-chan struct{} {
+	if c.lk == nil {
+		return nil
+	}
+	return c.lk.Bound()
+}
+
+// EndReason is "livekit: …" when LiveKit disconnected first, else the reason given
+// to Hangup.
+func (c *matrixCall) EndReason() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.reason
+}
+
+// Hangup leaves the call the way a real client does: the membership first, so
+// Element stops showing us (and stops ringing), then LiveKit. When another instance
+// on our device took over (lk.Room.Superseded) it abandons the membership instead,
+// which that instance shares. The teardown runs once, also when Done is already
+// closed (LiveKit disconnected); later calls wait for it. Never call it from an SDK
+// callback or OnAudio/OnAudioEnd: closing the room waits for those goroutines.
+func (c *matrixCall) Hangup(reason string) {
+	c.mu.Lock()
+	if c.localReason == "" {
+		c.localReason = reason
+	}
+	c.mu.Unlock()
+	c.teardown.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), leaveTimeout)
+		defer cancel()
+		if c.lk != nil && c.lk.Superseded() {
+			c.log.Warn().Msg("another instance with this device took over the call; leaving the membership to it")
+			if err := c.mem.Abandon(ctx); err != nil {
+				c.log.Error().Err(err).Msg("cancelling our delayed leave failed; when it fires, the other instance rejoins")
+			}
+		} else if err := c.mem.Leave(ctx); err != nil {
+			c.log.Error().Err(err).Float64("delayed_leave_s", rtc.DelayedLeave.Seconds()).
+				Msg("leaving the MatrixRTC call failed; the delayed leave removes us within delayed_leave_s")
+		}
+		if c.lk != nil {
+			c.lk.Close()
+		}
+	})
+	c.finish(reason)
+}
+
+// finish closes Done once; the first reason wins, and a local Hangup's counts as
+// first even if LiveKit reports its own disconnect during the teardown.
+func (c *matrixCall) finish(reason string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	select {
+	case <-c.done:
+		return
+	default:
+	}
+	if c.localReason != "" {
+		reason = c.localReason
+	}
+	c.reason = reason
+	close(c.done)
+	c.log.Info().Str("reason", reason).Msg("matrix call ended")
+}
+
+// Ring rings the members Prepare found at JoinCall. With none it sends nothing: a ring
+// without mentions pushes nobody.
+func (c *matrixCall) Ring(ctx context.Context, lifetime time.Duration) (id.EventID, error) {
+	if len(c.members) == 0 {
+		c.log.Warn().Msg("nobody else is in the room: not ringing; the call waits for a joiner until the ring timeout")
+		return "", nil
+	}
+	return rtc.Ring(ctx, c.cli, c.room, c.mem.EventID(), c.members, lifetime)
+}
+
+func (c *matrixCall) Present(ctx context.Context) (map[string]rtc.CallMember, error) {
+	return rtc.CallMembers(ctx, c.cli, c.room, time.Now())
+}
+
+func (c *matrixCall) Stats() MatrixStats {
+	s := MatrixStats{Membership: c.mem.Take(), Rings: map[lk.RemoteTrack]media.RingStats{}}
+	if c.lk != nil { // a failed ConnectMedia
+		s.LK = c.lk.Take()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for t, ps := range c.rings {
+		var sum media.RingStats
+		for _, p := range ps { // normally one
+			sum = addRingStats(sum, p.ring.Take())
+		}
+		s.Rings[t] = sum
+	}
+	return s
+}
+
+// addRingStats sums two rings' counters (Peak is the larger one).
+func addRingStats(a, b media.RingStats) media.RingStats {
+	return media.RingStats{In: a.In + b.In, Out: a.Out + b.Out, Writes: a.Writes + b.Writes,
+		Underruns: a.Underruns + b.Underruns, Overflows: a.Overflows + b.Overflows, Dropped: a.Dropped + b.Dropped,
+		Peak: max(a.Peak, b.Peak), Fill: a.Fill + b.Fill}
+}
+
+// userStrings is users as the logs name them (logid.Mask: a ghost's ID carries its number).
+func userStrings(users []id.UserID) []string {
+	s := make([]string, len(users))
+	for i, u := range users {
+		s[i] = logid.Mask(string(u))
+	}
+	return s
+}

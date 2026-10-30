@@ -1,0 +1,258 @@
+package wa
+
+import (
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/purpshell/meowcaller"
+	"github.com/rs/zerolog"
+
+	"wa-rtc-bridge/pkg/bridge"
+	"wa-rtc-bridge/pkg/media"
+)
+
+// RingConfig sizes a Leg's receive buffer (design §2; defaults are proposals).
+type RingConfig struct{ Prefill, Max time.Duration }
+
+// DefaultRing absorbs meowcaller's 60 ms packets on one side and our 20 ms frames on
+// the other, plus network jitter.
+var DefaultRing = RingConfig{Prefill: 100 * time.Millisecond, Max: 300 * time.Millisecond}
+
+func (c RingConfig) new() *media.Ring {
+	return media.NewRing(media.Samples(c.Prefill), media.Samples(c.Max))
+}
+
+// Leg is a WhatsApp 1:1 call as a bridge.Leg. meowcaller pushes received audio into
+// the rx ring (from its relay goroutine) and pulls outbound audio from a Switch set by
+// Play (on its 60 ms ticker); both sides stay non-blocking.
+type Leg struct {
+	call     control
+	log      zerolog.Logger
+	rx       *media.Ring
+	tx       media.Switch
+	src      *sourceAdapter // meowcaller's view of tx; counts the pulls
+	ready    chan struct{}
+	accepted chan struct{}
+	done     chan struct{}
+	once     sync.Once // closes ready
+	accept   sync.Once // closes accepted
+
+	mu          sync.Mutex
+	localReason string
+	reason      string
+}
+
+// control is what the Leg does to a wired *meowcaller.Call (an interface so the
+// lifecycle is testable without a live call).
+type control interface {
+	Answer() error
+	Reject() error
+	Hangup() error
+}
+
+var (
+	_ bridge.InboundLeg  = (*Leg)(nil)
+	_ bridge.OutboundLeg = (*Leg)(nil)
+)
+
+// NewLeg wires a call's audio and lifecycle, for both directions. Do it before Answer
+// so nothing is missed; an outgoing call can only be wired after meowcaller placed it
+// (see Session.Dial). Until Play is called the call sends silence.
+func NewLeg(call *meowcaller.Call, rx RingConfig, log zerolog.Logger) *Leg {
+	l := newLeg(call, rx, log)
+	call.Receive(sinkAdapter{l.rx})
+	// Once only: Player.Play closes the previous source. Play switches upstream instead.
+	call.Play(l.src)
+	call.OnReady(func() {
+		l.once.Do(func() {
+			log.Info().Msg("whatsapp media flowing (first inbound packet decoded)")
+			close(l.ready)
+		})
+	})
+	call.OnStateChange(func(p meowcaller.CallPhase) { log.Info().Str("phase", phaseName(p)).Msg("whatsapp call phase") })
+	call.OnMuteState(func(muted bool) { log.Info().Bool("muted", muted).Msg("whatsapp peer mute state") })
+	call.OnEnd(func(reason string) { l.finish(remoteReason(reason)) })
+	// Fires only for outgoing calls, and replays an accept that came before this.
+	call.OnPeerAccept(l.markAccepted)
+	return l
+}
+
+func newLeg(call control, rx RingConfig, log zerolog.Logger) *Leg {
+	l := &Leg{
+		call:     call,
+		log:      log,
+		rx:       rx.new(),
+		ready:    make(chan struct{}),
+		accepted: make(chan struct{}),
+		done:     make(chan struct{}),
+	}
+	l.src = &sourceAdapter{src: &l.tx}
+	return l
+}
+
+// Answer accepts the (ringing, inbound) call.
+func (l *Leg) Answer() error { return l.call.Answer() }
+
+// Reject declines the (ringing, inbound) call. Done is closed when it returns, even if
+// sending the reject failed: the call is gone locally either way.
+func (l *Leg) Reject() error { return l.end("rejected", l.call.Reject) }
+
+// Ready is closed when the first inbound audio packet has been decoded. For an
+// outgoing call this is not an answer signal: media runs from the offer ack on.
+func (l *Leg) Ready() <-chan struct{} { return l.ready }
+
+// Accepted is closed when the peer accepts an outgoing call (meowcaller's
+// OnPeerAccept, the only answer signal); never for an incoming one.
+func (l *Leg) Accepted() <-chan struct{} { return l.accepted }
+
+// markAccepted runs on whatsmeow's event goroutine: it only closes the channel.
+func (l *Leg) markAccepted() {
+	l.accept.Do(func() {
+		l.log.Info().Msg("whatsapp peer accepted the call")
+		close(l.accepted)
+	})
+}
+
+// Play sets what the caller hears from the next 60 ms frame on; nil = silence.
+func (l *Leg) Play(src media.Source) { l.tx.Set(src) }
+
+func (l *Leg) AudioOut() media.Source { return l.rx }
+func (l *Leg) Done() <-chan struct{}  { return l.done }
+
+// EndReason is meowcaller's reason ("hangup", "rejected", the peer's terminate reason
+// such as "timeout", PeerHungUp for a plain terminate, ...) or, for a local Hangup or
+// Reject, the reason given to it.
+func (l *Leg) EndReason() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.reason
+}
+
+// Refused reports whether WhatsApp's server refused the offer of an outgoing call:
+// meowcaller ends such a call with "server:<code>" (an error ack with a call ID).
+func (l *Leg) Refused() bool { return strings.HasPrefix(l.EndReason(), "server:") }
+
+// Hangup ends the call (before an outgoing call is accepted: cancels it). Done is
+// closed even if meowcaller does not report the end (it doesn't for calls whose media
+// already died). Once Done is closed it does nothing: meowcaller would send a stray
+// terminate for a call it already dropped.
+func (l *Leg) Hangup(reason string) {
+	select {
+	case <-l.done:
+		return
+	default:
+	}
+	if err := l.end(reason, l.call.Hangup); err != nil {
+		l.log.Debug().Err(err).Msg("hangup")
+	}
+}
+
+// Stats returns the rx ring counters and the tx pull counters (see sourceAdapter)
+// since the previous call.
+func (l *Leg) Stats() (rx, tx media.RingStats) { return l.rx.Take(), l.src.take() }
+
+// end ends the call locally with reason via send (call.Hangup or call.Reject).
+// meowcaller runs OnEnd → finish synchronously inside send, so l.mu must not be held.
+func (l *Leg) end(reason string, send func() error) error {
+	l.mu.Lock()
+	if l.localReason == "" {
+		l.localReason = reason
+	}
+	l.mu.Unlock()
+	err := send()
+	l.finish(reason)
+	return err
+}
+
+// PeerHungUp is the end reason for a terminate without a reason: the peer hung up.
+const PeerHungUp = "hung up by the peer"
+
+// remoteReason names meowcaller's end reason; a plain terminate carries none (seen on
+// morty: the caller hanging up gave "").
+func remoteReason(reason string) string {
+	if reason == "" {
+		return PeerHungUp
+	}
+	return reason
+}
+
+func (l *Leg) finish(reason string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	select {
+	case <-l.done:
+		return
+	default:
+	}
+	if l.localReason != "" {
+		reason = l.localReason
+	}
+	l.reason = reason
+	close(l.done)
+	l.log.Info().Str("reason", reason).Msg("whatsapp call ended")
+}
+
+// sinkAdapter feeds meowcaller's decoded inbound frames (16 kHz, variable length)
+// into a media.Sink.
+type sinkAdapter struct{ sink media.Sink }
+
+func (a sinkAdapter) WriteFrame(f []float32) error { a.sink.WritePCM(f); return nil }
+func (a sinkAdapter) Close() error                 { return nil }
+
+// sourceAdapter gives meowcaller exactly the 960-sample frames it needs, or nil for
+// silence. meowcaller encodes the frame before the next call, so one buffer suffices.
+// It counts the pulls as RingStats: Out = samples meowcaller pulled (silence included),
+// Underruns = pulls src had nothing for (sent as silence); Fill stays 0.
+type sourceAdapter struct {
+	src media.Source
+	buf [meowcaller.FrameSamples]float32
+
+	mu  sync.Mutex // ReadFrame runs on meowcaller's ticker, take on the state machine
+	acc media.RingStats
+}
+
+func (a *sourceAdapter) ReadFrame() ([]float32, error) {
+	ok := a.src.ReadPCM(a.buf[:])
+	a.mu.Lock()
+	a.acc.Out += len(a.buf)
+	if !ok {
+		a.acc.Underruns++
+	}
+	a.mu.Unlock()
+	if !ok {
+		return nil, nil
+	}
+	return a.buf[:], nil
+}
+
+func (a *sourceAdapter) Close() error { return nil }
+
+// take returns the counters since the previous take and resets them.
+func (a *sourceAdapter) take() media.RingStats {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s := a.acc
+	a.acc = media.RingStats{}
+	return s
+}
+
+func phaseName(p meowcaller.CallPhase) string {
+	switch p {
+	case meowcaller.CallPhaseIdle:
+		return "idle"
+	case meowcaller.CallPhaseCalling:
+		return "calling"
+	case meowcaller.CallPhaseRinging:
+		return "ringing"
+	case meowcaller.CallPhaseConnecting:
+		return "connecting"
+	case meowcaller.CallPhaseActive:
+		return "active"
+	case meowcaller.CallPhaseEnded:
+		return "ended"
+	case meowcaller.CallPhaseWaitingRoom:
+		return "waiting_room"
+	}
+	return "unknown"
+}

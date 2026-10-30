@@ -1,0 +1,273 @@
+// Package portal bridges 1:1 WhatsApp voice calls into mautrix-whatsapp's DM portals
+// (m5-plan §4.5): the Hub turns a login's WhatsApp offers and its portals' MatrixRTC
+// events into bridge.RunInbound and bridge.RunOutbound calls, with the contact's ghost as
+// the call identity and the bridge bot for refusals and the Element Call ring-recipient
+// workaround. It does not import bridgev2: the fork's glue reaches bridgev2 through a
+// Resolver and a KV store, and converts the login ID to a LoginKey.
+package portal
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/rs/zerolog"
+	"go.mau.fi/whatsmeow/types"
+	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
+
+	"wa-rtc-bridge/pkg/bridge"
+	"wa-rtc-bridge/pkg/matrix/rtc"
+)
+
+const (
+	// GhostDevice is the MSC4190 device of every contact ghost: its call identity is
+	// (ghost, GhostDevice), so its call.member state key is the same on every call.
+	GhostDevice id.DeviceID = "WAVOICE"
+	// BotDevice is the bridge bot's device for the ring-recipient pulse.
+	BotDevice id.DeviceID = "WABOT"
+	// deviceName is both devices' display name in the users' session lists.
+	deviceName = "WhatsApp calls"
+
+	// TriggerMaxAge is how old a call.member may be and still start an outgoing call:
+	// Synapse redelivers queued transactions after downtime, and a late replay must
+	// never dial a real contact.
+	TriggerMaxAge = 30 * time.Second
+	// DetachTimeout bounds Detach, below bridgev2's own 5 s per login at shutdown.
+	DetachTimeout = 3 * time.Second
+	// PendingDeclineWait is how long a decline waits for the ring notification it
+	// declines; Element Call sends that right after its call.member, or never.
+	PendingDeclineWait = 10 * time.Second
+	// SweepTimeout bounds Attach's sweep of the memberships an earlier run left.
+	SweepTimeout = 10 * time.Second
+	// RecordMaxAge is how long Bridged remembers a call ID: mautrix-whatsapp's
+	// callEventMaxAge, the oldest offer it posts a notice for.
+	RecordMaxAge = 15 * time.Minute
+	// LateAnswerWindow is how long after an incoming call's ring stopped being answerable
+	// (the call ended, or the ring expired) a call.member of yours is taken for a late
+	// answer to that ring, not for a new call: Element X sends the answer's membership
+	// only once Element Call has loaded, and nothing in it tells an answer from a call
+	// (m5-plan §4.5 trigger condition 4).
+	LateAnswerWindow = 10 * time.Second
+
+	// StickyMemberType is Element Call's Matrix 2.0 membership (a sticky event), which
+	// no Element X sends yet (m5-plan §4.5).
+	StickyMemberType = "org.matrix.msc4143.rtc.member"
+
+	// eventBuffer holds a call's room events while it is busy (joining, dialling).
+	eventBuffer = 64
+	// requestTimeout bounds each request outside a call: notices, declines, power
+	// levels, device creation, the KV store.
+	requestTimeout = 10 * time.Second
+	// kvPrefix + login ID is the KV key of a login's membership markers.
+	kvPrefix = "wa_rtc_calls:"
+)
+
+// notice is one of the bot's notices. The logs name it by kind, never by its text (m5-plan
+// §10), as the core's notices.
+type notice struct{ kind, text string }
+
+// The bot's notices for an outgoing call that is refused before any ghost joins, and for
+// a failed sweep (m5-plan §1.3, §1.5).
+var (
+	noticeBusy         = notice{"busy", "Another WhatsApp call is active"}
+	noticeNotConnected = notice{"not_connected", "WhatsApp is not connected"}
+	noticeSweeping     = notice{"sweeping", "WhatsApp calls are cleaning up after a restart: try again in a few seconds"}
+	noticeCallEnded    = notice{"call_ended", "The WhatsApp call has already ended. To call back, start a new call in a few seconds"}
+)
+
+// noticeSweepFailed is the bot's notice for a membership the sweep could not clear.
+func noticeSweepFailed(err error) notice {
+	return notice{"sweep_failed", "Ending a WhatsApp call left over from a restart failed: " + err.Error()}
+}
+
+var (
+	// stickyMemberEventType is StickyMemberType's class: sticky events are timeline events.
+	stickyMemberEventType = event.Type{Type: StickyMemberType, Class: event.MessageEventType}
+	// eventTypes are what OnEvent acts on.
+	eventTypes = []event.Type{rtc.CallMemberEventType, event.StateMember, rtc.NotificationEventType,
+		rtc.DeclineEventType, event.CallInvite, stickyMemberEventType}
+	// callLevels are the power-level entries a portal needs for calls, under the
+	// unstable and the stable type name: you and the ghost (PL 0) may send a MatrixRTC
+	// membership (Element X enables its call buttons only then). The one source for
+	// both PowerLevels (new portals, resyncs) and the inbound fix.
+	callLevels = map[event.Type]int{
+		rtc.CallMemberEventType:                              0,
+		{Type: "m.call.member", Class: event.StateEventType}: 0,
+	}
+)
+
+// ErrNoPortal is Resolver.Inbound's error for a caller without a DM portal: the offer is
+// not bridged and mautrix-whatsapp posts its notice, which creates the portal.
+var ErrNoPortal = errors.New("no DM portal for this chat")
+
+// Resolver finds the DM portals; the fork's glue implements it with bridgev2 and
+// mautrix-whatsapp's helpers. Both are bridgev2's cached reads.
+type Resolver interface {
+	// Inbound is the DM portal of login's chat with peer (an offer's caller, a LID or a
+	// phone-number JID), or ErrNoPortal.
+	Inbound(ctx context.Context, login LoginKey, peer types.JID) (*Room, error)
+	// Outbound is the DM portal with the Matrix room ID room and its login, or a nil
+	// Room if room is not one. sender is the event's sender, for the glue's logs.
+	Outbound(ctx context.Context, room id.RoomID, sender id.UserID) (*Room, LoginKey, error)
+}
+
+// Room is a DM portal.
+type Room struct {
+	ID    id.RoomID
+	Ghost id.UserID // the contact's ghost: the call identity
+	Owner id.UserID // the login's Matrix user: the only valid trigger sender
+	Peer  types.JID // the contact, as Dial takes it
+}
+
+// LoginKey is the bridgev2 login ID; the glue converts it, so this package never
+// imports bridgev2.
+type LoginKey string
+
+// KV is bridgev2's kv_store for the membership markers (one key per login).
+type KV interface {
+	Get(ctx context.Context, key string) (string, error) // "" and a nil error when unset
+	Set(ctx context.Context, key, value string) error
+	Delete(ctx context.Context, key string) error
+}
+
+// Deps is what the Hub needs from bridgev2.
+type Deps struct {
+	// NewClient makes a fresh, uncached client acting as user through the appservice
+	// (AppService.NewMautrixClient): the ghost's and the bot's call clients get their
+	// device set on it, which must not touch the clients bridgev2 shares.
+	NewClient func(user id.UserID) *mautrix.Client
+	Bot       id.UserID // the bridge bot
+	Resolver  Resolver
+	KV        KV
+	HTTP      *http.Client // plain client for lk-jwt (never the Matrix one); nil = default
+}
+
+// Hub bridges the calls of every attached login. A nil Hub (calls disabled) is valid:
+// every method does nothing, so the fork's hooks need no nil checks.
+type Hub struct {
+	cfg   Config
+	d     Deps
+	log   zerolog.Logger
+	start time.Time // triggers older than this are replays
+	t     timing
+	// join joins room's call as cli (bridge.OpenMatrix + JoinCall); tests replace it.
+	join func(ctx context.Context, cli *mautrix.Client, room id.RoomID, log zerolog.Logger) (bridge.MatrixCall, error)
+
+	kvMu sync.Mutex // serialises the markers' read-modify-writes
+
+	mu      sync.Mutex
+	logins  map[any]*login                      // by Attach key
+	current map[LoginKey]*login                 // each login's attached generation
+	rooms   map[id.RoomID]*roomState            // rooms with a call or a pending decline
+	members map[id.RoomID]map[string]seenMember // call.member state keys seen, for the trigger's transition
+	bridged map[string]time.Time                // bridged call IDs → when admitted
+	late    map[id.RoomID]time.Time             // rooms whose last incoming ring may still be answered → until when
+	devices map[id.UserID]bool                  // users whose call device exists (this process created it)
+	sticky  map[id.RoomID]bool                  // rooms whose Matrix 2.0 membership was warned about
+}
+
+// timing are the constants above, as fields so tests can shorten them; ring is the
+// core's ring timeout (bridge.MaxRingTimeout), which is also the ring's lifetime.
+type timing struct {
+	triggerMaxAge, pendingWait, sweep, detach, recordMaxAge, lateAnswer, ring time.Duration
+}
+
+// seenMember is the newest call.member seen for a state key.
+type seenMember struct {
+	active bool
+	ts     int64 // origin_server_ts (ms)
+}
+
+// roomState is what a room has going on: a call, and the pending decline of an outgoing
+// call's trigger.
+type roomState struct {
+	call    *activeCall
+	pending *pending
+}
+
+// activeCall is a running call's event channel.
+type activeCall struct {
+	events chan *event.Event
+}
+
+// New makes the hub, or nil when calls are disabled. log should carry component=calls.
+func New(cfg Config, d Deps, log zerolog.Logger) *Hub {
+	if !cfg.Enabled {
+		return nil
+	}
+	h := &Hub{cfg: cfg, d: d, log: log, start: time.Now(),
+		t: timing{TriggerMaxAge, PendingDeclineWait, SweepTimeout, DetachTimeout, RecordMaxAge, LateAnswerWindow,
+			bridge.MaxRingTimeout},
+		logins: map[any]*login{}, current: map[LoginKey]*login{}, rooms: map[id.RoomID]*roomState{},
+		members: map[id.RoomID]map[string]seenMember{}, bridged: map[string]time.Time{}, late: map[id.RoomID]time.Time{},
+		devices: map[id.UserID]bool{}, sticky: map[id.RoomID]bool{}}
+	h.join = func(ctx context.Context, cli *mautrix.Client, room id.RoomID, log zerolog.Logger) (bridge.MatrixCall, error) {
+		return bridge.OpenMatrix(cli, room, h.d.HTTP, log).JoinCall(ctx)
+	}
+	return h
+}
+
+// EventTypes are the Matrix event types to register OnEvent for (EventProcessor.On, in
+// Init): call.member, m.room.member, rtc.notification, rtc.decline, m.call.invite and the
+// Matrix 2.0 rtc.member.
+func (h *Hub) EventTypes() []event.Type {
+	if h == nil {
+		return nil
+	}
+	return slices.Clone(eventTypes)
+}
+
+// PowerLevels adds the call entries to a portal's power-level overrides (events must not
+// be nil): call.member and m.call.member at 0.
+func (h *Hub) PowerLevels(events map[event.Type]int) {
+	if h == nil {
+		return
+	}
+	for t, level := range callLevels {
+		events[t] = level
+	}
+}
+
+// Bridged reports whether the offer callID became a bridged call, for mautrix-whatsapp's
+// call notice: a bridged call gets none.
+func (h *Hub) Bridged(callID string) bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	at, ok := h.bridged[callID]
+	return ok && time.Since(at) <= h.t.recordMaxAge
+}
+
+// markBridged records callID, dropping the expired records.
+func (h *Hub) markBridged(callID string) {
+	for c, at := range h.bridged {
+		if time.Since(at) > h.t.recordMaxAge {
+			delete(h.bridged, c)
+		}
+	}
+	h.bridged[callID] = time.Now()
+}
+
+// room is room's state, created if needed. h.mu must be held.
+func (h *Hub) room(room id.RoomID) *roomState {
+	rs := h.rooms[room]
+	if rs == nil {
+		rs = &roomState{}
+		h.rooms[room] = rs
+	}
+	return rs
+}
+
+// tidy forgets room's state once nothing is going on there. h.mu must be held.
+func (h *Hub) tidy(room id.RoomID) {
+	if rs := h.rooms[room]; rs != nil && rs.call == nil && rs.pending == nil {
+		delete(h.rooms, room)
+	}
+}

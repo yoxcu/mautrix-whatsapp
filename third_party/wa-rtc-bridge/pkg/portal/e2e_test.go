@@ -1,0 +1,1341 @@
+//go:build e2e
+
+package portal
+
+// The appservice end-to-end of m5-plan §7 "Local e2e": the Hub as a real appservice of
+// the harness Synapse (events pushed by Synapse into mautrix's appservice EventProcessor,
+// in transaction order as bridgev2 runs it), in portal-shaped rooms the bot creates
+// (v10, bot at 9001 and the only functional member, bob = you and the contact's ghost at
+// 0). The WhatsApp side is fake (fake legs, a fake Dialer; the legs say 440 Hz and record
+// what they get); bob is lk-test (real LiveKit media, 660 Hz) or raw client-API requests.
+// /home/vscode/.cache/m0-local/tests/m5/e2e.sh sets the environment:
+//
+//	WA_RTC_E2E_HS               homeserver base URL
+//	WA_RTC_E2E_AS_REGISTRATION  the appservice registration Synapse loads (its url is
+//	                            the listener this test starts)
+//	WA_RTC_E2E_HUMAN_TOKEN      bob's access token
+//	WA_RTC_E2E_HUMAN_PASSWORD, WA_RTC_E2E_LKTEST, WA_RTC_E2E_WORKDIR
+//	                            bob's password for lk-test's first login, the
+//	                            wa-rtc-bridge binary and a directory for its sessions,
+//	                            logs and recordings
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/rs/zerolog"
+	"go.mau.fi/whatsmeow/types"
+	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/appservice"
+	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
+
+	"wa-rtc-bridge/pkg/bridge"
+	"wa-rtc-bridge/pkg/lk"
+	"wa-rtc-bridge/pkg/matrix/rtc"
+	"wa-rtc-bridge/pkg/media"
+)
+
+const (
+	e2eContact = "E2E contact (+10000000002)"
+	e2eWAHz    = 440 // what the fake WhatsApp side says
+	e2eHumanHz = 660 // what lk-test publishes as bob
+	// e2ePause spaces the scenarios: bob sends a few events in each, and rc_message
+	// (0.5/s, burst 30, as on morty) applies to him; the appservice users are not
+	// rate-limited.
+	e2ePause = 3 * time.Second
+)
+
+// e2eEnv is one run against the harness.
+type e2eEnv struct {
+	hs, workdir, lktest, password string
+	reg                           *appservice.Registration
+	as                            *appservice.AppService
+	human                         *mautrix.Client
+	botID                         id.UserID
+	log                           zerolog.Logger
+	logs                          *syncBuffer // the hubs' logs, for the sweep's lines
+	res                           *fakeResolver
+	kv                            *fakeKV
+	cur                           atomic.Pointer[Hub] // the hub Synapse's events go to
+	rooms                         map[string]Room     // "A", "B" (migrated), "C" (not migrated)
+	rings                         map[id.EventID]bool // rings already seen
+
+	mu     sync.Mutex
+	tapped []*event.Event // bob's call.member events as the appservice got them
+}
+
+// e2eHub is a hub with loginA attached on a fake session.
+type e2eHub struct {
+	h    *Hub
+	l    *login
+	sess *e2eSession
+}
+
+func TestE2E(t *testing.T) {
+	get := func(k string) string {
+		v := os.Getenv(k)
+		if v == "" {
+			t.Skipf("%s not set: run /home/vscode/.cache/m0-local/tests/m5/e2e.sh", k)
+		}
+		return v
+	}
+	e := &e2eEnv{hs: get("WA_RTC_E2E_HS"), workdir: get("WA_RTC_E2E_WORKDIR"), lktest: get("WA_RTC_E2E_LKTEST"),
+		password: get("WA_RTC_E2E_HUMAN_PASSWORD"), logs: &syncBuffer{}, kv: &fakeKV{m: map[string]string{}},
+		res: &fakeResolver{rooms: map[id.RoomID]Room{}}, rooms: map[string]Room{}, rings: map[id.EventID]bool{}}
+	console := zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: "15:04:05.000"}
+	e.log = zerolog.New(zerolog.MultiLevelWriter(console, e.logs)).With().Timestamp().Logger()
+	zerolog.DurationFieldUnit = time.Second
+	zerolog.TimeFieldFormat = time.RFC3339Nano
+	lk.SetSDKLogger(e.log.Level(zerolog.WarnLevel))
+	var err error
+	if e.reg, err = appservice.LoadRegistration(get("WA_RTC_E2E_AS_REGISTRATION")); err != nil {
+		t.Fatal(err)
+	}
+	e.human = e2eClient(t, e.hs, get("WA_RTC_E2E_HUMAN_TOKEN"))
+	e.startAppservice(t)
+	e.setupRooms(t)
+
+	hub := e.newHub(t, e.as.NewMautrixClient, nil, nil)
+	// M3's nine inbound scenarios as the ghost (pkg/bridge's e2e runs them in the
+	// standalone room), plus the portal's own: the power-level fix and the late answer.
+	t.Run("inbound: ring to you only, answer, audio both ways, no re-join", func(t *testing.T) { e.testInboundAudio(t, hub) })
+	t.Run("inbound: decline", func(t *testing.T) { e.testInboundDecline(t, hub) })
+	t.Run("inbound: unmigrated power levels fixed", func(t *testing.T) { e.testUnmigrated(t, hub) })
+	t.Run("inbound: ring timeout", func(t *testing.T) { e.testInboundRingTimeout(t, hub) })
+	t.Run("inbound: caller gone", func(t *testing.T) { e.testInboundCallerGone(t, hub) })
+	t.Run("inbound: everyone left (raw membership)", func(t *testing.T) { e.testInboundEveryoneLeft(t, hub) })
+	t.Run("inbound: caller hangs up after the answer", func(t *testing.T) { e.testInboundCallerGoneAfterAnswer(t, hub) })
+	t.Run("inbound: late answer refused; you already in the call when the next one comes", func(t *testing.T) {
+		e.testLateAnswerThenPresent(t, hub)
+	})
+	t.Run("inbound: interrupted (Detach while ringing)", func(t *testing.T) { e.testInboundInterrupted(t, hub) })
+	t.Run("inbound: matrix leg superseded before the answer", func(t *testing.T) { e.testInboundSuperseded(t, hub) })
+	t.Run("outbound: trigger, accept, bot pulse, audio both ways", func(t *testing.T) { e.testOutboundAudio(t, hub) })
+	t.Run("outbound: reject, the bot declines before the ghost leaves", func(t *testing.T) { e.testOutboundReject(t, hub) })
+	t.Run("outbound: cancel while ringing", func(t *testing.T) { e.testOutboundCancel(t, hub) })
+	t.Run("outbound: a 60 s old replay dials nothing", func(t *testing.T) { e.testReplay(t, hub) })
+	t.Run("outbound: second room refused with declines", func(t *testing.T) { e.testTwoRooms(t, hub) })
+	t.Run("kill, restart: sweep, next trigger works", func(t *testing.T) { e.testKillRestart(t, hub) })
+}
+
+// startAppservice starts the appservice listener Synapse pushes to, with the event
+// processor in Sync mode (bridgev2's with async_transactions off), and pings it so that
+// Synapse delivers at once (it backs off while the listener is down).
+func (e *e2eEnv) startAppservice(t *testing.T) {
+	u, err := url.Parse(e.reg.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, port, _ := net.SplitHostPort(u.Host)
+	var portN uint16
+	fmt.Sscan(port, &portN)
+	hsURL, _ := url.Parse(e.hs)
+	e.as, err = appservice.CreateFull(appservice.CreateOpts{Registration: e.reg, HomeserverDomain: hsURL.Host,
+		HomeserverURL: e.hs, HostConfig: appservice.HostConfig{Hostname: host, Port: portN}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.as.Log = e.log.With().Str("mod", "appservice").Logger().Level(zerolog.InfoLevel)
+	e.botID = e.as.BotMXID()
+	ep := appservice.NewEventProcessor(e.as)
+	ep.ExecMode = appservice.Sync
+	for _, typ := range eventTypes {
+		ep.On(typ, func(ctx context.Context, evt *event.Event) {
+			if evt.Type.Type == rtc.CallMemberType && evt.Sender == e.human.UserID {
+				e.mu.Lock()
+				e.tapped = append(e.tapped, evt)
+				e.mu.Unlock()
+			}
+			if h := e.cur.Load(); h != nil {
+				h.OnEvent(ctx, evt)
+			}
+		})
+	}
+	ep.Start(t.Context())
+	go e.as.Start()
+	t.Cleanup(func() { ep.Stop(); e.as.Stop() })
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if c, err := net.Dial("tcp", u.Host); err == nil {
+			c.Close()
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatalf("appservice listener: %v", err)
+		}
+	}
+	if _, err := e.as.BotClient().AppservicePing(t.Context(), e.reg.ID, ""); err != nil {
+		t.Fatalf("appservice ping: %v", err)
+	}
+}
+
+// setupRooms creates three DM portals the way bridgev2 does for mautrix-whatsapp (A
+// and B with the call power levels PowerLevels adds, C from before the fork) and joins
+// their ghosts and bob.
+func (e *e2eEnv) setupRooms(t *testing.T) {
+	ctx := t.Context()
+	run := time.Now().Unix()
+	for i, name := range []string{"A", "B", "C"} {
+		ghost := id.NewUserID(fmt.Sprintf("whatsapp_e2e%d", i+1), e.botID.Homeserver())
+		if err := e.as.Intent(ghost).EnsureRegistered(ctx); err != nil {
+			t.Fatalf("register %s: %v", ghost, err)
+		}
+		levels := map[event.Type]int{event.StateTombstone: 100, event.StateServerACL: 100, event.StateEncryption: 100,
+			event.StateRoomName: 0, event.StateRoomAvatar: 0, event.StateTopic: 0, event.StateBeeperDisappearingTimer: 0}
+		if name != "C" {
+			New(Config{Enabled: true}, Deps{}, zerolog.Nop()).PowerLevels(levels)
+		}
+		events := map[string]int{}
+		for typ, l := range levels {
+			events[typ.Type] = l
+		}
+		resp, err := e.as.NewMautrixClient(e.botID).CreateRoom(ctx, &mautrix.ReqCreateRoom{
+			Preset: "private_chat", RoomVersion: "10", IsDirect: true, Topic: fmt.Sprintf("wa-rtc-bridge M5 e2e %s %d", name, run),
+			Invite:             []id.UserID{e.human.UserID, ghost},
+			PowerLevelOverride: &event.PowerLevelsEventContent{Users: map[id.UserID]int{e.botID: 9001}, Events: events},
+			InitialState: []*event.Event{{Type: event.StateElementFunctionalMembers, StateKey: ptrTo(""),
+				Content: event.Content{Raw: map[string]any{"service_members": []id.UserID{e.botID}}}}},
+		})
+		if err != nil {
+			t.Fatalf("create room %s: %v", name, err)
+		}
+		if _, err := e.as.NewMautrixClient(ghost).JoinRoomByID(ctx, resp.RoomID); err != nil {
+			t.Fatalf("ghost join: %v", err)
+		}
+		if _, err := e.human.JoinRoomByID(ctx, resp.RoomID); err != nil {
+			t.Fatalf("bob join: %v", err)
+		}
+		room := Room{ID: resp.RoomID, Ghost: ghost, Owner: e.human.UserID,
+			Peer: types.NewJID(fmt.Sprintf("10000000%d", i+1), types.HiddenUserServer)}
+		e.rooms[name] = room
+		e.res.mu.Lock()
+		e.res.rooms[room.ID] = room
+		e.res.mu.Unlock()
+		e.log.Info().Str("portal", name).Stringer("room_id", room.ID).Stringer("ghost", ghost).Msg("portal ready")
+	}
+}
+
+func ptrTo[T any](v T) *T { return &v }
+
+// e2eLateAnswer is the hubs' LateAnswerWindow: short, so that bob's next call after an
+// unanswered incoming one (one e2ePause later) is not taken for a late answer.
+const e2eLateAnswer = 2 * time.Second
+
+// newHub makes a hub as the fork would (workaround on, 1.5 s pulse), attaches loginA on
+// a fake session and makes it the one Synapse's events go to. hc is lk-jwt's client, kv
+// the KV store (nil: e.kv).
+func (e *e2eEnv) newHub(t *testing.T, newClient func(id.UserID) *mautrix.Client, hc *http.Client, kv KV) *e2eHub {
+	if hc == nil {
+		hc = &http.Client{}
+	}
+	if kv == nil {
+		kv = e.kv
+	}
+	h := New(Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse},
+		Deps{NewClient: newClient, Bot: e.botID, Resolver: e.res, KV: kv, HTTP: hc},
+		e.log.With().Str("component", "calls").Logger())
+	h.t.lateAnswer = e2eLateAnswer
+	x := &e2eHub{h: h, sess: &e2eSession{legs: make(chan *e2eLeg, 4)}}
+	x.reattach(t)
+	e.cur.Store(h)
+	return x
+}
+
+// reattach attaches a new generation of loginA on x's session (a restart of the WhatsApp
+// client) and waits for its sweep.
+func (x *e2eHub) reattach(t *testing.T) {
+	t.Helper()
+	l := x.h.attach(fmt.Sprintf("gen-%p-%d", x.h, time.Now().UnixNano()), loginA, x.sess)
+	waitFor(t, "the sweep", func() bool {
+		x.h.mu.Lock()
+		defer x.h.mu.Unlock()
+		return !l.sweeping
+	})
+	x.l = l
+}
+
+// idle waits until room has no call and no pending decline.
+func (x *e2eHub) idle(t *testing.T, room id.RoomID, timeout time.Duration) {
+	t.Helper()
+	e2eWaitFor(t, "the call to end", timeout, func() bool {
+		x.h.mu.Lock()
+		defer x.h.mu.Unlock()
+		rs := x.h.rooms[room]
+		return rs == nil || rs.call == nil
+	})
+}
+
+// offer offers an incoming call on x's login and returns its leg.
+func (x *e2eHub) offer(t *testing.T, callID string, peer types.JID) *e2eLeg {
+	leg := newE2ELeg()
+	t.Cleanup(leg.close)
+	x.h.offer(x.l, offer{callID: callID, peer: peer, at: time.Now(),
+		newLeg: func(zerolog.Logger) bridge.InboundLeg { return leg }})
+	return leg
+}
+
+func (e *e2eEnv) testInboundAudio(t *testing.T, x *e2eHub) {
+	room := e.rooms["A"]
+	memberBefore := e.stateEventID(t, room.ID, event.StateMember.Type, string(room.Ghost))
+	start := time.Now()
+	leg := x.offer(t, "E2E-IN-1", room.Peer)
+	if !x.h.Bridged("E2E-IN-1") {
+		t.Fatal("offer not recorded as bridged")
+	}
+	ring := e.waitRing(t, start)
+	e.checkRing(t, ring)
+
+	dir := e.dir(t, "inbound")
+	lkt := e.lkTest(t, dir, 15*time.Second)
+	e2eWaitFor(t, "the answer", 20*time.Second, func() bool { return slices.Contains(leg.calls(), "answer") })
+	lkt.wait(t)
+	x.idle(t, room.ID, 15*time.Second)
+
+	if after := e.stateEventID(t, room.ID, event.StateMember.Type, string(room.Ghost)); after != memberBefore {
+		t.Errorf("the ghost's m.room.member changed from %s to %s: it re-joined", memberBefore, after)
+	}
+	e.checkLeft(t, room.ID, room.Ghost, GhostDevice)
+	e.checkNotices(t, room.ID, room.Ghost, start, "WhatsApp call from "+e2eContact+" ended after ")
+	e2eTone(t, "fake WhatsApp leg (what the caller hears)", e2eTrim(leg.recorded(), 3*time.Second, time.Second), e2eHumanHz, e2eWAHz)
+	rec := e.recording(t, dir)
+	e2eTone(t, "lk-test recording (what bob hears)", e2eTrim(rec, 2*time.Second, time.Second), e2eWAHz, e2eHumanHz)
+	time.Sleep(e2ePause)
+}
+
+func (e *e2eEnv) testInboundDecline(t *testing.T, x *e2eHub) {
+	room := e.rooms["A"]
+	start := time.Now()
+	leg := x.offer(t, "E2E-IN-2", room.Peer)
+	ring := e.waitRing(t, start)
+	e.decline(t, room.ID, ring.ID)
+	x.idle(t, room.ID, 15*time.Second)
+	if got := leg.calls(); !slices.Equal(got, []string{"reject", "play nil"}) {
+		t.Errorf("WhatsApp leg calls %q", got)
+	}
+	e.checkLeft(t, room.ID, room.Ghost, GhostDevice)
+	e.checkNotices(t, room.ID, room.Ghost, start, "Declined WhatsApp call from "+e2eContact)
+	time.Sleep(e2ePause)
+}
+
+func (e *e2eEnv) testUnmigrated(t *testing.T, x *e2eHub) {
+	room := e.rooms["C"]
+	if l := e.eventLevel(t, room.ID); l != 50 {
+		t.Fatalf("portal C's call.member level is %d before the call, want state_default 50", l)
+	}
+	start := time.Now()
+	leg := x.offer(t, "E2E-IN-3", room.Peer)
+	e.waitRing(t, start)
+	leg.end("hung up by the peer")
+	x.idle(t, room.ID, 15*time.Second)
+	if l := e.eventLevel(t, room.ID); l != 0 {
+		t.Errorf("call.member level %d after the call, want 0", l)
+	}
+	tl := e.timeline(t, room.ID, start)
+	pl := slices.IndexFunc(tl, func(evt *event.Event) bool { return evt.Type == event.StatePowerLevels })
+	join := slices.IndexFunc(tl, func(evt *event.Event) bool {
+		return evt.Type.Type == rtc.CallMemberType && evt.Sender == room.Ghost && len(evt.Content.Raw) > 0
+	})
+	if pl < 0 || join < 0 || pl > join || tl[pl].Sender != e.botID {
+		t.Errorf("power levels at %d (by %s), ghost's join at %d: want the bot's fix first", pl, tl[max(pl, 0)].Sender, join)
+	}
+	e.checkNotices(t, room.ID, room.Ghost, start, "Missed WhatsApp call from "+e2eContact)
+	time.Sleep(e2ePause)
+}
+
+// testInboundRingTimeout: nobody joins; the ghost leaves when the ring expires and
+// WhatsApp is left ringing.
+func (e *e2eEnv) testInboundRingTimeout(t *testing.T, x *e2eHub) {
+	room := e.rooms["A"]
+	x.h.t.ring = 5 * time.Second // read by the call's goroutine, started after this
+	defer func() { x.h.t.ring = bridge.MaxRingTimeout }()
+	start := time.Now()
+	leg := x.offer(t, "E2E-IN-TIMEOUT", room.Peer)
+	ring := e.waitRing(t, start)
+	if lt, _ := ring.Content["lifetime"].(float64); lt != 5000 {
+		t.Errorf("ring lifetime %v ms, want the 5 s ring timeout", ring.Content["lifetime"])
+	}
+	seen := time.Now()
+	x.idle(t, room.ID, 15*time.Second)
+	if d := time.Since(seen); d < 3*time.Second || d > 8*time.Second {
+		t.Errorf("ended %v after the ring was seen, want about the 5 s ring timeout", d)
+	}
+	if got := leg.calls(); !slices.Equal(got, []string{"play nil"}) {
+		t.Errorf("WhatsApp leg calls %q, want it left ringing", got)
+	}
+	e.checkLeft(t, room.ID, room.Ghost, GhostDevice)
+	e.checkNotices(t, room.ID, room.Ghost, start, "Missed WhatsApp call from "+e2eContact)
+	time.Sleep(e2ePause)
+}
+
+// testInboundCallerGone: the WhatsApp leg ends while ringing; the ghost leaves.
+func (e *e2eEnv) testInboundCallerGone(t *testing.T, x *e2eHub) {
+	room := e.rooms["A"]
+	start := time.Now()
+	leg := x.offer(t, "E2E-IN-GONE", room.Peer)
+	e.waitRing(t, start)
+	leg.end("terminated by the caller")
+	x.idle(t, room.ID, 15*time.Second)
+	if got := leg.calls(); !slices.Equal(got, []string{"play nil"}) {
+		t.Errorf("WhatsApp leg calls %q", got)
+	}
+	e.checkLeft(t, room.ID, room.Ghost, GhostDevice)
+	e.checkNotices(t, room.ID, room.Ghost, start, "Missed WhatsApp call from "+e2eContact)
+	time.Sleep(e2ePause)
+}
+
+// testInboundEveryoneLeft: bob joins and leaves with plain call.member events (no
+// LiveKit), as a client whose media never connects would.
+func (e *e2eEnv) testInboundEveryoneLeft(t *testing.T, x *e2eHub) {
+	room := e.rooms["A"]
+	start := time.Now()
+	leg := x.offer(t, "E2E-IN-LEFT", room.Peer)
+	e.waitRing(t, start)
+	key, _ := e.rawJoin(t, room.ID)
+	e2eWaitFor(t, "the answer", 10*time.Second, func() bool { return slices.Contains(leg.calls(), "answer") })
+	time.Sleep(2 * time.Second)
+	e.rawLeave(t, room.ID, key)
+	x.idle(t, room.ID, 15*time.Second)
+	if got := leg.calls(); !slices.Equal(got, []string{"answer", "hangup everyone left the Matrix call"}) {
+		t.Errorf("WhatsApp leg calls %q", got)
+	}
+	e.checkLeft(t, room.ID, room.Ghost, GhostDevice)
+	e.checkNotices(t, room.ID, room.Ghost, start, "WhatsApp call from "+e2eContact+" ended after ")
+	time.Sleep(e2ePause)
+}
+
+// testInboundCallerGoneAfterAnswer: the WhatsApp leg ends during the call; the ghost
+// leaves, bob's membership stays (his client leaves by itself).
+func (e *e2eEnv) testInboundCallerGoneAfterAnswer(t *testing.T, x *e2eHub) {
+	room := e.rooms["A"]
+	start := time.Now()
+	leg := x.offer(t, "E2E-IN-HUNGUP", room.Peer)
+	e.waitRing(t, start)
+	e.rawJoin(t, room.ID)
+	e2eWaitFor(t, "the answer", 10*time.Second, func() bool { return slices.Contains(leg.calls(), "answer") })
+	leg.end("terminated by the caller")
+	x.idle(t, room.ID, 15*time.Second)
+	if got := leg.calls(); !slices.Equal(got, []string{"answer"}) {
+		t.Errorf("WhatsApp leg calls %q", got)
+	}
+	e.checkLeft(t, room.ID, room.Ghost, GhostDevice)
+	e.checkNotices(t, room.ID, room.Ghost, start, "WhatsApp call from "+e2eContact+" ended after ")
+	if n := x.sess.dials.Load(); n != 0 {
+		t.Errorf("dialled %d times", n)
+	}
+	time.Sleep(e2ePause)
+}
+
+// testLateAnswerThenPresent: the caller hangs up while bob's client is answering, so his
+// call.member arrives after the call ended: the bot refuses it as a call back, and bob
+// stays in the call. The next incoming call finds him there (M3's "human already in the
+// call"): answered at once, without a ring.
+func (e *e2eEnv) testLateAnswerThenPresent(t *testing.T, x *e2eHub) {
+	room := e.rooms["A"]
+	start := time.Now()
+	dials := x.sess.dials.Load()
+	leg := x.offer(t, "E2E-IN-LATE", room.Peer)
+	e.waitRing(t, start)
+	leg.end("terminated by the caller")
+	x.idle(t, room.ID, 15*time.Second)
+	key, _ := e.rawJoin(t, room.ID) // the late answer, within e2eLateAnswer
+	e2eWaitFor(t, "the refusal notice", 10*time.Second, func() bool {
+		return len(e.notices(t, room.ID, e.botID, start)) > 0
+	})
+	if got := e.notices(t, room.ID, e.botID, start); !slices.Equal(got, []string{noticeCallEnded.text}) {
+		t.Errorf("bot notices %q", got)
+	}
+	if c := e.stateContent(t, room.ID, rtc.CallMemberType, rtc.StateKey(room.Ghost, GhostDevice, "10")); len(c) > 0 {
+		t.Error("the ghost joined for the late answer")
+	}
+
+	second := time.Now()
+	leg2 := x.offer(t, "E2E-IN-PRESENT", room.Peer)
+	e2eWaitFor(t, "the answer", 15*time.Second, func() bool { return slices.Contains(leg2.calls(), "answer") })
+	e.rawLeave(t, room.ID, key)
+	x.idle(t, room.ID, 15*time.Second)
+	if got := leg2.calls(); !slices.Equal(got, []string{"answer", "hangup everyone left the Matrix call"}) {
+		t.Errorf("WhatsApp leg calls %q", got)
+	}
+	if slices.ContainsFunc(e.timeline(t, room.ID, second), func(evt *event.Event) bool {
+		return evt.Type.Type == rtc.NotificationType
+	}) {
+		t.Error("the second call rang although bob was in the call")
+	}
+	if n := x.sess.dials.Load() - dials; n != 0 {
+		t.Errorf("dialled %d times", n)
+	}
+	e.checkLeft(t, room.ID, room.Ghost, GhostDevice)
+	want := []string{"Missed WhatsApp call from " + e2eContact, "WhatsApp call from " + e2eContact + " ended after "}
+	if got := e.notices(t, room.ID, room.Ghost, start); len(got) != 2 || got[0] != want[0] || !strings.HasPrefix(got[1], want[1]) {
+		t.Errorf("ghost notices %q, want %q", got, want)
+	}
+	time.Sleep(e2ePause)
+}
+
+// testInboundInterrupted: the login's WhatsApp client goes away (Detach: shutdown,
+// re-login) while it rings: WhatsApp is left ringing, the ghost leaves.
+func (e *e2eEnv) testInboundInterrupted(t *testing.T, x *e2eHub) {
+	room := e.rooms["A"]
+	start := time.Now()
+	leg := x.offer(t, "E2E-IN-DETACH", room.Peer)
+	e.waitRing(t, start)
+	detached := strings.Count(e.logs.String(), "calls detached")
+	x.h.Detach(x.l.key)
+	if d := time.Since(start); d > 20*time.Second {
+		t.Errorf("Detach returned %v after the offer", d)
+	}
+	x.idle(t, room.ID, 5*time.Second)
+	if got := leg.calls(); !slices.Equal(got, []string{"play nil"}) {
+		t.Errorf("WhatsApp leg calls %q, want it left ringing", got)
+	}
+	if strings.Count(e.logs.String(), "calls detached") != detached+1 {
+		t.Error("Detach did not wait for the call (no \"calls detached\")")
+	}
+	e.checkLeft(t, room.ID, room.Ghost, GhostDevice)
+	e.checkNotices(t, room.ID, room.Ghost, start, "Missed WhatsApp call from "+e2eContact)
+	x.reattach(t)
+	time.Sleep(e2ePause)
+}
+
+// testInboundSuperseded: a second instance joins LiveKit as the ghost's call device
+// (lk-test on the appservice token), so LiveKit disconnects ours as a duplicate
+// identity. Before the answer that fails the call and leaves WhatsApp ringing; the
+// other instance's membership, on the same state key, leaves with it.
+func (e *e2eEnv) testInboundSuperseded(t *testing.T, x *e2eHub) {
+	room := e.rooms["A"]
+	dir := e.dir(t, "superseded")
+	session := filepath.Join(dir, "ghost-session.json")
+	raw, _ := json.Marshal(map[string]any{"homeserver": e.hs, "user_id": room.Ghost, "device_id": GhostDevice,
+		"access_token": e.reg.AppToken, "appservice": true})
+	if err := os.WriteFile(session, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	leg := x.offer(t, "E2E-IN-SUPERSEDED", room.Peer)
+	e.waitRing(t, start)
+	lkt := e.lkTestAs(t, dir, 5*time.Second, "-session", session)
+	var notices []string
+	e2eWaitFor(t, "the ghost's failed notice", 30*time.Second, func() bool {
+		select {
+		case err := <-lkt.done: // it never got as far as LiveKit
+			t.Fatalf("lk-test as the ghost exited before taking over (%v); see %s", err, lkt.log)
+		default:
+		}
+		notices = e.notices(t, room.ID, room.Ghost, start)
+		return len(notices) > 0
+	})
+	if want := "WhatsApp call from " + e2eContact + " failed: livekit: "; len(notices) != 1 || !strings.HasPrefix(notices[0], want) {
+		t.Errorf("ghost notices %q, want one starting %q", notices, want)
+	}
+	x.idle(t, room.ID, 10*time.Second)
+	if got := leg.calls(); !slices.Equal(got, []string{"play nil"}) {
+		t.Errorf("WhatsApp leg calls %q, want it left ringing", got)
+	}
+	lkt.wait(t)
+	e.checkLeft(t, room.ID, room.Ghost, GhostDevice)
+	time.Sleep(e2ePause)
+}
+
+func (e *e2eEnv) testOutboundAudio(t *testing.T, x *e2eHub) {
+	room := e.rooms["A"]
+	start := time.Now()
+	dir := e.dir(t, "outbound")
+	lkt := e.lkTest(t, dir, 25*time.Second) // bob presses "call": his call.member is the trigger
+	leg := x.sess.dialled(t, 20*time.Second)
+	time.Sleep(6 * time.Second) // WhatsApp rings; bob hears the ringback
+	if c := e.stateContent(t, room.ID, rtc.CallMemberType, rtc.StateKey(e.botID, BotDevice, "10")); len(c) > 0 {
+		t.Fatal("the bot is in the call before the accept")
+	}
+	accepted := time.Now()
+	leg.accept()
+	// (b): the bot's membership appears and empties one pulse later.
+	botKey := rtc.StateKey(e.botID, BotDevice, "10")
+	var joined, left time.Time
+	e2eWaitFor(t, "the bot's pulse", 10*time.Second, func() bool {
+		if len(e.stateContent(t, room.ID, rtc.CallMemberType, botKey)) > 0 {
+			joined = time.Now()
+		}
+		return !joined.IsZero()
+	})
+	e2eWaitFor(t, "the end of the bot's pulse", 10*time.Second, func() bool {
+		if len(e.stateContent(t, room.ID, rtc.CallMemberType, botKey)) == 0 {
+			left = time.Now()
+		}
+		return !left.IsZero()
+	})
+	t.Logf("bot pulse: joined %v after the accept, seen in /state for %v", joined.Sub(accepted).Round(time.Millisecond),
+		left.Sub(joined).Round(time.Millisecond))
+	if d := left.Sub(joined); d < DefaultRingRecipientPulse-500*time.Millisecond || d > DefaultRingRecipientPulse+2*time.Second {
+		t.Errorf("the bot's membership lasted %v, want about %v", d, DefaultRingRecipientPulse)
+	}
+	lkt.wait(t)
+	x.idle(t, room.ID, 15*time.Second)
+	if n := x.sess.dials.Load(); n != 1 {
+		t.Errorf("dialled %d times", n)
+	}
+	e.checkLeft(t, room.ID, room.Ghost, GhostDevice)
+	e.checkNotices(t, room.ID, room.Ghost, start, "WhatsApp call to "+e2eContact+" ended after ")
+	e2eTone(t, "fake WhatsApp leg (what the callee hears)", e2eTrim(leg.recorded(), 2*time.Second, time.Second), e2eHumanHz, e2eWAHz)
+	rec := e.recording(t, dir)
+	afterAccept := media.Samples(accepted.Sub(start)) // lk-test's recording starts about at start
+	if afterAccept < len(rec) {
+		e2eTone(t, "lk-test recording after the accept (what bob hears)", e2eTrim(rec[afterAccept:], 3*time.Second, time.Second),
+			e2eWAHz, e2eHumanHz)
+	} else {
+		t.Error("lk-test's recording ends before the accept")
+	}
+	if ms := e.kv.markers(t); len(ms) != 0 {
+		t.Errorf("markers left: %+v", ms)
+	}
+	time.Sleep(e2ePause)
+}
+
+func (e *e2eEnv) testOutboundReject(t *testing.T, x *e2eHub) {
+	room := e.rooms["A"]
+	start := time.Now()
+	key, member := e.rawJoin(t, room.ID)
+	notification := e.notify(t, room.ID, member)
+	leg := x.sess.dialled(t, 15*time.Second)
+	leg.end("rejected")
+	x.idle(t, room.ID, 15*time.Second)
+	e.rawLeave(t, room.ID, key)
+	tl := e.timeline(t, room.ID, start)
+	decl := slices.IndexFunc(tl, func(evt *event.Event) bool {
+		return evt.Sender == e.botID && rtc.DeclinedNotification(evt) == notification
+	})
+	leave := slices.IndexFunc(tl, func(evt *event.Event) bool {
+		return evt.Type.Type == rtc.CallMemberType && evt.Sender == room.Ghost && len(evt.Content.Raw) == 0
+	})
+	if decl < 0 || leave < 0 || decl > leave {
+		t.Errorf("the bot's decline at %d, the ghost's leave at %d in the timeline: want the decline first", decl, leave)
+	}
+	if slices.ContainsFunc(tl, func(evt *event.Event) bool {
+		return evt.Sender == room.Ghost && rtc.DeclinedNotification(evt) != ""
+	}) {
+		t.Error("the ghost declined after it had joined")
+	}
+	e.checkNotices(t, room.ID, room.Ghost, start, e2eContact+" declined the WhatsApp call")
+	time.Sleep(e2ePause)
+}
+
+func (e *e2eEnv) testOutboundCancel(t *testing.T, x *e2eHub) {
+	room := e.rooms["A"]
+	start := time.Now()
+	key, _ := e.rawJoin(t, room.ID)
+	leg := x.sess.dialled(t, 15*time.Second)
+	time.Sleep(time.Second)
+	e.rawLeave(t, room.ID, key)
+	x.idle(t, room.ID, 15*time.Second)
+	if got := leg.calls(); !slices.Equal(got, []string{"hangup everyone left the Matrix call"}) {
+		t.Errorf("WhatsApp leg calls %q, want the cancel", got)
+	}
+	e.checkLeft(t, room.ID, room.Ghost, GhostDevice)
+	e.checkNotices(t, room.ID, room.Ghost, start, "Call to "+e2eContact+" cancelled")
+	time.Sleep(e2ePause)
+}
+
+// testReplay redelivers bob's last join, 60 s older, in a transaction of its own, as
+// Synapse does with queued transactions after downtime.
+func (e *e2eEnv) testReplay(t *testing.T, x *e2eHub) {
+	e.mu.Lock()
+	var join *event.Event
+	for _, evt := range slices.Backward(e.tapped) {
+		if len(evt.Content.Raw) > 0 {
+			join = evt
+			break
+		}
+	}
+	e.mu.Unlock()
+	if join == nil {
+		t.Fatal("no join of bob's to replay")
+	}
+	raw, err := json.Marshal(join)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var replay map[string]any
+	if err := json.Unmarshal(raw, &replay); err != nil {
+		t.Fatal(err)
+	}
+	replay["origin_server_ts"] = time.Now().Add(-60 * time.Second).UnixMilli()
+	body, _ := json.Marshal(map[string]any{"events": []any{replay}})
+	dials := x.sess.dials.Load()
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPut,
+		strings.TrimSuffix(e.reg.URL, "/")+"/_matrix/app/v1/transactions/e2e-replay-"+fmt.Sprint(time.Now().UnixNano()),
+		bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+e.reg.ServerToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("transaction answered %s", resp.Status)
+	}
+	e2eWaitFor(t, "the replay to be ignored", 5*time.Second, func() bool {
+		return strings.Contains(e.logs.String(), `"event_id":"`+string(join.ID)+`"`) &&
+			strings.Contains(e.logs.String(), "ignoring an old call membership")
+	})
+	time.Sleep(2 * time.Second)
+	if n := x.sess.dials.Load(); n != dials {
+		t.Errorf("the replay dialled (%d dials, was %d)", n, dials)
+	}
+}
+
+func (e *e2eEnv) testTwoRooms(t *testing.T, x *e2eHub) {
+	a, b := e.rooms["A"], e.rooms["B"]
+	start := time.Now()
+	dials := x.sess.dials.Load()
+	keyA, _ := e.rawJoin(t, a.ID)
+	x.sess.dialled(t, 15*time.Second) // room A rings on WhatsApp
+	keyB, memberB := e.rawJoin(t, b.ID)
+	e2eWaitFor(t, "the refusal notice", 10*time.Second, func() bool {
+		return len(e.notices(t, b.ID, e.botID, start)) > 0
+	})
+	// Element Call's notification comes after the refusal.
+	notification := e.notify(t, b.ID, memberB)
+	e2eWaitFor(t, "the declines", 10*time.Second, func() bool {
+		return len(e.decliners(t, b.ID, notification, start)) == 2
+	})
+	if got := e.decliners(t, b.ID, notification, start); !slices.Equal(got, []id.UserID{e.botID, b.Ghost}) {
+		t.Errorf("declines from %v, want the bot's and the ghost's", got)
+	}
+	if got := e.notices(t, b.ID, e.botID, start); !slices.Equal(got, []string{noticeBusy.text}) {
+		t.Errorf("bot notices %q", got)
+	}
+	if c := e.stateContent(t, b.ID, rtc.CallMemberType, rtc.StateKey(b.Ghost, GhostDevice, "10")); len(c) > 0 {
+		t.Error("the ghost joined the refused call")
+	}
+	if n := x.sess.dials.Load() - dials; n != 1 {
+		t.Errorf("dialled %d times, want only room A's", n)
+	}
+	e.rawLeave(t, b.ID, keyB)
+	e.rawLeave(t, a.ID, keyA)
+	x.idle(t, a.ID, 15*time.Second)
+	time.Sleep(e2ePause)
+}
+
+// testKillRestart: a hub dies mid-call and a new one attaches the same login; its sweep
+// clears the ghost's membership long before the delayed leave would, and the next
+// trigger calls. The kill is simulated in this process: from then on none of the old
+// hub's requests reaches the homeserver and none of its KV writes the store, so nothing
+// of its teardown gets out, as after a kill -9 (its goroutines run on, without effect).
+func (e *e2eEnv) testKillRestart(t *testing.T, x *e2eHub) {
+	e.cur.Store(nil)
+	x.h.Detach(x.l.key) // the first hub is done; the "killed" one is new
+	room := e.rooms["A"]
+	var killed atomic.Bool
+	dead := &http.Client{Transport: deadTransport{killed: &killed, rt: http.DefaultTransport}}
+	h1 := e.newHub(t, func(user id.UserID) *mautrix.Client {
+		cli := e.as.NewMautrixClient(user)
+		cli.Client = dead
+		cli.DefaultHTTPRetries = 0
+		return cli
+	}, dead, deadKV{killed: &killed, kv: e.kv})
+	start := time.Now()
+	leg := h1.offer(t, "E2E-IN-KILL", room.Peer)
+	e.waitRing(t, start)
+	if c := e.stateContent(t, room.ID, rtc.CallMemberType, rtc.StateKey(room.Ghost, GhostDevice, "10")); len(c) == 0 {
+		t.Fatal("the ghost is not in the call")
+	}
+	if ms := e.kv.markers(t); len(ms) != 1 || ms[0].User != room.Ghost {
+		t.Fatalf("markers mid-call %+v", ms)
+	}
+	killed.Store(true)
+	e.cur.Store(nil)
+	killedAt := time.Now()
+	t.Cleanup(func() { leg.end("test over"); h1.h.Detach(h1.l.key) })
+
+	x2 := e.newHub(t, e.as.NewMautrixClient, nil, nil) // the restart; attach waits for the sweep
+	swept := time.Since(killedAt)
+	if c := e.stateContent(t, room.ID, rtc.CallMemberType, rtc.StateKey(room.Ghost, GhostDevice, "10")); len(c) > 0 {
+		t.Fatalf("the ghost's membership is still there %v after the kill", swept)
+	}
+	if swept > 10*time.Second || !strings.Contains(e.logs.String(), "cleared a call membership left over from the last run") {
+		t.Errorf("swept %v after the kill (the delayed leave fires after ≥ 14 s), log line present: %v", swept,
+			strings.Contains(e.logs.String(), "cleared a call membership"))
+	}
+	if ms := e.kv.markers(t); len(ms) != 0 {
+		t.Errorf("markers after the sweep %+v", ms)
+	}
+	time.Sleep(e2ePause)
+	start = time.Now()
+	key, _ := e.rawJoin(t, room.ID)
+	x2.sess.dialled(t, 15*time.Second)
+	e.rawLeave(t, room.ID, key)
+	x2.idle(t, room.ID, 15*time.Second)
+	e.checkNotices(t, room.ID, room.Ghost, start, "Call to "+e2eContact+" cancelled")
+	x2.h.Detach(x2.l.key)
+}
+
+// deadTransport fails every request once killed.
+type deadTransport struct {
+	killed *atomic.Bool
+	rt     http.RoundTripper
+}
+
+func (d deadTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if d.killed.Load() {
+		return nil, errKilled
+	}
+	return d.rt.RoundTrip(r)
+}
+
+var errKilled = errors.New("process killed")
+
+// deadKV fails every KV operation once killed: a dead process writes nothing.
+type deadKV struct {
+	killed *atomic.Bool
+	kv     KV
+}
+
+func (d deadKV) Get(ctx context.Context, key string) (string, error) {
+	if d.killed.Load() {
+		return "", errKilled
+	}
+	return d.kv.Get(ctx, key)
+}
+
+func (d deadKV) Set(ctx context.Context, key, value string) error {
+	if d.killed.Load() {
+		return errKilled
+	}
+	return d.kv.Set(ctx, key, value)
+}
+
+func (d deadKV) Delete(ctx context.Context, key string) error {
+	if d.killed.Load() {
+		return errKilled
+	}
+	return d.kv.Delete(ctx, key)
+}
+
+// e2eSession is a connected fake WhatsApp session whose Dial hands out e2eLegs.
+type e2eSession struct {
+	dials atomic.Int32
+	legs  chan *e2eLeg
+}
+
+func (s *e2eSession) Connected() bool { return true }
+
+func (s *e2eSession) Dial(context.Context, types.JID, zerolog.Logger) (bridge.OutboundLeg, error) {
+	s.dials.Add(1)
+	leg := newE2ELeg()
+	s.legs <- leg
+	return leg, nil
+}
+
+func (s *e2eSession) Label(context.Context, types.JID) string { return e2eContact }
+
+func (s *e2eSession) LID(_ context.Context, peer types.JID) types.JID { return peer }
+
+func (s *e2eSession) dialled(t *testing.T, timeout time.Duration) *e2eLeg {
+	t.Helper()
+	select {
+	case leg := <-s.legs:
+		t.Cleanup(leg.close)
+		return leg
+	case <-time.After(timeout):
+		t.Fatal("nothing was dialled")
+		return nil
+	}
+}
+
+// e2eLeg is the fake WhatsApp leg of pkg/bridge's e2e: once answered (inbound) or
+// accepted (outbound) its far side says 440 Hz, and it pulls what it sends in 60 ms
+// frames as meowcaller does, recording it from the answer on.
+type e2eLeg struct {
+	say      *media.Clip
+	tx       media.Switch
+	ready    chan struct{}
+	accepted chan struct{}
+	done     chan struct{}
+	stop     chan struct{}
+
+	mu       sync.Mutex
+	log      []string // "answer", "reject", "hangup <reason>", "play nil"
+	answered bool
+	rec      []float32
+	reason   string
+	closed   bool
+}
+
+func newE2ELeg() *e2eLeg {
+	l := &e2eLeg{say: media.NewClip(e2eSine(e2eWAHz), true), ready: make(chan struct{}),
+		accepted: make(chan struct{}), done: make(chan struct{}), stop: make(chan struct{})}
+	go l.pull()
+	return l
+}
+
+func (l *e2eLeg) pull() {
+	tick := time.NewTicker(60 * time.Millisecond)
+	defer tick.Stop()
+	buf := make([]float32, media.Samples(60*time.Millisecond))
+	for {
+		select {
+		case <-l.stop:
+			return
+		case <-l.done:
+			return
+		case <-tick.C:
+		}
+		if !l.tx.ReadPCM(buf) {
+			clear(buf)
+		}
+		l.mu.Lock()
+		if l.answered {
+			l.rec = append(l.rec, buf...)
+		}
+		l.mu.Unlock()
+	}
+}
+
+func (l *e2eLeg) record(s string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.log = append(l.log, s)
+}
+
+func (l *e2eLeg) calls() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.log)
+}
+
+func (l *e2eLeg) recorded() []float32 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.rec)
+}
+
+func (l *e2eLeg) end(reason string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	select {
+	case <-l.done:
+	default:
+		l.reason = reason
+		close(l.done)
+	}
+}
+
+func (l *e2eLeg) close() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.closed {
+		l.closed = true
+		close(l.stop)
+	}
+}
+
+func (l *e2eLeg) Play(src media.Source) {
+	if src == nil {
+		l.record("play nil")
+	}
+	l.tx.Set(src)
+}
+func (l *e2eLeg) AudioOut() media.Source { return l }
+
+// ReadPCM is AudioOut: the far side's tone once answered.
+func (l *e2eLeg) ReadPCM(dst []float32) bool {
+	l.mu.Lock()
+	answered := l.answered
+	l.mu.Unlock()
+	return answered && l.say.ReadPCM(dst)
+}
+func (l *e2eLeg) Hangup(reason string)  { l.record("hangup " + reason); l.end(reason) }
+func (l *e2eLeg) Done() <-chan struct{} { return l.done }
+func (l *e2eLeg) EndReason() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.reason
+}
+func (l *e2eLeg) Answer() error { l.record("answer"); l.pickUp(); return nil }
+
+// accept is the callee accepting the outgoing call.
+func (l *e2eLeg) accept() { l.pickUp(); close(l.accepted) }
+
+func (l *e2eLeg) pickUp() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.answered {
+		l.answered = true
+		close(l.ready)
+	}
+}
+func (l *e2eLeg) Accepted() <-chan struct{} { return l.accepted }
+func (l *e2eLeg) Refused() bool             { return false }
+func (l *e2eLeg) Reject() error             { l.record("reject"); l.end("rejected"); return nil }
+func (l *e2eLeg) Ready() <-chan struct{}    { return l.ready }
+
+// Stats reports a second of inbound audio per call once answered, so the watchdog
+// stays quiet.
+func (l *e2eLeg) Stats() (rx, tx media.RingStats) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.answered {
+		rx.In = media.SampleRate
+	}
+	return rx, tx
+}
+
+// e2eRing is a ring notification as bob's /notifications lists it.
+type e2eRing struct {
+	ID      id.EventID
+	Sender  id.UserID
+	Content map[string]any
+	Actions []any
+}
+
+// waitRing waits for bob's /notifications to list a new ring sent after since.
+func (e *e2eEnv) waitRing(t *testing.T, since time.Time) e2eRing {
+	t.Helper()
+	var resp struct {
+		Notifications []struct {
+			Actions []any `json:"actions"`
+			Event   struct {
+				ID      id.EventID     `json:"event_id"`
+				Sender  id.UserID      `json:"sender"`
+				Type    string         `json:"type"`
+				TS      int64          `json:"origin_server_ts"`
+				Content map[string]any `json:"content"`
+			} `json:"event"`
+		} `json:"notifications"`
+	}
+	u := e.human.BuildURLWithQuery(mautrix.ClientURLPath{"v3", "notifications"}, map[string]string{"limit": "20"})
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(250 * time.Millisecond) {
+		resp.Notifications = nil
+		if _, err := e.human.MakeRequest(t.Context(), http.MethodGet, u, nil, &resp); err != nil {
+			t.Fatalf("GET /notifications: %v", err)
+		}
+		for _, n := range resp.Notifications {
+			if n.Event.Type == rtc.NotificationType && n.Event.TS >= since.UnixMilli() && !e.rings[n.Event.ID] {
+				e.rings[n.Event.ID] = true
+				return e2eRing{ID: n.Event.ID, Sender: n.Event.Sender, Content: n.Event.Content, Actions: n.Actions}
+			}
+		}
+	}
+	t.Fatal("bob's /notifications never listed the ring")
+	return e2eRing{}
+}
+
+// checkRing: the ghost rings bob only (the bot is a service member), with Synapse's
+// msc4075 push actions.
+func (e *e2eEnv) checkRing(t *testing.T, r e2eRing) {
+	t.Helper()
+	mentions, _ := r.Content["m.mentions"].(map[string]any)
+	if r.Sender != e.rooms["A"].Ghost || !reflect.DeepEqual(mentions["user_ids"], []any{string(e.human.UserID)}) ||
+		r.Content["notification_type"] != "ring" {
+		got, _ := json.Marshal(r.Content)
+		t.Errorf("ring from %s: %s; want the ghost ringing bob only", r.Sender, got)
+	}
+	wantActions := []any{"notify", map[string]any{"set_tweak": "sound", "value": "ring"}}
+	if !reflect.DeepEqual(r.Actions, wantActions) {
+		got, _ := json.Marshal(r.Actions)
+		t.Errorf("push actions = %s, want notify + sound ring", got)
+	}
+}
+
+// decline declines notification as bob, in Element X's shape.
+func (e *e2eEnv) decline(t *testing.T, room id.RoomID, notification id.EventID) {
+	t.Helper()
+	if err := rtc.Decline(t.Context(), e.human, room, notification); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// rawJoin sends a call.member for bob without joining LiveKit, as Element Call's first
+// step; it returns the state key and the event ID.
+func (e *e2eEnv) rawJoin(t *testing.T, room id.RoomID) (string, id.EventID) {
+	t.Helper()
+	svc, err := rtc.ServiceURL(t.Context(), e.human)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := rtc.StateKey(e.human.UserID, "E2ERAW", "10")
+	resp, err := e.human.SendStateEvent(t.Context(), room, rtc.CallMemberEventType, key,
+		rtc.MemberContent(e.human.UserID, "E2ERAW", svc, room))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { e.rawLeave(t, room, key) })
+	return key, resp.EventID
+}
+
+func (e *e2eEnv) rawLeave(t *testing.T, room id.RoomID, key string) {
+	if _, err := e.human.SendStateEvent(context.Background(), room, rtc.CallMemberEventType, key, map[string]any{}); err != nil {
+		t.Error(err)
+	}
+}
+
+// notify sends Element Call's ring notification for bob's membership member.
+func (e *e2eEnv) notify(t *testing.T, room id.RoomID, member id.EventID) id.EventID {
+	t.Helper()
+	resp, err := e.human.SendMessageEvent(t.Context(), room, rtc.NotificationEventType, map[string]any{
+		"m.mentions": map[string]any{"user_ids": []any{}, "room": true}, "notification_type": "ring",
+		"m.relates_to": map[string]any{"rel_type": "m.reference", "event_id": member},
+		"sender_ts":    time.Now().UnixMilli(), "lifetime": 30000, "m.call.intent": "audio"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.EventID
+}
+
+// timeline is room's timeline since since, oldest first.
+func (e *e2eEnv) timeline(t *testing.T, room id.RoomID, since time.Time) []*event.Event {
+	t.Helper()
+	resp, err := e.human.Messages(t.Context(), room, "", "", mautrix.DirectionBackward, nil, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []*event.Event
+	for _, evt := range resp.Chunk {
+		if evt.Timestamp >= since.UnixMilli() {
+			out = append(out, evt)
+		}
+	}
+	slices.Reverse(out)
+	return out
+}
+
+// notices are the message bodies from sender in room since since.
+func (e *e2eEnv) notices(t *testing.T, room id.RoomID, sender id.UserID, since time.Time) []string {
+	t.Helper()
+	var got []string
+	for _, evt := range e.timeline(t, room, since) {
+		if evt.Type.Type == event.EventMessage.Type && evt.Sender == sender {
+			if body, _ := evt.Content.Raw["body"].(string); body != "" {
+				got = append(got, body)
+			}
+		}
+	}
+	return got
+}
+
+// checkNotices: sender posted exactly one notice since start, beginning with want (no
+// start notice in a portal).
+func (e *e2eEnv) checkNotices(t *testing.T, room id.RoomID, sender id.UserID, start time.Time, want string) {
+	t.Helper()
+	var got []string
+	e2eWaitFor(t, "the end notice", 10*time.Second, func() bool {
+		got = e.notices(t, room, sender, start)
+		return len(got) > 0
+	})
+	if len(got) != 1 || !strings.HasPrefix(got[0], want) {
+		t.Errorf("notices from %s = %q, want one starting %q", sender, got, want)
+	}
+}
+
+// decliners are the senders of declines of notification in room since since.
+func (e *e2eEnv) decliners(t *testing.T, room id.RoomID, notification id.EventID, since time.Time) []id.UserID {
+	var out []id.UserID
+	for _, evt := range e.timeline(t, room, since) {
+		if rtc.DeclinedNotification(evt) == notification {
+			out = append(out, evt.Sender)
+		}
+	}
+	return out
+}
+
+func (e *e2eEnv) stateContent(t *testing.T, room id.RoomID, typ, key string) map[string]any {
+	t.Helper()
+	var content map[string]any
+	err := e.human.StateEvent(t.Context(), room, event.Type{Type: typ, Class: event.StateEventType}, key, &content)
+	if err != nil && !errors.Is(err, mautrix.MNotFound) {
+		t.Fatal(err)
+	}
+	return content
+}
+
+func (e *e2eEnv) stateEventID(t *testing.T, room id.RoomID, typ, key string) id.EventID {
+	t.Helper()
+	evt, err := e.human.FullStateEvent(t.Context(), room, event.Type{Type: typ, Class: event.StateEventType}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return evt.ID
+}
+
+// eventLevel is the power level call.member needs in room.
+func (e *e2eEnv) eventLevel(t *testing.T, room id.RoomID) int {
+	t.Helper()
+	pl := &event.PowerLevelsEventContent{}
+	if err := e.human.StateEvent(t.Context(), room, event.StatePowerLevels, "", pl); err != nil {
+		t.Fatal(err)
+	}
+	return pl.GetEventLevel(rtc.CallMemberEventType)
+}
+
+// checkLeft: user's membership on device is {} after the call.
+func (e *e2eEnv) checkLeft(t *testing.T, room id.RoomID, user id.UserID, device id.DeviceID) {
+	t.Helper()
+	if c := e.stateContent(t, room, rtc.CallMemberType, rtc.StateKey(user, device, "10")); len(c) != 0 {
+		t.Errorf("%s's call.member is %v after the call, want {}", user, c)
+	}
+}
+
+func (e *e2eEnv) dir(t *testing.T, name string) string {
+	t.Helper()
+	dir := filepath.Join(e.workdir, name)
+	os.RemoveAll(dir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// recording is lk-test's one recording in dir (the ghost's track).
+func (e *e2eEnv) recording(t *testing.T, dir string) []float32 {
+	t.Helper()
+	files, _ := filepath.Glob(filepath.Join(dir, "rx-*.wav"))
+	if len(files) != 1 {
+		t.Fatalf("lk-test recordings %q, want one (the ghost's track)", files)
+	}
+	rec, err := media.ReadWAVFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rec
+}
+
+// e2eLKTest is lk-test running as bob.
+type e2eLKTest struct {
+	log  string
+	done chan error
+}
+
+// lkTest starts lk-test as bob in portal A: it joins (its call.member is what Element
+// Call sends), publishes 660 Hz, records the others' tracks and leaves after dur.
+func (e *e2eEnv) lkTest(t *testing.T, dir string, dur time.Duration) *e2eLKTest {
+	t.Helper()
+	return e.lkTestAs(t, dir, dur, "-session", filepath.Join(e.workdir, "human-session.json"),
+		"-hs", e.hs, "-user", string(e.human.UserID), "-device", "LKHUMAN")
+}
+
+// lkTestAs is lkTest as whoever the login flags name.
+func (e *e2eEnv) lkTestAs(t *testing.T, dir string, dur time.Duration, login ...string) *e2eLKTest {
+	t.Helper()
+	logf, err := os.Create(filepath.Join(dir, "lk-test.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := append([]string{"lk-test"}, login...)
+	args = append(args, "-tone", fmt.Sprint(e2eHumanHz), "-max-duration", dur.String(), "-record-dir", dir,
+		string(e.rooms["A"].ID))
+	cmd := exec.Command(e.lktest, args...)
+	cmd.Env = append(os.Environ(), "WA_RTC_PASSWORD="+e.password, "NO_COLOR=1")
+	cmd.Stdout, cmd.Stderr = logf, logf
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	l := &e2eLKTest{log: logf.Name(), done: make(chan error, 1)}
+	go func() { l.done <- cmd.Wait(); logf.Close() }()
+	t.Cleanup(func() { cmd.Process.Kill() })
+	return l
+}
+
+func (l *e2eLKTest) wait(t *testing.T) {
+	t.Helper()
+	select {
+	case err := <-l.done:
+		t.Logf("lk-test exited: %v (log: %s)", err, l.log)
+	case <-time.After(45 * time.Second):
+		t.Error("lk-test did not exit")
+	}
+}
+
+func e2eClient(t *testing.T, hs, token string) *mautrix.Client {
+	t.Helper()
+	cli, err := mautrix.NewClient(hs, "", token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	who, err := cli.Whoami(t.Context())
+	if err != nil {
+		t.Fatalf("whoami: %v", err)
+	}
+	cli.UserID, cli.DeviceID = who.UserID, who.DeviceID
+	return cli
+}
+
+func e2eWaitFor(t *testing.T, what string, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(timeout); !cond(); time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+// e2eSine is one second of a 0.3 sine at hz (a whole number of periods: it loops
+// without a click).
+func e2eSine(hz int) []float32 {
+	s := make([]float32, media.SampleRate)
+	for i := range s {
+		s[i] = 0.3 * float32(math.Sin(2*math.Pi*float64(hz)*float64(i)/media.SampleRate))
+	}
+	return s
+}
+
+func e2eTrim(x []float32, head, tail time.Duration) []float32 {
+	h, tl := media.Samples(head), media.Samples(tail)
+	if len(x) < h+tl {
+		return nil
+	}
+	return x[h : len(x)-tl]
+}
+
+// e2eTone checks that every whole second of x carries want (amplitude ≥ 0.1, the
+// sources send 0.3) and none of others (each ≤ a tenth of want).
+func e2eTone(t *testing.T, what string, x []float32, want int, others ...int) {
+	t.Helper()
+	secs := len(x) / media.SampleRate
+	if secs < 3 {
+		t.Errorf("%s: only %d whole seconds of audio", what, secs)
+		return
+	}
+	bad := 0
+	for i := range secs {
+		w := x[i*media.SampleRate : (i+1)*media.SampleRate]
+		a := e2eGoertzel(w, want)
+		clean := a >= 0.1
+		for _, other := range others {
+			clean = clean && e2eGoertzel(w, other) <= a/10
+		}
+		if !clean {
+			bad++
+		}
+	}
+	t.Logf("%s: %d of %d s carry a clean %d Hz", what, secs-bad, secs, want)
+	if bad > 0 {
+		t.Errorf("%s: %d of %d seconds lack a clean %d Hz", what, bad, secs, want)
+	}
+}
+
+// e2eGoertzel is the amplitude of the hz component of x.
+func e2eGoertzel(x []float32, hz int) float64 {
+	c := 2 * math.Cos(2*math.Pi*float64(hz)/media.SampleRate)
+	var s1, s2 float64
+	for _, v := range x {
+		s1, s2 = float64(v)+c*s1-s2, s1
+	}
+	return 2 * math.Sqrt(s1*s1+s2*s2-c*s1*s2) / float64(len(x))
+}

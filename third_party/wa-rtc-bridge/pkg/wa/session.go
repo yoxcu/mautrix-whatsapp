@@ -1,0 +1,292 @@
+// Package wa is the WhatsApp side: the call layer attached to a whatsmeow client
+// (Attach) and the call Leg around meowcaller. Who creates, pairs and connects the
+// client stays outside: cmd/ for the standalone bridge, mautrix-whatsapp in the fork
+// (§7b), so this package needs no store driver and sets no whatsmeow globals.
+package wa
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/purpshell/meowcaller"
+	"github.com/rs/zerolog"
+	"go.mau.fi/whatsmeow"
+	waBinary "go.mau.fi/whatsmeow/binary"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+
+	"wa-rtc-bridge/pkg/logid"
+)
+
+// MaxOfferAge is how old an offer may be and still be answered. whatsmeow replays
+// offers that arrived while we were offline; those calls are long over (design §0).
+const MaxOfferAge = 45 * time.Second
+
+// labelTimeout bounds Label's store lookups.
+const labelTimeout = 5 * time.Second
+
+// Session is one linked WhatsApp device with meowcaller attached.
+type Session struct {
+	WA    *whatsmeow.Client
+	Calls *meowcaller.Client
+	log   zerolog.Logger
+	// signalling is the level of the offer and accept lines; see SetSignallingLevel.
+	signalling zerolog.Level
+
+	mu     sync.Mutex
+	offers map[string]time.Time // call ID → offer timestamp, until OnIncomingCall consumes it
+}
+
+// Attach attaches the call layer to cli, which must not be connected yet: meowcaller
+// hooks whatsmeow's node handlers, which races the receive loop once it runs (and
+// meowcaller only logs that). Attach registers its own event handler and then
+// meowcaller's, so attach before registering handlers that may return false: whatsmeow
+// stops dispatching an event at the first one that does. It does not touch
+// store.DeviceProps; whoever pairs the device owns those globals.
+func Attach(cli *whatsmeow.Client, log zerolog.Logger) (*Session, error) {
+	if cli.IsConnected() {
+		return nil, errors.New("attach the call layer before connecting to WhatsApp")
+	}
+	s := &Session{WA: cli, log: log, signalling: zerolog.DebugLevel, offers: make(map[string]time.Time)}
+	// Registered before meowcaller's handler, so it runs first (whatsmeow dispatches in
+	// registration order) and the timestamp is known when OnIncomingCall fires.
+	cli.AddEventHandler(s.preHandle)
+	s.Calls = meowcaller.NewClient(cli, meowcaller.WithLogger(log.With().Str("mod", "meowcaller").Logger()))
+	return s, nil
+}
+
+// SetSignallingLevel sets the level of the lines for every offer and accept stanza, from
+// any device (Debug after Attach; wa-test shows them). Call it before connecting.
+func (s *Session) SetSignallingLevel(level zerolog.Level) { s.signalling = level }
+
+// preHandle runs before meowcaller for every event. It records offer timestamps and the
+// caller's LID↔PN mapping, and logs the call stanzas meowcaller does not explain: which
+// device accepted, rejected or ended a call, and an offer's ended-shaped attributes. The
+// devices are named by LogJID.
+func (s *Session) preHandle(evt any) {
+	switch e := evt.(type) {
+	case *events.CallOffer:
+		s.mu.Lock()
+		for id, at := range s.offers { // offers meowcaller never surfaces (ended)
+			if time.Since(at) > MaxOfferAge {
+				delete(s.offers, id)
+			}
+		}
+		s.offers[e.CallID] = e.Timestamp
+		s.mu.Unlock()
+		// whatsmeow does not persist the offer's caller_pn/caller_lid; without this a
+		// stranger's number is usually unknown to Describe.
+		s.WA.StoreLIDPNMapping(s.WA.BackgroundEventCtx, e.CallCreator, e.CallCreatorAlt)
+		// An ended-shaped offer (another device answered or declined) carries these;
+		// meowcaller logs it with its call ID only.
+		ended, reason := nodeAttr(e.Data, "is_call_ended"), nodeAttr(e.Data, "terminate_reason")
+		s.log.WithLevel(s.signalling).Str("call_id", e.CallID).Str("from", s.LogJID(s.WA.BackgroundEventCtx, e.From)).
+			Str("is_call_ended", ended).Str("terminate_reason", reason).Msg("whatsapp call offer")
+	case *events.CallAccept:
+		s.log.WithLevel(s.signalling).Str("call_id", e.CallID).Str("from", s.LogJID(s.WA.BackgroundEventCtx, e.From)).
+			Msg("whatsapp call accepted by a device")
+	// Diagnostics only: meowcaller logs a reject without its reason, and ends the call
+	// on a reject or terminate from any of the peer's devices (meowcaller #25, #39).
+	case *events.CallReject:
+		s.log.Info().Str("call_id", e.CallID).Str("from", s.LogJID(s.WA.BackgroundEventCtx, e.From)).
+			Str("reason", nodeAttr(e.Data, "reason")).
+			Msg("whatsapp call rejected by a peer device")
+	case *events.CallTerminate:
+		s.log.Info().Str("call_id", e.CallID).Str("from", s.LogJID(s.WA.BackgroundEventCtx, e.From)).Str("reason", e.Reason).
+			Msg("whatsapp call terminated by a peer device")
+	}
+}
+
+// OnIncomingCall registers the handler for fresh 1:1 offers; stale replayed offers and
+// group offers are logged and ignored. fn runs on whatsmeow's event goroutine (under its
+// handler lock), after meowcaller's preaccept: it must not block or call AddEventHandler
+// (design §5).
+func (s *Session) OnIncomingCall(fn func(call *meowcaller.Call, offeredAt time.Time)) {
+	s.Calls.OnIncomingCall(func(call *meowcaller.Call) {
+		_, group := call.GroupState()
+		if at, ok := s.admit(call.ID(), s.LID(s.WA.BackgroundEventCtx, call.Peer()), group); ok {
+			fn(call, at)
+		}
+	})
+}
+
+// admit is OnIncomingCall's filter for an offer meowcaller surfaced: it consumes the
+// offer's timestamp and reports whether the offer is fresh and 1:1. peer is the caller's
+// LID, for the log.
+func (s *Session) admit(callID string, peer types.JID, group bool) (offeredAt time.Time, ok bool) {
+	s.mu.Lock()
+	at, known := s.offers[callID]
+	delete(s.offers, callID)
+	s.mu.Unlock()
+	log := s.log.With().Str("call_id", callID).Str("peer", peer.String()).Logger()
+	if !known {
+		log.Warn().Msg("offer timestamp unknown; treating call as fresh")
+		at = time.Now()
+	}
+	if age := time.Since(at); age > MaxOfferAge {
+		log.Info().Float64("age_s", age.Seconds()).Msg("ignoring stale call offer (replayed after being offline)")
+		return at, false
+	}
+	if group {
+		log.Info().Msg("ignoring group call offer")
+		return at, false
+	}
+	return at, true
+}
+
+// ErrNotOnWhatsApp is Resolve's error for a number without a WhatsApp account.
+var ErrNotOnWhatsApp = errors.New("not on WhatsApp")
+
+// Resolve looks up the WhatsApp account of number ("+<digits>", E.164) with a usync
+// query. The JID is a LID or a phone-number JID; whatsmeow stores the mapping between
+// the two, so Dial and Describe need no further query. A number without an account
+// gives an error wrapping ErrNotOnWhatsApp that reads "+49… is not on WhatsApp".
+func (s *Session) Resolve(ctx context.Context, number string) (types.JID, error) {
+	resp, err := s.WA.IsOnWhatsApp(ctx, []string{number}) // with the "+", as its doc wants
+	if err != nil {
+		return types.EmptyJID, fmt.Errorf("look up %s: %w", number, err)
+	}
+	return resolved(number, resp)
+}
+
+// resolved picks the account from IsOnWhatsApp's answer for a single number (as
+// mautrix-whatsapp does).
+func resolved(number string, resp []types.IsOnWhatsAppResponse) (types.JID, error) {
+	switch {
+	case len(resp) == 0:
+		return types.EmptyJID, fmt.Errorf("look up %s: empty response", number)
+	case !resp[0].IsIn:
+		return types.EmptyJID, fmt.Errorf("%s is %w", number, ErrNotOnWhatsApp)
+	}
+	return resp[0].JID, nil
+}
+
+// Dial places a 1:1 voice call to jid (a LID or a phone-number JID, as from Resolve)
+// and wires it as a Leg; it returns once the offer is sent. Leg.Accepted is closed when
+// the callee accepts, Done when the call ends unanswered (rejected, the callee's
+// terminate, refused by the server). meowcaller starts media at the offer ack, while it
+// still rings: the leg's source is pulled (silence until Play) from then on. Dial fails
+// if any one of the callee's devices cannot be keyed.
+func (s *Session) Dial(ctx context.Context, jid types.JID, log zerolog.Logger) (*Leg, error) {
+	call, err := s.Calls.Call(ctx, jid.String())
+	if err != nil {
+		return nil, fmt.Errorf("place call: %w", err)
+	}
+	// meowcaller cannot take callbacks before the call starts, and OnEnd does not replay:
+	// an error ack between Call returning and the wiring ends the call unseen.
+	leg := NewLeg(call, DefaultRing, log.With().Str("call_id", call.ID()).Logger())
+	if call.State() == meowcaller.CallPhaseEnded {
+		return nil, errors.New("place call: WhatsApp ended the call at once (probably refused the offer; reason lost)")
+	}
+	return leg, nil
+}
+
+// nodeAttr is an optional attribute of a call stanza's child, which whatsmeow does not
+// parse (a reject's reason, an offer's is_call_ended); "" if absent.
+func nodeAttr(data *waBinary.Node, name string) string {
+	if data == nil {
+		return ""
+	}
+	return data.AttrGetter().OptionalString(name)
+}
+
+// LID is the peer jid as the call logs name it: never by its number (m5-plan §10). That
+// is jid without its device unless it is a phone-number JID (also a hosted device's,
+// @hosted), whose LID is looked up in the store; the empty JID if none is known.
+func (s *Session) LID(ctx context.Context, jid types.JID) types.JID {
+	jid = jid.ToNonAD()
+	if !phoneNumberJID(jid) {
+		return jid
+	}
+	// The store maps the account's phone-number JID, also for a hosted device.
+	jid.Server = types.DefaultUserServer
+	lid, err := s.WA.Store.LIDs.GetLIDForPN(ctx, jid) // empty + nil error = unknown
+	if err != nil {
+		s.log.Debug().Err(err).Msg("LID lookup for a phone-number JID failed")
+		return types.EmptyJID
+	}
+	return lid
+}
+
+// LogJID is jid (a device or a user) as the logs name it, never by its number (m5-plan
+// §10): a phone-number JID (phoneNumberJID) becomes its stored LID, with jid's device,
+// or, with no LID known, the number's logid.Hash ("pn-<hash>@s.whatsapp.net"). Other
+// JIDs (LIDs) are kept as they are.
+func (s *Session) LogJID(ctx context.Context, jid types.JID) string {
+	if !phoneNumberJID(jid) {
+		return jid.String()
+	}
+	if lid := s.LID(ctx, jid); !lid.IsEmpty() {
+		lid.Device = jid.Device
+		return lid.String()
+	}
+	jid.User = "pn-" + logid.Hash(jid.User)
+	return jid.String()
+}
+
+// phoneNumberJID reports whether jid's user is a phone number: a phone-number JID, or a
+// hosted (Cloud API) device's, which whatsmeow names <number>:99@hosted.
+func phoneNumberJID(jid types.JID) bool {
+	return jid.Server == types.DefaultUserServer || jid.Server == types.HostedServer
+}
+
+// Describe returns what the store knows about a peer, best effort: its name (from the
+// contact list or push name) and its number as "+<digits>"; either may be "". jid may
+// be a LID or a phone-number JID (call.Peer()); the other one is looked up.
+func (s *Session) Describe(ctx context.Context, jid types.JID) (name, number string) {
+	jid = jid.ToNonAD()
+	debug := func(err error) *zerolog.Event { // named by LogJID, only when it fails
+		return s.log.Debug().Err(err).Str("jid", s.LogJID(ctx, jid))
+	}
+	alt, err := s.WA.Store.GetAltJID(ctx, jid) // empty + nil error = unknown
+	if err != nil {
+		debug(err).Msg("describe: alternate JID lookup failed")
+	}
+	for _, j := range []types.JID{jid, alt.ToNonAD()} {
+		if j.IsEmpty() {
+			continue
+		}
+		if number == "" && j.Server == types.DefaultUserServer {
+			number = "+" + j.User
+		}
+		if name != "" {
+			continue
+		}
+		c, err := s.WA.Store.Contacts.GetContact(ctx, j)
+		if err != nil {
+			debug(err).Str("contact", s.LogJID(ctx, j)).Msg("describe: contact lookup failed")
+			continue
+		}
+		if c.Found {
+			name = cmp.Or(c.FullName, c.FirstName, c.PushName, c.BusinessName)
+		}
+	}
+	return name, number
+}
+
+// Label names the WhatsApp side in notices: "Name (+number)", either alone, or "an
+// unknown caller". The name and number come from Describe (bounded to 5 s); dialled,
+// the number as dialled ("" for an incoming call), stands in for an unknown number.
+func (s *Session) Label(ctx context.Context, jid types.JID, dialled string) string {
+	dctx, cancel := context.WithTimeout(ctx, labelTimeout)
+	defer cancel()
+	name, number := s.Describe(dctx, jid)
+	return label(name, cmp.Or(number, dialled))
+}
+
+// label is Label's text for what is known.
+func label(name, number string) string {
+	switch {
+	case name != "" && number != "":
+		return name + " (" + number + ")"
+	case name != "":
+		return name
+	case number != "":
+		return number
+	}
+	return "an unknown caller"
+}

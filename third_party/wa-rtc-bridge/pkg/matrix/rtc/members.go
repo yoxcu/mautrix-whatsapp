@@ -1,0 +1,69 @@
+package rtc
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
+)
+
+// ActiveMember reports whether a call.member state event is a live membership in the
+// room's call: non-empty content with application "m.call" and call_id "" (the room
+// slot) that has not expired. Expiry is (created_ts or origin_server_ts) + (expires or
+// 4 h), as js-sdk computes it with DEFAULT_EXPIRE_DURATION (Element Call's view); ruma
+// would treat a missing expires as inactive, which no client sends. Like js-sdk it does
+// not check scope. Nor does it check that the sender is joined to the room, which
+// js-sdk does (isValidMembership): CallMembers and RunInbound do that from the room's
+// m.room.member state.
+func ActiveMember(evt *event.Event, now time.Time) bool {
+	if evt.Type.Type != CallMemberType {
+		return false
+	}
+	var content struct {
+		Application string  `json:"application"`
+		CallID      *string `json:"call_id"` // js-sdk requires a string
+		CreatedTS   *int64  `json:"created_ts"`
+		Expires     *int64  `json:"expires"`
+	}
+	if err := decodeContent(evt, &content); err != nil ||
+		content.Application != "m.call" || content.CallID == nil || *content.CallID != "" {
+		return false
+	}
+	since, expires := evt.Timestamp, memberExpires.Milliseconds()
+	if content.CreatedTS != nil {
+		since = *content.CreatedTS
+	}
+	if content.Expires != nil {
+		expires = *content.Expires
+	}
+	return now.UnixMilli() < since+expires
+}
+
+// CallMember is one call.member state event as CallMembers reads it.
+type CallMember struct {
+	Sender id.UserID
+	// Timestamp is the event's origin_server_ts (ms). It orders the event against
+	// others for the same state key, which all come from the sender's homeserver.
+	Timestamp int64
+	// Active: ActiveMember, and the sender is joined to the room.
+	Active bool
+}
+
+// CallMembers reads the room state and returns every call.member state event in it
+// (left and expired ones too, ours included): state key → CallMember, active as of now.
+func CallMembers(ctx context.Context, cli *mautrix.Client, room id.RoomID, now time.Time) (map[string]CallMember, error) {
+	state, err := cli.State(ctx, room)
+	if err != nil {
+		return nil, fmt.Errorf("room state: %w", err)
+	}
+	members := map[string]CallMember{}
+	for key, evt := range state[CallMemberEventType] {
+		m := state[event.StateMember][evt.Sender.String()]
+		members[key] = CallMember{Sender: evt.Sender, Timestamp: evt.Timestamp,
+			Active: ActiveMember(evt, now) && m != nil && m.Content.AsMember().Membership == event.MembershipJoin}
+	}
+	return members, nil
+}

@@ -1,0 +1,285 @@
+// Package lk is the LiveKit leg of a call: it joins the SFU room it is given (URL and
+// token come from rtc.GetSFU), publishes our microphone track and turns every remote
+// audio track into a 16 kHz stream for a real-time sink. It knows nothing about
+// Matrix, so the matrix side and this one can be tested and ported separately.
+package lk
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	lksdk "github.com/livekit/server-sdk-go/v2"
+	"github.com/pion/webrtc/v4"
+	"github.com/rs/zerolog"
+
+	"wa-rtc-bridge/pkg/logid"
+	"wa-rtc-bridge/pkg/media"
+)
+
+// connectTimeout covers the websocket join and ICE/DTLS up to "connected"; the SDK's
+// 5 s default is tight once TURN is involved.
+const connectTimeout = 15 * time.Second
+
+// Options configure Join.
+type Options struct {
+	URL, Token string // from rtc.GetSFU
+	// Log is this leg's own log (subscriptions, reconnects, disconnect). The SDK's and
+	// pion's logs go to the process-wide logger set by SetSDKLogger.
+	Log zerolog.Logger
+	// OnAudio runs on the track's reader goroutine when a remote audio track starts
+	// (also again after an SDK restart). Return the Sink for its decoded audio (see
+	// media.OpusStream) or nil to ignore the track, which is then unsubscribed.
+	OnAudio func(t RemoteTrack) media.Sink
+	// OnAudioEnd runs on the same goroutine after the reader exits (EOF or Close) for
+	// every track OnAudio returned a Sink for; the Sink is not used afterwards.
+	OnAudioEnd func(t RemoteTrack)
+}
+
+// RemoteTrack names a subscribed track. Identity is lk-jwt's "@user:hs:DEVICE" and
+// stays the same across rejoins; the SDK's participant SID does not.
+type RemoteTrack struct{ Identity, TrackSID string }
+
+// Stats are a Room's counters since the previous Take.
+type Stats struct {
+	TxFrames, TxBytes    int  // frames handed to the track (also while unbound, when the SDK drops them)
+	TxErrors             int  // frames that failed to encode or write
+	RemoteSubscribedToUs bool // someone subscribed to our track (cumulative)
+	Tracks               []TrackStats
+	Reconnects           int // reconnect attempts (resume or restart)
+}
+
+// TrackStats are one remote track's receive counters. A track that ended is reported
+// once more with Ended set, then dropped.
+type TrackStats struct {
+	RemoteTrack
+	media.StreamStats
+	Reorder media.ReorderStats
+	Ended   bool
+}
+
+// Room is one joined LiveKit room. A Room cannot be rejoined (the SDK's engine stays
+// closed); make a new one.
+type Room struct {
+	o              Options
+	lk             *lksdk.Room
+	bound          chan struct{}
+	boundOnce      sync.Once
+	done           chan struct{}
+	doneOnce       sync.Once
+	subscribedToUs atomic.Bool
+	wg             sync.WaitGroup // readers and the pacer
+
+	mu         sync.Mutex
+	closed     bool
+	published  bool
+	tx         *encoderSink
+	stopTx     context.CancelFunc
+	readers    []*reader // running, plus ended ones not yet reported by Take
+	reconnects int
+	reason     string
+	superseded bool
+}
+
+// SetSDKLogger sends the LiveKit SDK's and pion's logs to z, tagged mod=lksdk. They
+// read a package global at runtime (every new PeerConnection, the local track), so it
+// is process-wide and unsynchronised: call it once at startup, before the first Join.
+// Without it the SDK logs everything through the standard library logger.
+func SetSDKLogger(z zerolog.Logger) {
+	lksdk.SetLogger(newSDKLogger(z.With().Str("mod", "lksdk").Logger()))
+}
+
+// Join connects to the room with auto-subscribe off: only audio tracks are subscribed
+// (Element Call's camera video would otherwise have to be read and dropped).
+func Join(ctx context.Context, o Options) (*Room, error) {
+	r := &Room{o: o, bound: make(chan struct{}), done: make(chan struct{})}
+	r.lk = lksdk.NewRoom(r.callbacks())
+	if err := r.lk.JoinWithContextAndToken(ctx, o.URL, o.Token,
+		lksdk.WithAutoSubscribe(false), lksdk.WithConnectTimeout(connectTimeout)); err != nil {
+		r.Close()
+		return nil, fmt.Errorf("join livekit room at %s: %w", o.URL, err)
+	}
+	return r, nil
+}
+
+// callbacks run on the SDK's goroutines: the signal ones all share one, and some hold
+// the SDK room's write lock, so none of them may block or call into r.lk.
+func (r *Room) callbacks() *lksdk.RoomCallback {
+	return &lksdk.RoomCallback{
+		ParticipantCallback: lksdk.ParticipantCallback{
+			// Fires for tracks already in the room (inside Join), for new ones, and
+			// again for all of them after an SDK restart, so subscribing here covers
+			// every case without OnParticipantConnected (which a restart skips).
+			OnTrackPublished: func(pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
+				if pub.Kind() != lksdk.TrackKindAudio {
+					return
+				}
+				if err := pub.SetSubscribed(true); err != nil {
+					r.o.Log.Warn().Err(err).Str("identity", logid.Mask(rp.Identity())).Str("track_sid", pub.SID()).
+						Msg("subscribe to audio track failed")
+				}
+			},
+			OnTrackSubscribed: r.onTrackSubscribed,
+			OnTrackSubscriptionFailed: func(sid string, rp *lksdk.RemoteParticipant) {
+				r.o.Log.Warn().Str("identity", logid.Mask(rp.Identity())).Str("track_sid", sid).Msg("track subscription failed")
+			},
+		},
+		OnLocalTrackSubscribed: func(*lksdk.LocalTrackPublication, *lksdk.LocalParticipant) {
+			r.subscribedToUs.Store(true)
+		},
+		OnReconnecting: func() {
+			r.mu.Lock()
+			r.reconnects++
+			r.mu.Unlock()
+			r.o.Log.Warn().Msg("livekit connection lost, reconnecting")
+		},
+		OnReconnected: func() { r.o.Log.Info().Msg("livekit reconnected") },
+		OnDisconnectedWithReason: func(reason lksdk.DisconnectionReason) {
+			// The SDK released its lock before this callback, and the raw reason tells
+			// apart what DisconnectionReason folds into "other reasons".
+			s := fmt.Sprintf("%s (%s)", reason, r.lk.DisconnectReason())
+			r.mu.Lock()
+			r.reason = s
+			r.superseded = reason == lksdk.DuplicateIdentity
+			r.mu.Unlock()
+			r.o.Log.Warn().Str("reason", s).Msg("livekit room disconnected")
+			r.doneOnce.Do(func() { close(r.done) })
+		},
+	}
+}
+
+// onTrackSubscribed runs on a goroutine of pion's; the reader gets its own so its
+// lifetime is ours (Close waits for it).
+func (r *Room) onTrackSubscribed(t *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
+	rt := RemoteTrack{Identity: rp.Identity(), TrackSID: pub.SID()}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	r.wg.Add(1)
+	go r.read(rt, t, pub)
+}
+
+func (r *Room) read(rt RemoteTrack, t *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublication) {
+	defer r.wg.Done()
+	log := r.o.Log.With().Str("identity", logid.Mask(rt.Identity)).Str("track_sid", rt.TrackSID).Logger()
+	var sink media.Sink
+	switch codec := t.Codec().MimeType; {
+	case t.Kind() != webrtc.RTPCodecTypeAudio:
+	case !strings.EqualFold(codec, webrtc.MimeTypeOpus):
+		log.Warn().Str("codec", codec).Msg("ignoring audio track with a codec we cannot decode")
+	case r.o.OnAudio != nil:
+		sink = r.o.OnAudio(rt)
+	}
+	rd, err := newReader(rt, t, sink)
+	if err != nil {
+		log.Error().Err(err).Msg("cannot decode track")
+		rd, _ = newReader(rt, t, nil)
+	}
+	if rd.stream == nil {
+		// Saves the SFU's bandwidth; the track still has to be drained until the
+		// renegotiation removes it, or its packets pile up in pion.
+		if err := pub.SetSubscribed(false); err != nil {
+			log.Warn().Err(err).Msg("unsubscribe from ignored track failed")
+		}
+	}
+	if sink != nil && r.o.OnAudioEnd != nil {
+		defer r.o.OnAudioEnd(rt)
+	}
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	r.readers = append(r.readers, rd)
+	r.mu.Unlock()
+
+	// Started and ended are the caller's to log, from OnAudio and OnAudioEnd.
+	err = rd.run()
+	r.mu.Lock()
+	rd.ended = true
+	r.mu.Unlock()
+	if err != nil {
+		log.Warn().Err(err).Msg("remote audio track read failed")
+	}
+}
+
+// Bound is closed once our published track is bound to a PeerConnection, i.e. the
+// first time media can actually flow.
+func (r *Room) Bound() <-chan struct{} { return r.bound }
+
+// Done is closed when the SDK reports the room as disconnected (server leave, kicked
+// for a duplicate identity, or reconnecting gave up). Close normally does not close it,
+// but can: when a reconnect was in progress, the SDK's recovery worker still reports a
+// disconnect after Close (m3-verify §mautrix-lk-sync 3). A caller that tells its own
+// end from LiveKit's must keep the first reason.
+func (r *Room) Done() <-chan struct{} { return r.done }
+
+// Reason is why Done was closed, or "" while it is open.
+func (r *Room) Reason() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.reason
+}
+
+// Superseded reports whether Done was closed because another participant joined with
+// our identity: a second instance on the same device, which now owns the call
+// membership too, so this one must abandon its membership rather than leave it.
+func (r *Room) Superseded() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.superseded
+}
+
+// Take returns the counters since the previous Take and resets them. Safe from any
+// goroutine.
+func (r *Room) Take() Stats {
+	st := Stats{RemoteSubscribedToUs: r.subscribedToUs.Load()}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.tx != nil {
+		st.TxFrames, st.TxBytes, st.TxErrors = r.tx.take()
+	}
+	st.Reconnects, r.reconnects = r.reconnects, 0
+	st.Tracks = takeTracks(r.readers)
+	r.readers = slices.DeleteFunc(r.readers, func(rd *reader) bool { return rd.ended })
+	return st
+}
+
+func takeTracks(readers []*reader) []TrackStats {
+	var out []TrackStats
+	for _, rd := range readers {
+		if rd.stream != nil {
+			out = append(out, TrackStats{RemoteTrack: rd.rt, StreamStats: rd.stream.Take(),
+				Reorder: rd.reorder.Take(), Ended: rd.ended})
+		}
+	}
+	return out
+}
+
+// Close leaves the room, stops the pacer and waits for every reader to exit (each has
+// run OnAudioEnd by then). Idempotent. It must not run on an SDK callback goroutine.
+func (r *Room) Close() {
+	r.mu.Lock()
+	first := !r.closed
+	r.closed = true
+	stopTx := r.stopTx
+	readers := slices.Clone(r.readers)
+	r.mu.Unlock()
+	if first {
+		if stopTx != nil {
+			stopTx()
+		}
+		r.lk.Disconnect()
+		for _, rd := range readers {
+			rd.stop()
+		}
+	}
+	r.wg.Wait()
+}

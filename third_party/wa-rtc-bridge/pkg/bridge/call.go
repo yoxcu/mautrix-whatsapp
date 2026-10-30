@@ -1,0 +1,614 @@
+package bridge
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/rs/zerolog"
+	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
+
+	"wa-rtc-bridge/pkg/logid"
+	"wa-rtc-bridge/pkg/matrix/rtc"
+	"wa-rtc-bridge/pkg/media"
+)
+
+const (
+	// MaxRingTimeout is the longest ring: the longest lifetime any client honours for
+	// a ring notification (rtc.NotificationContent).
+	MaxRingTimeout = 90 * time.Second
+	// MaxCallDuration keeps a call inside the 4 h call.member expiry, so the membership
+	// never needs refreshing (design §4.2).
+	MaxCallDuration = 3*time.Hour + 50*time.Minute
+	// DefaultDialTimeout is how long an outgoing WhatsApp call rings unanswered. WhatsApp
+	// ends it first (M4a ring-out on morty: terminate reason "timeout" after ~46 s, which
+	// waEnded reads as missed), so this is only the fallback for a lost terminate.
+	DefaultDialTimeout = 60 * time.Second
+
+	// noticeTimeout bounds each notice: they are best effort and must not hold up the call.
+	noticeTimeout = 5 * time.Second
+)
+
+// WALeg is what both directions need from the WhatsApp side (*wa.Leg implements it,
+// and InboundLeg and OutboundLeg).
+type WALeg interface {
+	Leg
+	Ready() <-chan struct{} // closed once the first inbound audio is decoded
+	Stats() (rx, tx media.RingStats)
+}
+
+// CallOptions configure RunInbound and RunOutbound; zero durations take the defaults.
+type CallOptions struct {
+	Peer           string        // the WhatsApp side for the notices, e.g. "Alice (+49…)"
+	RingTimeout    time.Duration // default MaxRingTimeout; also the notification lifetime
+	DialTimeout    time.Duration // outbound: how long WhatsApp rings; default DefaultDialTimeout
+	SilenceWarn    time.Duration // default 10 s
+	NoMediaTimeout time.Duration // default 30 s
+	MaxDuration    time.Duration // default MaxCallDuration
+	StatsEvery     time.Duration // default 1 s
+	// NoStartNotice skips the start notice (in a portal the ring and the call tile are
+	// the start, m5-plan §1.5).
+	NoStartNotice bool
+	// NoRing (outbound only) never rings the room: the call was started by a member's
+	// own call.member, so nobody in the call at the join means they already left, which
+	// ends the call as caller gone with nothing dialled.
+	NoRing bool
+	// OnAnswered is called once, on the call's goroutine, when the call is bridged
+	// (inbound: our answer; outbound: the callee's accept), never for a call that was
+	// not; it must not block. May be nil.
+	OnAnswered func()
+	// BeforeTeardown is called once with the outcome, on the call's goroutine, after the
+	// result is decided and before either leg is hung up, so what it sends reaches the
+	// room before our membership leaves; the teardown waits for it. May be nil.
+	BeforeTeardown func(Outcome)
+	// OnStats is called every StatsEvery with the interval's stats, and once more after
+	// the teardown with the rest; may be nil.
+	OnStats func(now time.Time, s Stats)
+	Log     zerolog.Logger
+}
+
+func (o *CallOptions) defaults() {
+	set := func(d *time.Duration, def time.Duration) {
+		if *d <= 0 {
+			*d = def
+		}
+	}
+	set(&o.RingTimeout, MaxRingTimeout)
+	set(&o.DialTimeout, DefaultDialTimeout)
+	set(&o.SilenceWarn, 10*time.Second)
+	set(&o.NoMediaTimeout, 30*time.Second)
+	set(&o.MaxDuration, MaxCallDuration)
+	set(&o.StatsEvery, time.Second)
+}
+
+// Stats are one interval's counters of both legs.
+type Stats struct {
+	WARx, WATx media.RingStats // zero before an outgoing call is dialled
+	Matrix     MatrixStats     // zero before the Matrix call is joined
+}
+
+// Result is how a call went. The values mean the same in both directions, relative to
+// the call's direction: the called side declined or did not answer, the calling side
+// gave up.
+type Result string
+
+const (
+	// Answered: the call was bridged (inbound: we answered for the first joiner;
+	// outbound: the callee accepted).
+	Answered Result = "answered"
+	// Declined: the called side declined (inbound: a Matrix user declined the ring and
+	// the WhatsApp call was rejected; outbound: the callee rejected).
+	Declined Result = "declined"
+	// Missed: the called side did not answer (inbound: nobody joined within the ring
+	// timeout, WhatsApp left ringing; outbound: no accept within the dial timeout, or
+	// WhatsApp ended the call unanswered).
+	Missed Result = "missed"
+	// CallerGone: the calling side gave up before the answer (inbound: the WhatsApp
+	// caller hung up; outbound: nobody joined, the ring was declined or the last human
+	// left while WhatsApp rang).
+	CallerGone Result = "caller gone"
+	// Failed: something failed before the answer (the Matrix side; outbound also the
+	// dial or WhatsApp refusing the offer). An incoming call is left ringing.
+	Failed Result = "failed"
+	// Interrupted: shutdown (ctx). WhatsApp is hung up if answered or dialled; an
+	// unanswered incoming call is left ringing.
+	Interrupted Result = "interrupted"
+)
+
+// Outcome is what RunInbound and RunOutbound report about a call.
+type Outcome struct {
+	Result Result
+	// Reason is why it ended: a leg's EndReason ("whatsapp: …", "livekit: …"),
+	// "everyone left the Matrix call", "watchdog: …", …
+	Reason string
+	// Zero = did not happen. Joining: JoinCall started; Bound: our LiveKit track bound;
+	// Rang: notification sent; FirstJoin: first human membership seen; Dialed: the
+	// Dialer returned a leg (outbound only); Answered: the call was bridged (inbound:
+	// our Answer; outbound: the callee's accept); Ready: first inbound WhatsApp audio
+	// decoded (outbound possibly before the accept); Ended: the end was decided (before
+	// the teardown).
+	Joining, Bound, Rang, FirstJoin, Dialed, Answered, Ready, Ended time.Time
+	// Err is set for Failed, and for an inbound Declined when sending the reject failed.
+	Err error
+	// RingErr is why no ring was sent when one was due (nobody was in the call at
+	// join): ringing failed, or there was nobody else in the room to ring.
+	RingErr error
+}
+
+// direction is what RunInbound and RunOutbound do differently before the answer. The
+// hooks run on the call's goroutine.
+type direction interface {
+	firstJoin(now time.Time) // the first human is in the call: inbound answers, outbound dials
+	declined(by id.UserID)   // our ring was declined before anyone joined
+	timedOut()               // the pre-answer timer fired
+	waEnded()                // the WhatsApp leg ended before the answer
+	leave(reason string)     // teardown of an attached but unanswered WhatsApp leg
+	endNotice() (kind, text string)
+}
+
+// callState is one call's state, touched only by its goroutine. The direction
+// embeds it and implements the hooks.
+type callState struct {
+	ctx  context.Context
+	room MatrixRoom
+	call MatrixCall // nil until joined
+	o    CallOptions
+	log  zerolog.Logger
+	out  Outcome
+	dir  direction
+
+	wa       WALeg           // nil until attached (outbound: until dialled)
+	waDone   <-chan struct{} // wa's Done; nil while there is no leg
+	ready    <-chan struct{} // wa's Ready; nil while there is no leg and once seen
+	accepted <-chan struct{} // outbound's accept; nil inbound and once seen
+
+	notification id.EventID                // our ring, "" if none was sent
+	members      map[string]rtc.CallMember // others' call.member state: state key → the newest event seen
+	waitC        <-chan time.Time          // pre-answer timer: the ring timeout, then outbound the dial timeout
+	maxC         <-chan time.Time          // max duration, once answered
+	lastAudio    time.Time                 // inbound WhatsApp audio, for the watchdog
+	warned       bool
+	totals       totals
+}
+
+// totals are the run's counters for the call over line.
+type totals struct {
+	rxMaxGap        time.Duration // longest WhatsApp silence the watchdog saw once answered
+	lkPackets       int           // LiveKit packets received, all tracks
+	lkLost          int           // of which lost
+	keepAliveErrors int           // failed delayed-leave keep-alive requests
+	rejoins         int           // memberships re-sent after they were found gone
+}
+
+func newCallState(ctx context.Context, room MatrixRoom, o CallOptions, dir direction) *callState {
+	o.defaults()
+	return &callState{ctx: ctx, room: room, o: o, log: o.Log, dir: dir, members: map[string]rtc.CallMember{}}
+}
+
+// attach makes leg the call's WhatsApp side; accepted is the callee's accept
+// (outbound) or nil.
+func (r *callState) attach(leg WALeg, accepted <-chan struct{}) {
+	r.wa, r.waDone, r.ready, r.accepted = leg, leg.Done(), leg.Ready(), accepted
+}
+
+// run runs the call to its end: the start notice, setup (which reports whether the
+// call goes on), the loop, BeforeTeardown, the teardown and the end notice.
+func (r *callState) run(start string, events <-chan *event.Event, setup func() bool) Outcome {
+	if !r.o.NoStartNotice {
+		r.notice(r.ctx, "start", start)
+	}
+	if setup() {
+		r.loop(events)
+	}
+	// Every way out of setup and loop has decided the result.
+	if r.o.BeforeTeardown != nil {
+		r.o.BeforeTeardown(r.out)
+	}
+	r.teardown()
+	kind, text := r.dir.endNotice()
+	r.notice(context.WithoutCancel(r.ctx), kind, text)
+	r.over()
+	return r.out
+}
+
+// over logs the call over line, the call log (m5-plan §10): the result, the latencies
+// of the steps that happened and the run's totals.
+func (r *callState) over() {
+	o, t := r.out, r.totals
+	e := r.log.Info().Str("result", string(o.Result)).Str("reason", o.Reason)
+	secs := func(key string, from, to time.Time) {
+		if !from.IsZero() && !to.IsZero() {
+			e.Float64(key, to.Sub(from).Seconds())
+		}
+	}
+	secs("ring_to_join_s", o.Rang, o.FirstJoin)
+	if o.Dialed.IsZero() {
+		secs("join_to_answer_s", o.FirstJoin, o.Answered)
+	} else {
+		secs("join_to_dial_s", o.FirstJoin, o.Dialed)
+		secs("dial_to_accept_s", o.Dialed, o.Answered)
+	}
+	secs("talk_s", o.Answered, o.Ended)
+	if r.answered() {
+		e.Float64("wa_rx_max_gap_s", t.rxMaxGap.Seconds())
+	}
+	e.Int("lk_packets", t.lkPackets).Int("lk_lost", t.lkLost).Int("keepalive_errors", t.keepAliveErrors).
+		Int("rejoins", t.rejoins).Msg("call over")
+}
+
+func (r *callState) answered() bool { return !r.out.Answered.IsZero() }
+
+// end decides the result; the first decision wins.
+func (r *callState) end(res Result, reason string, err error) {
+	if r.out.Result != "" {
+		return
+	}
+	r.out.Result, r.out.Reason, r.out.Err, r.out.Ended = res, reason, err, time.Now()
+}
+
+func (r *callState) fail(err error) { r.end(Failed, err.Error(), err) }
+
+// join joins the Matrix call; on failure it decides the result and reports false.
+func (r *callState) join() bool {
+	r.out.Joining = time.Now()
+	r.log.Info().Msg("joining the Matrix call")
+	call, err := r.room.JoinCall(r.ctx)
+	if err != nil {
+		r.setupFailed(err)
+		return false
+	}
+	r.call = call
+	return true
+}
+
+// setupFailed decides the result of a failed JoinCall or ConnectMedia.
+func (r *callState) setupFailed(err error) {
+	if r.ctx.Err() != nil {
+		r.end(Interrupted, "interrupted", nil)
+	} else {
+		r.fail(fmt.Errorf("joining the Matrix call: %w", err))
+	}
+}
+
+// snapshot reads who is in the call now. The snapshot is newer than the events
+// buffered while joining; callMember skips those.
+func (r *callState) snapshot() {
+	members, err := r.call.Present(r.ctx)
+	if err != nil {
+		r.log.Warn().Err(err).Msg("reading who is in the call failed; waiting for joins")
+	}
+	for key, m := range members {
+		if !r.notHuman(m.Sender) {
+			r.members[key] = m
+		}
+	}
+}
+
+// notHuman reports whether user is our call identity or one of the room's service
+// members (e.g. the bridge bot, whose membership may be a pulse or stale): neither
+// joins, leaves or declines.
+func (r *callState) notHuman(user id.UserID) bool {
+	return user == r.call.Self() || r.call.IsService(user)
+}
+
+// start rings the room unless a human is already in the call, connects the media,
+// then hands such a human to the direction's firstJoin. Ringing first saves the
+// seconds LiveKit takes (cold: ~4 s on morty); a human who joins meanwhile waits in
+// events until the media is up. It reports whether the call goes on.
+func (r *callState) start() bool {
+	n := r.inCall()
+	if n == 0 {
+		r.ring()
+	} else {
+		r.log.Info().Int("members", n).Msg("someone is already in the call: not ringing")
+	}
+	if err := r.call.ConnectMedia(r.ctx); err != nil {
+		r.setupFailed(err)
+		return false
+	}
+	if n > 0 {
+		r.dir.firstJoin(time.Now())
+	}
+	return r.out.Result == ""
+}
+
+// ring rings the room and starts the ring timeout.
+func (r *callState) ring() {
+	notification, err := r.call.Ring(r.ctx, r.o.RingTimeout)
+	switch {
+	case err != nil:
+		r.log.Warn().Err(err).Msg("ringing the room failed; waiting for a joiner until the ring timeout")
+		if r.ctx.Err() == nil { // not a shutdown
+			r.out.RingErr = fmt.Errorf("ringing the room: %w", err)
+		}
+	case notification == "":
+		r.out.RingErr = errors.New("nobody else in the room to ring")
+	default:
+		r.notification, r.out.Rang = notification, time.Now()
+		r.log.Info().Stringer("event_id", notification).Msg("rang the room")
+	}
+	r.waitC = time.After(r.o.RingTimeout)
+}
+
+// answer marks the call as answered at now: the pre-answer timer stops, the max
+// duration and the watchdog start.
+func (r *callState) answer(now time.Time) {
+	r.out.Answered, r.lastAudio = now, now
+	r.waitC, r.maxC = nil, time.After(r.o.MaxDuration)
+}
+
+// bridged tells OnAnswered that the legs are connected. Each direction connects once.
+func (r *callState) bridged() {
+	if r.o.OnAnswered != nil {
+		r.o.OnAnswered()
+	}
+}
+
+// loop waits for the end (m3-plan §1 steps 5 and 6, m4-plan §1 step 4).
+func (r *callState) loop(events <-chan *event.Event) {
+	tick := time.NewTicker(r.o.StatsEvery)
+	defer tick.Stop()
+	bound := r.call.Bound() // nil once seen
+	for r.out.Result == "" {
+		select {
+		case <-r.ctx.Done():
+			r.end(Interrupted, "interrupted", nil)
+		case <-r.waDone:
+			r.acceptPending(time.Now())
+			if r.answered() {
+				r.end(Answered, "whatsapp: "+r.wa.EndReason(), nil)
+			} else {
+				r.dir.waEnded()
+			}
+		case <-r.call.Done():
+			r.acceptPending(time.Now())
+			if r.answered() {
+				r.end(Answered, r.call.EndReason(), nil)
+			} else {
+				r.fail(errors.New(r.call.EndReason()))
+			}
+		case <-r.waitC:
+			r.dir.timedOut()
+		case <-r.maxC:
+			r.end(Answered, "max duration reached", nil)
+		case <-r.accepted:
+			if r.ending() {
+				r.acceptPending(time.Now()) // the end's case comes next
+				continue
+			}
+			// The callee's audio replaces the ringback.
+			now := time.Now()
+			r.accepted = nil
+			Connect(r.wa, r.call)
+			r.answer(now)
+			r.log.Info().Float64("after_dial_s", now.Sub(r.out.Dialed).Seconds()).Msg("the callee accepted the WhatsApp call")
+			r.bridged()
+		case <-r.ready:
+			r.ready, r.out.Ready = nil, time.Now()
+		case <-bound:
+			bound, r.out.Bound = nil, time.Now()
+			r.log.Info().Float64("after_s", r.out.Bound.Sub(r.out.Joining).Seconds()).Msg("our track is bound: audio can flow")
+		case evt, ok := <-events:
+			if !ok {
+				events = nil
+				continue
+			}
+			r.event(evt, time.Now())
+		case now := <-tick.C:
+			s := r.stats(now)
+			if r.answered() {
+				r.watchdog(now, s.WARx)
+			}
+		}
+	}
+}
+
+// acceptPending takes an accept that is ready together with an end, whichever of the
+// two cases select picked (the accept's case defers to a ready end): the callee did
+// accept, so the call counts as answered. No Connect and no OnAnswered: the call is
+// ending, never bridged. Inbound has no accept channel.
+func (r *callState) acceptPending(now time.Time) {
+	if r.accepted == nil {
+		return
+	}
+	select {
+	case <-r.accepted:
+		r.accepted = nil
+		r.answer(now)
+		r.log.Info().Float64("after_dial_s", now.Sub(r.out.Dialed).Seconds()).Msg("the callee accepted the WhatsApp call as it ended")
+	default:
+	}
+}
+
+// ending reports whether either leg's end is ready.
+func (r *callState) ending() bool {
+	select {
+	case <-r.waDone:
+	case <-r.call.Done():
+	default:
+		return false
+	}
+	return true
+}
+
+// Routed reports whether a call acts on evt, i.e. whether a router hands it to the
+// call room's events channel: call memberships, room memberships and declines (of our
+// ring; event checks which). It reads only the type and whether there is a state key,
+// so it holds whether or not the event's type class is set.
+func Routed(evt *event.Event) bool {
+	switch evt.Type.Type {
+	case rtc.CallMemberType, event.StateMember.Type:
+		return evt.StateKey != nil
+	case rtc.DeclineType:
+		return evt.StateKey == nil
+	}
+	return false
+}
+
+// event handles one room event (what Routed lets through): others' call and room
+// memberships, and declines of our ring. A decline after the first join (e.g. from
+// another device of the joiner) changes nothing.
+func (r *callState) event(evt *event.Event, now time.Time) {
+	switch {
+	case evt.StateKey != nil && evt.Type.Type == rtc.CallMemberType:
+		if !r.notHuman(evt.Sender) {
+			r.callMember(evt, now)
+		}
+	case evt.StateKey != nil && evt.Type.Type == event.StateMember.Type:
+		r.roomMember(evt, now)
+	case !r.notHuman(evt.Sender) && r.notification != "" && r.out.FirstJoin.IsZero() &&
+		rtc.DeclinedNotification(evt) == r.notification:
+		r.dir.declined(evt.Sender)
+	}
+}
+
+// inCall counts the humans with an active membership.
+func (r *callState) inCall() int {
+	n := 0
+	for _, m := range r.members {
+		if m.Active {
+			n++
+		}
+	}
+	return n
+}
+
+// callMember applies a call.member event unless it is older than the one we know for
+// its state key: events buffered while joining are older than Present's snapshot,
+// which already has them, and replaying them would undo a newer state. One with the
+// same timestamp is applied: re-applying the snapshot's own event changes nothing.
+func (r *callState) callMember(evt *event.Event, now time.Time) {
+	key := *evt.StateKey
+	old, known := r.members[key]
+	if known && evt.Timestamp < old.Timestamp {
+		return
+	}
+	m := rtc.CallMember{Sender: evt.Sender, Timestamp: evt.Timestamp, Active: rtc.ActiveMember(evt, now)}
+	r.members[key] = m
+	switch {
+	case m.Active && !old.Active:
+		r.log.Info().Str("user", logid.Mask(string(evt.Sender))).Str("state_key", logid.Mask(key)).Msg("joined the Matrix call")
+	case !m.Active && old.Active:
+		r.log.Info().Str("user", logid.Mask(string(evt.Sender))).Str("state_key", logid.Mask(key)).Msg("left the Matrix call")
+	}
+	r.membersChanged(now)
+}
+
+// roomMember drops the call memberships older than a user's leaving the room (also
+// kicked or banned): their client can no longer clear them, and js-sdk ignores
+// memberships of senders not joined (m3-verify §matrix-wire 3). Our own removal ends
+// the call through the Matrix leg.
+func (r *callState) roomMember(evt *event.Event, now time.Time) {
+	user := id.UserID(*evt.StateKey)
+	if r.notHuman(user) || evt.Content.AsMember().Membership == event.MembershipJoin {
+		return
+	}
+	for key, m := range r.members {
+		if m.Sender == user && m.Active && m.Timestamp < evt.Timestamp {
+			m.Active = false
+			r.members[key] = m
+			r.log.Info().Str("user", logid.Mask(string(user))).Str("state_key", logid.Mask(key)).Msg("left the room: dropped from the Matrix call")
+		}
+	}
+	r.membersChanged(now)
+}
+
+// membersChanged hands the first human in the call to the direction, and ends the
+// call once the last one has left: answered, or (outbound, while WhatsApp rings) as
+// caller gone. Inbound never reaches the last case: its result is set whenever it
+// joined without an answer.
+func (r *callState) membersChanged(now time.Time) {
+	switch n := r.inCall(); {
+	case r.out.FirstJoin.IsZero() && n > 0:
+		r.dir.firstJoin(now)
+	case n == 0 && r.answered():
+		r.end(Answered, "everyone left the Matrix call", nil)
+	case n == 0 && !r.out.FirstJoin.IsZero():
+		r.end(CallerGone, "everyone left the Matrix call", nil)
+	}
+}
+
+// watchdog hangs up when WhatsApp stops delivering audio (meowcaller's silent-inbound
+// bugs; design §5): a warning at SilenceWarn, the end at NoMediaTimeout.
+func (r *callState) watchdog(now time.Time, rx media.RingStats) {
+	if rx.In > 0 {
+		r.lastAudio = now
+		return
+	}
+	silent := now.Sub(r.lastAudio)
+	r.totals.rxMaxGap = max(r.totals.rxMaxGap, silent)
+	switch {
+	case silent >= r.o.NoMediaTimeout:
+		r.end(Answered, fmt.Sprintf("watchdog: no WhatsApp audio for %s", r.o.NoMediaTimeout), nil)
+	case silent >= r.o.SilenceWarn && !r.warned:
+		r.warned = true
+		r.log.Warn().Float64("for_s", silent.Seconds()).Msg("no inbound audio from WhatsApp (meowcaller #22/#36/#37/#43 symptom)")
+	}
+}
+
+// stats takes both legs' interval counters, adds them to the totals and hands them to
+// OnStats.
+func (r *callState) stats(now time.Time) Stats {
+	var s Stats
+	if r.wa != nil {
+		s.WARx, s.WATx = r.wa.Stats()
+	}
+	if r.call != nil {
+		s.Matrix = r.call.Stats()
+	}
+	for _, t := range s.Matrix.LK.Tracks {
+		r.totals.lkPackets += t.Packets
+		r.totals.lkLost += t.Lost
+	}
+	r.totals.keepAliveErrors += s.Matrix.Membership.RestartErrors
+	r.totals.rejoins += s.Matrix.Membership.Rejoins
+	if r.o.OnStats != nil {
+		r.o.OnStats(now, s)
+	}
+	return s
+}
+
+// teardown ends what the result says must end: an answered WhatsApp leg is hung up,
+// an unanswered one is the direction's business (leave). The Matrix call is always
+// hung up, also after LiveKit disconnected by itself, so the membership is left.
+func (r *callState) teardown() {
+	reason := r.out.Reason
+	switch {
+	case r.wa == nil:
+	case !r.answered():
+		r.dir.leave(reason)
+	default:
+		r.hangupWA(reason)
+	}
+	if r.call != nil {
+		r.call.Hangup(reason)
+	}
+	r.stats(time.Now())
+}
+
+// hangupWA hangs up the WhatsApp leg unless it has ended already.
+func (r *callState) hangupWA(reason string) {
+	select {
+	case <-r.wa.Done():
+	default:
+		r.wa.Hangup(reason)
+	}
+}
+
+// notice posts a notice, best effort. A failure logs the notice's kind, never its
+// text: that names the WhatsApp side (m5-plan §10).
+func (r *callState) notice(ctx context.Context, kind, text string) {
+	ctx, cancel := context.WithTimeout(ctx, noticeTimeout)
+	defer cancel()
+	if err := r.room.Notice(ctx, text); err != nil {
+		r.log.Warn().Err(err).Str("notice", kind).Msg("posting the notice failed")
+	}
+}
+
+// minSec formats d as m:ss.
+func minSec(d time.Duration) string {
+	d = d.Round(time.Second)
+	return fmt.Sprintf("%d:%02d", d/time.Minute, d%time.Minute/time.Second)
+}

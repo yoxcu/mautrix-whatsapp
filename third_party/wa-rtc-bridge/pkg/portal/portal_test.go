@@ -1,0 +1,889 @@
+package portal
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rs/zerolog"
+	up "go.mau.fi/util/configupgrade"
+	"go.mau.fi/whatsmeow/types"
+	"gopkg.in/yaml.v3"
+	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
+
+	"wa-rtc-bridge/pkg/bridge"
+	"wa-rtc-bridge/pkg/logid"
+	"wa-rtc-bridge/pkg/matrix/rtc"
+)
+
+func TestNilHub(t *testing.T) {
+	if h := New(Config{}, Deps{}, zerolog.Nop()); h != nil {
+		t.Fatal("New with calls disabled returned a hub")
+	}
+	var h *Hub
+	if h.EventTypes() != nil || h.Bridged("x") {
+		t.Error("nil hub reports types or bridged calls")
+	}
+	h.OnEvent(context.Background(), member(roomA, owner, "DEV", true, 0))
+	if err := h.Attach("k", loginA, nil); err != nil {
+		t.Error(err)
+	}
+	h.Detach("k")
+	levels := map[event.Type]int{event.StateTopic: 0}
+	h.PowerLevels(levels)
+	if len(levels) != 1 {
+		t.Errorf("nil hub changed the power levels: %v", levels)
+	}
+}
+
+func TestEventTypes(t *testing.T) {
+	h := New(Config{Enabled: true}, Deps{}, zerolog.Nop())
+	want := []event.Type{
+		{Type: "org.matrix.msc3401.call.member", Class: event.StateEventType},
+		{Type: "m.room.member", Class: event.StateEventType},
+		{Type: "org.matrix.msc4075.rtc.notification", Class: event.MessageEventType},
+		{Type: "org.matrix.msc4310.rtc.decline", Class: event.MessageEventType},
+		{Type: "m.call.invite", Class: event.MessageEventType},
+		{Type: "org.matrix.msc4143.rtc.member", Class: event.MessageEventType},
+	}
+	if got := h.EventTypes(); !slices.Equal(got, want) {
+		t.Errorf("EventTypes = %v, want %v", got, want)
+	}
+}
+
+func TestPowerLevels(t *testing.T) {
+	h := New(Config{Enabled: true}, Deps{}, zerolog.Nop())
+	levels := map[event.Type]int{event.StateTopic: 0, event.StateRoomName: 0}
+	h.PowerLevels(levels)
+	want := map[event.Type]int{event.StateTopic: 0, event.StateRoomName: 0,
+		{Type: "org.matrix.msc3401.call.member", Class: event.StateEventType}: 0,
+		{Type: "m.call.member", Class: event.StateEventType}:                  0}
+	if len(levels) != len(want) {
+		t.Fatalf("levels = %v, want %v", levels, want)
+	}
+	for k, v := range want {
+		if got, ok := levels[k]; !ok || got != v {
+			t.Errorf("levels[%s] = %d, %v; want %d", k.Type, got, ok, v)
+		}
+	}
+}
+
+// mawExample stands in for mautrix-whatsapp's network example config.
+const mawExample = `# Device name
+os_name: Mautrix-WhatsApp bridge
+call_start_notices: true
+`
+
+func TestConfig(t *testing.T) {
+	var cfg struct {
+		Calls Config `yaml:"calls"`
+	}
+	if err := yaml.Unmarshal([]byte(mawExample+ExampleConfig), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if want := (Config{RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse}); cfg.Calls != want {
+		t.Errorf("example config = %+v, want %+v", cfg.Calls, want)
+	}
+	if got := (Config{}).pulse(); got != DefaultRingRecipientPulse {
+		t.Errorf("default pulse %v", got)
+	}
+
+	upgrader := &up.StructUpgrader{
+		SimpleUpgrader: func(h up.Helper) {
+			h.Copy(up.Str, "os_name")
+			h.Copy(up.Bool, "call_start_notices")
+			UpgradeConfig(h)
+		},
+		Base: mawExample + ExampleConfig,
+	}
+	for _, tc := range []struct {
+		name, old string
+		want      Config
+	}{
+		{"before the fork", "os_name: mine\ncall_start_notices: false\n",
+			Config{RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse}},
+		{"set", "os_name: mine\ncalls:\n    enabled: true\n    ring_recipient_pulse: 3s\n",
+			Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: 3 * time.Second}},
+		{"workaround off", "calls:\n    enabled: true\n    ring_recipient_workaround: false\n",
+			Config{Enabled: true, RingRecipientPulse: DefaultRingRecipientPulse}},
+		// A time.Duration does not decode from an integer: the example's value replaces it,
+		// so a typo in a tuning key cannot stop the bridge.
+		{"integer pulse", "calls:\n    enabled: true\n    ring_recipient_pulse: 2\n",
+			Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := up.DoBytes([]byte(tc.old), upgrader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got struct {
+				OSName string `yaml:"os_name"`
+				Calls  Config `yaml:"calls"`
+			}
+			if err := yaml.Unmarshal(out, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Calls != tc.want || (strings.Contains(tc.old, "os_name") && got.OSName != "mine") {
+				t.Errorf("upgraded = %+v (os_name %q), want %+v\n%s", got.Calls, got.OSName, tc.want, out)
+			}
+			if !strings.Contains(string(out), "\n\n# Bridge 1:1 WhatsApp voice calls") {
+				t.Errorf("the calls block lost its blank line:\n%s", out)
+			}
+		})
+	}
+}
+
+// noDial checks that nothing was dialled and the ghost did not join, after a moment.
+func (e *env) noDial(t *testing.T) {
+	t.Helper()
+	time.Sleep(100 * time.Millisecond)
+	if n := e.sess.dials.Load(); n != 0 {
+		t.Errorf("dialled %d times", n)
+	}
+	if len(e.calls) != 0 {
+		t.Error("the ghost joined")
+	}
+}
+
+func TestTriggerFilters(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		send  func(e *env)
+		dials int32
+	}{
+		{"fresh trigger", func(e *env) { e.ownerJoins(roomA) }, 1},
+		{"not a portal", func(e *env) { e.h.OnEvent(t.Context(), member(roomX, owner, "DEV", true, 0)) }, 0},
+		{"someone else", func(e *env) { e.h.OnEvent(t.Context(), member(roomA, carol, "DEV", true, 0)) }, 0},
+		{"the bot", func(e *env) { e.h.OnEvent(t.Context(), member(roomA, bot, BotDevice, true, 0)) }, 0},
+		{"the ghost", func(e *env) { e.h.OnEvent(t.Context(), member(roomA, ghostA, GhostDevice, true, 0)) }, 0},
+		{"a leave", func(e *env) { e.h.OnEvent(t.Context(), member(roomA, owner, "DEV", false, 0)) }, 0},
+		{"31 s old", func(e *env) { e.h.OnEvent(t.Context(), member(roomA, owner, "DEV", true, 31*time.Second)) }, 0},
+		{"older than the hub", func(e *env) {
+			e.h.start = time.Now().Add(time.Second)
+			e.h.OnEvent(t.Context(), member(roomA, owner, "DEV", true, 0))
+		}, 0},
+		{"refresh of an active key", func(e *env) {
+			// Seen active (too old to trigger), then refreshed: no transition.
+			e.h.OnEvent(t.Context(), member(roomA, owner, "DEV", true, 40*time.Second))
+			e.h.OnEvent(t.Context(), member(roomA, owner, "DEV", true, 0))
+		}, 0},
+		{"rejoin after a leave", func(e *env) {
+			e.h.OnEvent(t.Context(), member(roomA, owner, "DEV", true, 40*time.Second))
+			e.h.OnEvent(t.Context(), member(roomA, owner, "DEV", false, 0))
+			e.ownerJoins(roomA)
+		}, 1},
+		{"replay older than the key's leave", func(e *env) {
+			// Within the age limit, but older than the leave already seen.
+			e.h.OnEvent(t.Context(), member(roomA, owner, "DEV", false, 0))
+			e.h.OnEvent(t.Context(), member(roomA, owner, "DEV", true, 10*time.Second))
+		}, 0},
+		{"join after a replay", func(e *env) {
+			e.h.OnEvent(t.Context(), member(roomA, owner, "DEV", false, 0))
+			e.h.OnEvent(t.Context(), member(roomA, owner, "DEV", true, 10*time.Second))
+			time.Sleep(2 * time.Millisecond)
+			e.ownerJoins(roomA)
+		}, 1},
+		{"resolver failure", func(e *env) {
+			e.res.err = errors.New("db down")
+			e.ownerJoins(roomA)
+		}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, Config{})
+			e.attach()
+			tc.send(e)
+			if tc.dials == 0 {
+				e.noDial(t)
+				if !e.idle(roomA) {
+					t.Error("roomA has a call or a pending decline")
+				}
+				return
+			}
+			e.ghostJoined(t)
+			e.dialled(t)
+			e.ownerLeaves(roomA)
+			e.waitCallOver(roomA)
+			if n := e.sess.dials.Load(); n != tc.dials {
+				t.Errorf("dialled %d times, want %d", n, tc.dials)
+			}
+		})
+	}
+}
+
+func TestSecondDeviceJoinsRunningCall(t *testing.T) {
+	e := newEnv(t, Config{})
+	e.attach()
+	e.ownerJoins(roomA)
+	e.ghostJoined(t)
+	leg := e.dialled(t)
+	e.h.OnEvent(t.Context(), member(roomA, owner, "PHONE", true, 0))
+	time.Sleep(100 * time.Millisecond)
+	if n := e.sess.dials.Load(); n != 1 {
+		t.Errorf("dialled %d times, want 1", n)
+	}
+	leg.accept()
+	e.ownerLeaves(roomA) // PHONE is still in the call
+	time.Sleep(100 * time.Millisecond)
+	if !e.inCall(roomA) {
+		t.Fatal("the call ended while a second device of the owner was in it")
+	}
+	e.h.OnEvent(t.Context(), member(roomA, owner, "PHONE", false, 0))
+	e.waitCallOver(roomA)
+}
+
+func TestRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name, notice string
+		setup        func(e *env)
+	}{
+		{"busy", noticeBusy.text, func(e *env) { e.l.gate.Admit(false) }},
+		{"not connected", noticeNotConnected.text, func(e *env) { e.sess.disconnected.Store(true) }},
+		{"not attached", noticeNotConnected.text, func(e *env) { e.h.Detach(e.l.key); e.l = nil }},
+		{"sweeping", noticeSweeping.text, func(e *env) {
+			e.h.mu.Lock()
+			e.l.sweeping = true
+			e.h.mu.Unlock()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, Config{RingRecipientWorkaround: true})
+			e.attach()
+			tc.setup(e)
+			trig := e.ownerJoins(roomA)
+			// The notification comes after the refusal, as Element Call sends it.
+			e.h.OnEvent(t.Context(), notification(roomA, carol, trig.ID))  // not the owner's
+			e.h.OnEvent(t.Context(), notification(roomA, owner, "$other")) // not the trigger's
+			n := notification(roomA, owner, trig.ID)
+			e.h.OnEvent(t.Context(), n)
+			waitFor(t, "two declines", func() bool { return len(e.hs.declines(roomA, n.ID)) == 2 })
+			if got := e.hs.declines(roomA, n.ID); !slices.Equal(got, []id.UserID{bot, ghostA}) {
+				t.Errorf("declines from %v, want bot then ghost", got)
+			}
+			waitFor(t, "the notice", func() bool { return len(e.hs.notices(roomA, bot)) == 1 })
+			if got := e.hs.notices(roomA, bot); got[0] != tc.notice {
+				t.Errorf("notice %q, want %q", got[0], tc.notice)
+			}
+			e.noDial(t)
+			if len(e.hs.declines(roomA, "$other")) != 0 || !e.idle(roomA) {
+				t.Error("an unrelated notification was declined, or the record is still open")
+			}
+			if logs := e.logs.String(); strings.Contains(logs, tc.notice) {
+				t.Error("a log line carries the notice's text (m5-plan §10)")
+			}
+		})
+	}
+}
+
+// An incoming call that ended while its ring was being answered: the owner's
+// membership that arrives after the end is the late answer, not a call back.
+func TestLateAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		answered bool          // the owner joined during the call
+		wait     time.Duration // between the end and the owner's join
+		dials    int32
+	}{
+		{"ended while ringing", false, 0, 0},
+		{"after the window", false, 150 * time.Millisecond, 1},
+		{"answered in Matrix", true, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, Config{RingRecipientWorkaround: true})
+			e.h.t.lateAnswer = 100 * time.Millisecond
+			e.attach()
+			leg := e.incoming(e.l, "CALL1", peerA, false)
+			e.ghostJoined(t)
+			waitFor(t, "the ring", func() bool { return len(e.hs.sent(roomA, rtc.NotificationType)) == 1 })
+			if tc.answered {
+				e.ownerJoins(roomA)
+				waitFor(t, "the answer", func() bool { return slices.Contains(leg.calls(), "answer") })
+				e.ownerLeaves(roomA)
+			} else {
+				leg.end("caller hung up")
+			}
+			e.waitCallOver(roomA)
+			time.Sleep(tc.wait)
+			trig := e.ownerJoins(roomA)
+			if tc.dials == 0 {
+				n := notification(roomA, owner, trig.ID)
+				e.h.OnEvent(t.Context(), n)
+				waitFor(t, "two declines", func() bool { return len(e.hs.declines(roomA, n.ID)) == 2 })
+				waitFor(t, "the notice", func() bool { return len(e.hs.notices(roomA, bot)) == 1 })
+				if got := e.hs.notices(roomA, bot)[0]; got != noticeCallEnded.text {
+					t.Errorf("notice %q", got)
+				}
+				e.noDial(t)
+				return
+			}
+			e.ghostJoined(t)
+			e.dialled(t)
+			e.ownerLeaves(roomA)
+			e.waitCallOver(roomA)
+			if n := e.sess.dials.Load(); n != tc.dials {
+				t.Errorf("dialled %d times, want %d", n, tc.dials)
+			}
+		})
+	}
+}
+
+func TestAnswerableUntil(t *testing.T) {
+	h := New(Config{Enabled: true}, Deps{}, zerolog.Nop())
+	now := time.Now()
+	for _, tc := range []struct {
+		name string
+		out  bridge.Outcome
+		want time.Time // zero: none; else about this
+	}{
+		{"never rang", bridge.Outcome{}, time.Time{}},
+		{"answered", bridge.Outcome{Rang: now.Add(-time.Minute), FirstJoin: now.Add(-50 * time.Second)}, time.Time{}},
+		{"ended while ringing", bridge.Outcome{Rang: now.Add(-time.Minute)}, now.Add(LateAnswerWindow)},
+		{"ring expired first", bridge.Outcome{Rang: now.Add(-100 * time.Second)},
+			now.Add(-100*time.Second + bridge.MaxRingTimeout + LateAnswerWindow)},
+	} {
+		got := h.answerableUntil(tc.out)
+		if tc.want.IsZero() != got.IsZero() || got.Sub(tc.want).Abs() > time.Second {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestRefusalWithoutNotificationExpires(t *testing.T) {
+	e := newEnv(t, Config{})
+	e.h.t.pendingWait = 50 * time.Millisecond
+	e.attach()
+	e.l.gate.Admit(false)
+	trig := e.ownerJoins(roomA)
+	waitFor(t, "the record to expire", func() bool { return e.idle(roomA) })
+	n := notification(roomA, owner, trig.ID)
+	e.h.OnEvent(t.Context(), n)
+	time.Sleep(100 * time.Millisecond)
+	if d := e.hs.declines(roomA, n.ID); len(d) != 0 {
+		t.Errorf("a late notification was declined by %v", d)
+	}
+}
+
+func TestDialFailureDeclines(t *testing.T) {
+	for _, before := range []bool{true, false} {
+		name := "notification after the failure"
+		if before {
+			name = "notification before the failure"
+		}
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, Config{RingRecipientWorkaround: true})
+			e.sess.dialErr = errors.New("no keys for the callee")
+			e.attach()
+			var n *event.Event
+			if before {
+				// Hold the ghost's join until the notification is in.
+				release := make(chan struct{})
+				e.beforeJoin = func() { <-release }
+				trig := e.ownerJoins(roomA)
+				n = notification(roomA, owner, trig.ID)
+				e.h.OnEvent(t.Context(), n)
+				close(release)
+			} else {
+				trig := e.ownerJoins(roomA)
+				n = notification(roomA, owner, trig.ID)
+				defer e.h.OnEvent(t.Context(), n) // after the call is over, below
+			}
+			e.ghostJoined(t)
+			e.waitCallOver(roomA)
+			if !before {
+				e.h.OnEvent(t.Context(), n)
+			}
+			waitFor(t, "the bot's decline", func() bool { return len(e.hs.declines(roomA, n.ID)) > 0 })
+			time.Sleep(50 * time.Millisecond)
+			if got := e.hs.declines(roomA, n.ID); !slices.Equal(got, []id.UserID{bot}) {
+				t.Errorf("declines from %v, want only the bot (the ghost had joined)", got)
+			}
+			if before { // sent before the ghost's leave
+				leave := e.hs.stateSent(roomA, rtc.CallMemberType)
+				decl := e.hs.sent(roomA, rtc.DeclineType)
+				if last := leave[len(leave)-1]; len(last.Body) != 0 || !decl[0].Done.Before(last.At) {
+					t.Errorf("decline at %v, ghost's leave %v at %v", decl[0].Done, last.Body, last.At)
+				}
+			}
+			if !strings.Contains(strings.Join(e.hs.notices(roomA, ghostA), "|"), "Call to "+label+" failed") {
+				t.Errorf("ghost notices %q", e.hs.notices(roomA, ghostA))
+			}
+		})
+	}
+}
+
+func TestWorkaroundDeclines(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		end      func(e *env, leg *fakeLeg)
+		declined bool
+	}{
+		{"declined", func(_ *env, leg *fakeLeg) { leg.end("rejected") }, true},
+		{"missed", func(_ *env, leg *fakeLeg) { leg.end("timeout") }, true},
+		{"answered", func(e *env, leg *fakeLeg) {
+			leg.accept()
+			time.Sleep(50 * time.Millisecond)
+			e.ownerLeaves(roomA)
+		}, false},
+		{"cancelled", func(e *env, _ *fakeLeg) { e.ownerLeaves(roomA) }, false},
+	} {
+		for _, on := range []bool{true, false} {
+			t.Run(tc.name+map[bool]string{true: "", false: " (switch off)"}[on], func(t *testing.T) {
+				e := newEnv(t, Config{RingRecipientWorkaround: on, RingRecipientPulse: time.Millisecond})
+				e.attach()
+				trig := e.ownerJoins(roomA)
+				n := notification(roomA, owner, trig.ID)
+				e.h.OnEvent(t.Context(), n)
+				e.ghostJoined(t)
+				tc.end(e, e.dialled(t))
+				e.waitCallOver(roomA)
+				time.Sleep(50 * time.Millisecond)
+				want := []id.UserID(nil)
+				if tc.declined && on {
+					want = []id.UserID{bot}
+				}
+				if got := e.hs.declines(roomA, n.ID); !slices.Equal(got, want) {
+					t.Errorf("declines from %v, want %v", got, want)
+				}
+				if !e.idle(roomA) {
+					t.Error("roomA's record is still open")
+				}
+			})
+		}
+	}
+}
+
+// botKey is the bot's pulse state key.
+var botKey = rtc.StateKey(bot, BotDevice, "10")
+
+func TestPulse(t *testing.T) {
+	isBotJoin := func(r hsReq) bool {
+		return r.Method == http.MethodPut && r.User == bot && len(r.Body) > 0 &&
+			strings.HasSuffix(r.Path, "/state/"+rtc.CallMemberType+"/"+botKey)
+	}
+	isBotLeave := func(r hsReq) bool {
+		return r.Method == http.MethodPost && r.User == bot && strings.HasSuffix(r.Path, "/send")
+	}
+
+	t.Run("posts on accept, empties after the pulse", func(t *testing.T) {
+		const pulse = 300 * time.Millisecond
+		e := newEnv(t, Config{RingRecipientWorkaround: true, RingRecipientPulse: pulse})
+		e.attach()
+		e.ownerJoins(roomA)
+		e.ghostJoined(t)
+		leg := e.dialled(t)
+		time.Sleep(50 * time.Millisecond)
+		if len(e.hs.requests(isBotJoin)) != 0 {
+			t.Fatal("the bot joined before the accept")
+		}
+		leg.accept()
+		waitFor(t, "the bot's join", func() bool { return len(e.hs.requests(isBotJoin)) == 1 })
+		var markers []marker
+		waitFor(t, "the bot's leave", func() bool {
+			if len(markers) < 2 {
+				markers = e.kv.markers(t)
+			}
+			return len(e.hs.requests(isBotLeave)) == 1
+		})
+		join, leave := e.hs.requests(isBotJoin)[0], e.hs.requests(isBotLeave)[0]
+		if d := leave.At.Sub(join.Done); d < pulse || d > pulse+200*time.Millisecond {
+			t.Errorf("the bot left %v after the homeserver answered its join, want %v", d, pulse)
+		}
+		if len(markers) != 2 || markers[0].User != ghostA || markers[1].User != bot || markers[1].Device != BotDevice {
+			t.Errorf("markers during the pulse %+v, want the ghost's and the bot's", markers)
+		}
+		if c := e.hs.content(roomA, rtc.CallMemberType, botKey); len(c) != 0 {
+			t.Errorf("the bot's membership is %v after the pulse", c)
+		}
+		waitFor(t, "the bot's marker removed", func() bool { return len(e.kv.markers(t)) == 1 })
+		if e.hs.devicePuts(bot) != 1 {
+			t.Errorf("bot device created %d times", e.hs.devicePuts(bot))
+		}
+		e.ownerLeaves(roomA)
+		e.waitCallOver(roomA)
+	})
+
+	t.Run("hung up during the hold", func(t *testing.T) {
+		e := newEnv(t, Config{RingRecipientWorkaround: true, RingRecipientPulse: time.Minute})
+		e.attach()
+		e.ownerJoins(roomA)
+		e.ghostJoined(t)
+		e.dialled(t).accept()
+		waitFor(t, "the bot's join", func() bool { return len(e.hs.requests(isBotJoin)) == 1 })
+		e.ownerLeaves(roomA)
+		e.waitCallOver(roomA) // waits for the pulse
+		if c := e.hs.content(roomA, rtc.CallMemberType, botKey); len(c) != 0 {
+			t.Errorf("the bot's membership is %v after the call", c)
+		}
+		if ms := e.kv.markers(t); len(ms) != 0 {
+			t.Errorf("markers left: %+v", ms)
+		}
+	})
+
+	t.Run("switch off", func(t *testing.T) {
+		e := newEnv(t, Config{RingRecipientPulse: time.Millisecond})
+		e.attach()
+		e.ownerJoins(roomA)
+		e.ghostJoined(t)
+		e.dialled(t).accept()
+		time.Sleep(100 * time.Millisecond)
+		e.ownerLeaves(roomA)
+		e.waitCallOver(roomA)
+		if len(e.hs.requests(isBotJoin)) != 0 {
+			t.Error("the bot joined with the workaround off")
+		}
+	})
+}
+
+func TestInbound(t *testing.T) {
+	e := newEnv(t, Config{})
+	e.attach()
+	leg := e.incoming(e.l, "CALL1", peerA, false)
+	if !e.h.Bridged("CALL1") {
+		t.Fatal("not recorded as bridged")
+	}
+	e.ghostJoined(t)
+	waitFor(t, "the ring", func() bool { return len(e.hs.sent(roomA, rtc.NotificationType)) == 1 })
+	e.ownerJoins(roomA)
+	waitFor(t, "the answer", func() bool { return slices.Contains(leg.calls(), "answer") })
+	e.ownerLeaves(roomA)
+	e.waitCallOver(roomA)
+	if got := e.hs.notices(roomA, ghostA); len(got) != 1 || !strings.HasPrefix(got[0], "WhatsApp call from "+label+" ended after") {
+		t.Errorf("ghost notices %q (no start notice, one end notice)", got)
+	}
+	if e.sess.dials.Load() != 0 {
+		t.Error("an inbound call dialled")
+	}
+	if logs := e.logs.String(); strings.Contains(logs, label) || !strings.Contains(logs, "<sensitive content omitted>") {
+		t.Error("a log line names the contact (m5-plan §10), or mautrix logged no request bodies")
+	}
+	e.noNumbers(t)
+	if len(e.hs.stateSent(roomA, "m.room.power_levels")) != 0 {
+		t.Error("a migrated portal's power levels were changed")
+	}
+}
+
+func TestInboundUnbridged(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(e *env)
+		peer  types.JID
+		video bool
+	}{
+		{"no portal", func(*env) {}, types.NewJID("333", types.HiddenUserServer), false},
+		{"video", func(*env) {}, peerA, true},
+		{"busy", func(e *env) { e.l.gate.Admit(false) }, peerA, false},
+		{"resolver failure", func(e *env) { e.res.err = errors.New("db down") }, peerA, false},
+		{"detached", func(e *env) { e.h.Detach(e.l.key) }, peerA, false},
+		{"detached during the lookup", func(e *env) {
+			// Detach finds no call to wait for, so the offer must not start one.
+			e.res.inbound = func() { e.h.Detach(e.l.key) }
+		}, peerA, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, Config{})
+			e.attach()
+			tc.setup(e)
+			e.incoming(e.l, "CALL1", tc.peer, tc.video)
+			if e.h.Bridged("CALL1") {
+				t.Error("bridged")
+			}
+			e.noDial(t)
+			if !e.idle(roomA) {
+				t.Error("roomA has a call")
+			}
+		})
+	}
+}
+
+func TestUnmigratedPowerLevelsFixedBeforeJoin(t *testing.T) {
+	e := newEnv(t, Config{})
+	e.hs.portal(roomA, ghostA, false)
+	e.attach()
+	leg := e.incoming(e.l, "CALL1", peerA, false)
+	e.ghostJoined(t)
+	pls := e.hs.stateSent(roomA, "m.room.power_levels")
+	joins := e.hs.stateSent(roomA, rtc.CallMemberType)
+	if len(pls) != 1 || pls[0].User != bot || !pls[0].Done.Before(joins[0].At) {
+		t.Fatalf("power levels %v sent before the ghost's join at %v", pls, joins[0].At)
+	}
+	pl := e.hs.content(roomA, "m.room.power_levels", "")
+	events, _ := pl["events"].(map[string]any)
+	if events["org.matrix.msc3401.call.member"] != float64(0) || events["m.call.member"] != float64(0) ||
+		events["m.room.tombstone"] != float64(100) || pl["users"] == nil {
+		t.Errorf("power levels after the fix: %v", pl)
+	}
+	leg.end("hung up by the peer")
+	e.waitCallOver(roomA)
+
+	// Fixed once: the next call sends none.
+	leg = e.incoming(e.l, "CALL2", peerA, false)
+	e.ghostJoined(t)
+	leg.end("hung up by the peer")
+	e.waitCallOver(roomA)
+	if n := len(e.hs.stateSent(roomA, "m.room.power_levels")); n != 1 {
+		t.Errorf("power levels sent %d times", n)
+	}
+}
+
+func TestDeviceOncePerProcess(t *testing.T) {
+	e := newEnv(t, Config{})
+	e.attach()
+	call := func(callID string) {
+		t.Helper()
+		leg := e.incoming(e.l, callID, peerA, false)
+		e.ghostJoined(t)
+		leg.end("hung up by the peer")
+		e.waitCallOver(roomA)
+	}
+	call("CALL1")
+	call("CALL2")
+	if n := e.hs.devicePuts(ghostA); n != 1 {
+		t.Fatalf("ghost device created %d times, want once", n)
+	}
+	e.hs.dropDevice(ghostA, GhostDevice) // deleted by an admin
+	call("CALL3")
+	if n := e.hs.devicePuts(ghostA); n != 2 {
+		t.Errorf("ghost device created %d times, want again after M_UNKNOWN_DEVICE", n)
+	}
+	if strings.Count(e.logs.String(), "the call device is gone") != 1 {
+		t.Error("no log of the recreated device")
+	}
+}
+
+func TestMarkers(t *testing.T) {
+	e := newEnv(t, Config{})
+	e.attach()
+	var atJoin []marker
+	e.beforeJoin = func() { atJoin = e.kv.markers(t) }
+	leg := e.incoming(e.l, "CALL1", peerA, false)
+	e.ghostJoined(t)
+	if len(atJoin) != 1 || atJoin[0].Room != roomA || atJoin[0].User != ghostA || atJoin[0].Device != GhostDevice ||
+		atJoin[0].ID == "" {
+		t.Fatalf("markers at the join %+v", atJoin)
+	}
+	leg.end("hung up by the peer")
+	e.waitCallOver(roomA)
+	if ms := e.kv.markers(t); len(ms) != 0 {
+		t.Errorf("markers after the teardown %+v", ms)
+	}
+
+	// An old generation's late teardown removes its own entry only, also when the new
+	// call's entry has the same room, user and device.
+	l2 := &login{login: loginA, log: zerolog.Nop()}
+	unmarkOld := e.h.mark(e.l, marker{Room: roomA, User: ghostA, Device: GhostDevice})
+	unmarkNew := e.h.mark(l2, marker{Room: roomA, User: ghostA, Device: GhostDevice})
+	unmarkOld()
+	if ms := e.kv.markers(t); len(ms) != 1 {
+		t.Fatalf("markers %+v, want the new call's", ms)
+	}
+	unmarkNew()
+	if _, ok := e.kv.m[kvPrefix+string(loginA)]; ok {
+		t.Error("an empty marker list stays in the KV store")
+	}
+}
+
+func TestSweep(t *testing.T) {
+	e := newEnv(t, Config{})
+	ghostKey := rtc.StateKey(ghostA, GhostDevice, "10")
+	e.hs.mu.Lock()
+	e.hs.setState(roomA, rtc.CallMemberType, ghostKey, ghostA, rtc.MemberContent(ghostA, GhostDevice, "https://lk.hs", roomA))
+	e.hs.setState(roomB, rtc.CallMemberType, rtc.StateKey(ghostB, GhostDevice, "10"), ghostB, map[string]any{})
+	e.hs.mu.Unlock()
+	e.kv.setMarkers(t,
+		marker{Room: roomA, User: ghostA, Device: GhostDevice, ID: "1"}, // non-empty: cleared
+		marker{Room: roomB, User: ghostB, Device: GhostDevice, ID: "2"}, // already empty
+		marker{Room: roomB, User: bot, Device: BotDevice, ID: "3"})      // never sent
+	release := make(chan struct{})
+	held := make(chan struct{}, 1)
+	e.hs.setHold(func(r hsReq) {
+		if r.Method == http.MethodPut && strings.HasSuffix(r.Path, ghostKey) {
+			held <- struct{}{}
+			<-release
+		}
+	})
+	l := e.h.attach("gen1", loginA, e.sess)
+	e.l = l
+	<-held
+	// Meanwhile the gate is held: an offer is not bridged, a trigger is refused.
+	e.incoming(l, "CALL1", peerA, false)
+	if e.h.Bridged("CALL1") {
+		t.Error("an offer during the sweep was bridged")
+	}
+	e.ownerJoins(roomB)
+	waitFor(t, "the refusal notice", func() bool { return len(e.hs.notices(roomB, bot)) == 1 })
+	if got := e.hs.notices(roomB, bot)[0]; got != noticeSweeping.text {
+		t.Errorf("notice %q", got)
+	}
+	close(release)
+	e.waitSwept(l)
+	e.hs.setHold(nil)
+	if c := e.ghostState(roomA, ghostA); len(c) != 0 {
+		t.Errorf("roomA's ghost membership %v after the sweep", c)
+	}
+	puts := e.hs.requests(func(r hsReq) bool {
+		return r.Method == http.MethodPut && strings.Contains(r.Path, "/state/"+rtc.CallMemberType+"/")
+	})
+	if len(puts) != 1 || puts[0].User != ghostA {
+		t.Errorf("sweep sent %d memberships, want the one non-empty", len(puts))
+	}
+	if ms := e.kv.markers(t); len(ms) != 0 {
+		t.Errorf("markers after the sweep %+v", ms)
+	}
+	// Then the next trigger works.
+	e.ownerLeaves(roomB)
+	e.ownerJoins(roomA)
+	e.ghostJoined(t)
+	e.dialled(t)
+	e.ownerLeaves(roomA)
+	e.waitCallOver(roomA)
+	if logs := e.logs.String(); !strings.Contains(logs, "cleared a call membership left over from the last run") ||
+		!strings.Contains(logs, `"login":"`+logid.Hash(string(loginA))+`"`) {
+		t.Error("no log of the cleared membership, or none names the login by its hash")
+	}
+	e.noNumbers(t)
+}
+
+func TestDetach(t *testing.T) {
+	e := newEnv(t, Config{})
+	e.attach()
+	release := make(chan struct{})
+	defer close(release)
+	e.hangup = func() { <-release } // the Matrix leave hangs
+	leg := e.incoming(e.l, "CALL1", peerA, false)
+	call := e.ghostJoined(t)
+	e.ownerJoins(roomA)
+	waitFor(t, "the answer", func() bool { return slices.Contains(leg.calls(), "answer") })
+
+	start := time.Now()
+	e.h.Detach("gen1")
+	if d := time.Since(start); d < DetachTimeout || d > DetachTimeout+time.Second {
+		t.Errorf("Detach took %v, want the %v bound", d, DetachTimeout)
+	}
+	call.mu.Lock()
+	matrixAt := call.hungUpAt
+	call.mu.Unlock()
+	leg.mu.Lock()
+	waAt := leg.hungUpAt
+	leg.mu.Unlock()
+	if waAt.IsZero() || matrixAt.IsZero() || !waAt.Before(matrixAt) {
+		t.Errorf("WhatsApp hung up at %v, Matrix at %v: want WhatsApp first", waAt, matrixAt)
+	}
+	start = time.Now()
+	e.h.Detach("gen1") // the old key again
+	e.h.Detach("unknown")
+	if time.Since(start) > 50*time.Millisecond {
+		t.Error("detaching an old key waited")
+	}
+	e.l = nil
+}
+
+func TestReattach(t *testing.T) {
+	e := newEnv(t, Config{})
+	l1 := e.attach()
+	l2 := e.h.attach("gen2", loginA, e.sess) // without a Detach of gen1
+	e.l = l2
+	e.waitSwept(l2)
+	if l1.ctx.Err() == nil {
+		t.Error("the old generation is still attached")
+	}
+	e.h.Detach("gen1") // late, after re-login: a no-op
+	e.ownerJoins(roomA)
+	e.ghostJoined(t)
+	e.dialled(t)
+	e.ownerLeaves(roomA)
+	e.waitCallOver(roomA)
+}
+
+func TestStickyMemberWarnsOnce(t *testing.T) {
+	e := newEnv(t, Config{})
+	e.attach()
+	sticky := func(room id.RoomID) *event.Event {
+		return &event.Event{Type: stickyMemberEventType, Sender: owner, RoomID: room, ID: "$sticky",
+			Timestamp: time.Now().UnixMilli(), Content: event.Content{Raw: map[string]any{"msc4354_sticky_key": "x"}}}
+	}
+	e.h.OnEvent(t.Context(), sticky(roomA))
+	e.h.OnEvent(t.Context(), sticky(roomA))
+	e.h.OnEvent(t.Context(), sticky(roomB))
+	if n := strings.Count(e.logs.String(), "Matrix 2.0 call membership"); n != 2 {
+		t.Errorf("%d warnings, want one per room", n)
+	}
+	e.noDial(t)
+	if len(e.hs.notices(roomA, bot)) != 0 {
+		t.Error("the bot posted")
+	}
+}
+
+func TestBridgedExpires(t *testing.T) {
+	e := newEnv(t, Config{})
+	e.h.t.recordMaxAge = 50 * time.Millisecond
+	e.attach()
+	leg := e.incoming(e.l, "CALL1", peerA, false)
+	if !e.h.Bridged("CALL1") {
+		t.Fatal("not bridged")
+	}
+	e.ghostJoined(t)
+	leg.end("hung up by the peer")
+	e.waitCallOver(roomA)
+	time.Sleep(60 * time.Millisecond)
+	if e.h.Bridged("CALL1") {
+		t.Error("the record did not expire")
+	}
+	leg = e.incoming(e.l, "CALL2", peerA, false)
+	e.ghostJoined(t)
+	leg.end("hung up by the peer")
+	e.waitCallOver(roomA)
+	e.h.mu.Lock()
+	_, kept := e.h.bridged["CALL1"]
+	e.h.mu.Unlock()
+	if kept {
+		t.Error("the expired record was not dropped")
+	}
+}
+
+func TestLegacyInviteRejected(t *testing.T) {
+	e := newEnv(t, Config{})
+	e.attach()
+	invite := func(room id.RoomID, sender id.UserID) {
+		e.h.OnEvent(t.Context(), &event.Event{Type: event.CallInvite, Sender: sender, RoomID: room, ID: "$inv",
+			Content: event.Content{Raw: map[string]any{"call_id": "legacy1", "version": "1"}}})
+	}
+	invite(roomA, owner)
+	waitFor(t, "the reject", func() bool { return len(e.hs.sent(roomA, event.CallReject.Type)) == 1 })
+	r := e.hs.sent(roomA, event.CallReject.Type)[0]
+	if r.User != ghostA || r.Body["call_id"] != "legacy1" || r.Body["party_id"] != string(GhostDevice) {
+		t.Errorf("reject %+v", r)
+	}
+	invite(roomA, ghostA)
+	invite(roomX, owner)
+	time.Sleep(100 * time.Millisecond)
+	if n := len(e.hs.sent(roomA, event.CallReject.Type)) + len(e.hs.sent(roomX, event.CallReject.Type)); n != 1 {
+		t.Errorf("%d rejects, want 1", n)
+	}
+}
+
+// TestDeclineRoutedToCall: a decline of the ghost's ring reaches the inbound call.
+func TestDeclineRoutedToCall(t *testing.T) {
+	e := newEnv(t, Config{})
+	e.attach()
+	leg := e.incoming(e.l, "CALL1", peerA, false)
+	call := e.ghostJoined(t)
+	var ring id.EventID
+	waitFor(t, "the ring", func() bool {
+		call.mu.Lock()
+		defer call.mu.Unlock()
+		ring = call.ring
+		return ring != ""
+	})
+	e.h.OnEvent(t.Context(), &event.Event{Type: rtc.DeclineEventType, Sender: owner, RoomID: roomA, ID: "$d",
+		Content: event.Content{Raw: map[string]any{"m.relates_to": map[string]any{"rel_type": "m.reference",
+			"event_id": string(ring)}}}})
+	waitFor(t, "the reject", func() bool { return slices.Contains(leg.calls(), "reject") })
+	e.waitCallOver(roomA)
+	if got := e.hs.notices(roomA, ghostA); !slices.Equal(got, []string{"Declined WhatsApp call from " + label}) {
+		t.Errorf("ghost notices %q", got)
+	}
+}
