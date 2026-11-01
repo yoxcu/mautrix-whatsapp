@@ -17,8 +17,8 @@
 package connector
 
 // The glue between mautrix-whatsapp and wa-rtc-bridge's call layer (pkg/portal), which
-// bridges 1:1 WhatsApp voice calls into the DM portals. Everything here is reached from
-// the one-line hooks tagged "wa-rtc-bridge" in the upstream files; with
+// bridges 1:1 WhatsApp voice and video calls into the DM portals. Everything here is
+// reached from the one-line hooks tagged "wa-rtc-bridge" in the upstream files; with
 // network.calls.enabled false the hub is nil and every hook does what upstream does.
 
 import (
