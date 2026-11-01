@@ -42,6 +42,7 @@ func (w *videoWA) RequestKeyframe() {
 }
 
 func (w *videoWA) VideoStats() media.VideoRxStats { return w.stats }
+func (w *videoWA) RefuseVideo()                   { w.record("refuse video") }
 
 func (w *videoWA) wired() (sink media.VideoSink, sends, requests int) {
 	w.vmu.Lock()
@@ -405,5 +406,45 @@ func TestJoinCallMode(t *testing.T) {
 	}
 	if line := logs.line("joining the Matrix call"); line["video_mode"] != "none" {
 		t.Errorf("outbound: joining line %v, want video_mode=none", line)
+	}
+}
+
+// A VideoNone call refuses the far side's video when it takes its WhatsApp leg: inbound
+// before the answer, outbound right after the dial; the other modes never (m6-plan B7).
+func TestRefuseVideo(t *testing.T) {
+	for _, mode := range []VideoMode{VideoBridged, VideoCall, VideoNone} {
+		o := options()
+		o.Video = mode
+		r := newRun()
+		w, _ := r.withVideo()
+		r.start(o)
+		r.rang(t)
+		r.events <- joined(alice, key1)
+		waitFor(t, "answer", func() bool { return slices.Contains(w.calls(), "answer") })
+		r.wa.end("hung up by the peer")
+		r.wait(t)
+		calls := w.calls()
+		refused := slices.Index(calls, "refuse video")
+		if mode != VideoNone && refused >= 0 {
+			t.Errorf("inbound %s: refused (%v)", mode, calls)
+		}
+		if mode == VideoNone && (refused < 0 || refused > slices.Index(calls, "answer")) {
+			t.Errorf("inbound %s: no refusal before the answer (%v)", mode, calls)
+		}
+	}
+	for _, mode := range []VideoMode{VideoBridged, VideoNone} {
+		o := options()
+		o.Video = mode
+		r := newRun()
+		w, _ := r.withVideo()
+		r.dialOut(o, nil, nil)
+		r.rang(t)
+		r.events <- joined(alice, key1)
+		waitFor(t, "dial", func() bool { return r.dialled() == 1 })
+		if got := slices.Contains(w.calls(), "refuse video"); got != (mode == VideoNone) {
+			t.Errorf("outbound %s: refused %v after the dial (%v)", mode, got, w.calls())
+		}
+		r.cancel()
+		r.wait(t)
 	}
 }

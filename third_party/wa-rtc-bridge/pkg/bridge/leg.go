@@ -25,6 +25,9 @@ type VideoSource interface {
 	// VideoStats are the counters since the previous call; one taker per leg (the
 	// state machine, or wa-test).
 	VideoStats() media.VideoRxStats
+	// RefuseVideo tells the far side that this call takes no video (VideoNone), before
+	// its media starts: for WhatsApp the phone then turns the call to voice.
+	RefuseVideo()
 }
 
 // VideoTarget is a leg that can send video to its far side (matrixCall).

@@ -53,8 +53,9 @@ const (
 	// VideoCall is VideoBridged, ringing and joining as a video call: a WhatsApp video call
 	// (D12's mirror). Element Call then turns the answerer's own camera on.
 	VideoCall
-	// VideoNone bridges no video: no camera track, the far side's frames are dropped (D21
-	// "voice", and the bot's ring-recipient pulse).
+	// VideoNone bridges no video: no camera track, the far side's frames are dropped, and
+	// the far side is told (VideoSource.RefuseVideo) (D21 "voice", and the bot's
+	// ring-recipient pulse, which has no WhatsApp leg).
 	VideoNone
 )
 
@@ -285,6 +286,9 @@ func newCallState(ctx context.Context, room MatrixRoom, o CallOptions, dir direc
 func (r *callState) attach(leg WALeg, accepted <-chan struct{}) {
 	r.wa, r.waDone, r.ready, r.accepted = leg, leg.Done(), leg.Ready(), accepted
 	r.waVideo, _ = leg.(VideoSource)
+	if r.waVideo != nil && r.o.Video == VideoNone { // D21's voice: the contact knows (m6-plan B7)
+		r.waVideo.RefuseVideo()
+	}
 }
 
 // run runs the call to its end: the start notice, setup (which reports whether the

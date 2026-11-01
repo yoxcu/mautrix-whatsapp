@@ -810,6 +810,9 @@ func (e *e2eEnv) testNoVideo(t *testing.T) {
 	key := e.rawJoin(t)
 	viewer := e.subscribe(t, "E2EVIEWER")
 	e2eWaitFor(t, "the answer", 5*time.Second, func() bool { return slices.Contains(c.wa.calls(), "answer") })
+	if n := c.wa.VideoRefusals(); n != 1 {
+		t.Errorf("the leg's video was refused %d times before the answer, want 1 (m6-plan B7)", n)
+	}
 	started := time.Now()
 	c.wa.Start(false) // a WhatsApp video call, bridged as a voice call
 	e.checkVoiceOnly(t, viewer)

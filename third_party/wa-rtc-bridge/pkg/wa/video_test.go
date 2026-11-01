@@ -245,6 +245,11 @@ func TestLegCamera(t *testing.T) {
 	if DefaultCamera != CameraStop {
 		t.Errorf("the default camera is %s", DefaultCamera) // m6-plan D18, as S0 block 1a picked it
 	}
+	l, _ := newFakeCallLeg(&fakeCall{video: true}, zerolog.Nop())
+	l.RefuseVideo() // D21's voice: the mute row above
+	if l.camera != CameraMute {
+		t.Errorf("after RefuseVideo the camera is %s", l.camera)
+	}
 }
 
 // A failed AcceptVideo applies no camera mode and counts no switch.

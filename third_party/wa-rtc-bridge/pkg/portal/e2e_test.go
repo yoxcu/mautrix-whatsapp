@@ -636,6 +636,9 @@ func (e *e2eEnv) testSettingVoice(t *testing.T, x *e2eHub) {
 	key, _ := e.rawJoin(t, room.ID)
 	viewer := e.subscribe(t, room.ID, "E2EVIEWER")
 	e2eWaitFor(t, "the answer", 10*time.Second, func() bool { return slices.Contains(leg.calls(), "answer") })
+	if n := leg.VideoRefusals(); n != 1 {
+		t.Errorf("the leg's video was refused %d times before the answer, want 1 (m6-plan B7)", n)
+	}
 	leg.Start(false)
 	ghost := string(room.Ghost) + ":" + string(GhostDevice)
 	e2evideo.Wait(t, "the ghost's microphone at the viewer", 10*time.Second, func() bool {

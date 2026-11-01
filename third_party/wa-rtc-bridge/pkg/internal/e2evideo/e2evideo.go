@@ -88,6 +88,7 @@ type Source struct {
 	rtp      uint32 // the next frame's RTP time
 	writes   []Write
 	requests []time.Time
+	refused  int                // RefuseVideo calls
 	deaf     time.Time          // requests before it are counted and forgotten (ResumeP's hold)
 	turns    int                // the frames' Orientation (SetOrientation)
 	st       media.VideoRxStats // since the previous VideoStats (media.VideoRxStats.Kept)
@@ -101,6 +102,20 @@ func NewSource(clip [][]byte) *Source {
 
 // SendVideoTo implements bridge.VideoSource.
 func (s *Source) SendVideoTo(sink media.VideoSink) { s.out.Set(sink) }
+
+// RefuseVideo implements bridge.VideoSource: it counts the call (VideoRefusals).
+func (s *Source) RefuseVideo() {
+	s.mu.Lock()
+	s.refused++
+	s.mu.Unlock()
+}
+
+// VideoRefusals is how often RefuseVideo was called.
+func (s *Source) VideoRefusals() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.refused
+}
 
 // RequestKeyframe implements bridge.VideoSource: it never blocks.
 func (s *Source) RequestKeyframe() {

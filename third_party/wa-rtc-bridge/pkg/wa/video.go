@@ -53,6 +53,11 @@ func (l *Leg) SetCamera(c Camera) {
 	l.vmu.Unlock()
 }
 
+// RefuseVideo is bridge.VideoSource's, before Answer or right after DialWith: the call
+// takes no video, so the camera mode is CameraMute, after which the phone turns the call
+// to voice (docs/m6.md block 1a), also after each switch to video the leg accepts.
+func (l *Leg) RefuseVideo() { l.SetCamera(CameraMute) }
+
 // SendVideoTo makes sink the destination of the peer's video from the next frame on;
 // nil = drop (bridge.VideoSource).
 func (l *Leg) SendVideoTo(sink media.VideoSink) { l.video.Set(sink) }
