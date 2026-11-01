@@ -38,7 +38,7 @@ func NotificationContent(member id.EventID, users []id.UserID, lifetime time.Dur
 		"m.relates_to":      map[string]any{"rel_type": "m.reference", "event_id": member},
 		"sender_ts":         now.UnixMilli(),
 		"lifetime":          lifetime.Milliseconds(),
-		"m.call.intent":     "audio",
+		"m.call.intent":     callIntent,
 	}
 }
 

@@ -25,9 +25,11 @@ func (c RingConfig) new() *media.Ring {
 
 // Leg is a WhatsApp 1:1 call as a bridge.Leg. meowcaller pushes received audio into
 // the rx ring (from its relay goroutine) and pulls outbound audio from a Switch set by
-// Play (on its 60 ms ticker); both sides stay non-blocking.
+// Play (on its 60 ms ticker); both sides stay non-blocking. It is also the call's
+// bridge.VideoSource and the only sender of its video stanzas (video.go).
 type Leg struct {
 	call     control
+	mc       *meowcaller.Call // the wired call; nil in tests
 	log      zerolog.Logger
 	rx       *media.Ring
 	tx       media.Switch
@@ -41,35 +43,48 @@ type Leg struct {
 	mu          sync.Mutex
 	localReason string
 	reason      string
+
+	// Video (video.go).
+	video      media.VideoSwitch // the peer's frames, to SendVideoTo's sink
+	offerVideo bool              // a video call from the start (IsVideo when wired)
+	stanzas    stanzaQueue       // our video stanzas, sent in order (D18)
+	vmu        sync.Mutex
+	camera     Camera
+	vrx        media.VideoRxStats // since the previous VideoStats
 }
 
 // control is what the Leg does to a wired *meowcaller.Call (an interface so the
-// lifecycle is testable without a live call).
+// lifecycle and the video signalling are testable without a live call).
 type control interface {
 	Answer() error
 	Reject() error
 	Hangup() error
+	IsVideo() bool
+	AcceptVideo() error
+	SetVideoEnabled(enabled bool) error
+	StopVideo() error
+	RequestPeerKeyframe() error
 }
 
 var (
 	_ bridge.InboundLeg  = (*Leg)(nil)
 	_ bridge.OutboundLeg = (*Leg)(nil)
+	_ bridge.VideoSource = (*Leg)(nil)
 )
 
-// NewLeg wires a call's audio and lifecycle, for both directions. Do it before Answer
-// so nothing is missed; an outgoing call can only be wired after meowcaller placed it
-// (see Session.Dial). Until Play is called the call sends silence.
+// NewLeg wires a call's audio, video and lifecycle, for both directions. Do it before
+// Answer so nothing is missed; an outgoing call can only be wired after meowcaller placed
+// it (see Session.Dial). Until Play is called the call sends silence; until SendVideoTo
+// the peer's video is dropped.
 func NewLeg(call *meowcaller.Call, rx RingConfig, log zerolog.Logger) *Leg {
 	l := newLeg(call, rx, log)
+	l.mc = call
 	call.Receive(sinkAdapter{l.rx})
 	// Once only: Player.Play closes the previous source. Play switches upstream instead.
 	call.Play(l.src)
-	call.OnReady(func() {
-		l.once.Do(func() {
-			log.Info().Msg("whatsapp media flowing (first inbound packet decoded)")
-			close(l.ready)
-		})
-	})
+	call.OnReady(func() { l.mediaReady(time.Now()) })
+	call.OnParticipantVideoFrame(func(f meowcaller.ParticipantVideoFrame) { l.videoFrame(time.Now(), f) })
+	call.OnVideoState(l.videoState)
 	call.OnStateChange(func(p meowcaller.CallPhase) { log.Info().Str("phase", phaseName(p)).Msg("whatsapp call phase") })
 	call.OnMuteState(func(muted bool) { log.Info().Bool("muted", muted).Msg("whatsapp peer mute state") })
 	call.OnEnd(func(reason string) { l.finish(remoteReason(reason)) })
@@ -80,16 +95,39 @@ func NewLeg(call *meowcaller.Call, rx RingConfig, log zerolog.Logger) *Leg {
 
 func newLeg(call control, rx RingConfig, log zerolog.Logger) *Leg {
 	l := &Leg{
-		call:     call,
-		log:      log,
-		rx:       rx.new(),
-		ready:    make(chan struct{}),
-		accepted: make(chan struct{}),
-		done:     make(chan struct{}),
+		call:       call,
+		log:        log,
+		rx:         rx.new(),
+		ready:      make(chan struct{}),
+		accepted:   make(chan struct{}),
+		done:       make(chan struct{}),
+		offerVideo: call.IsVideo(),
+		camera:     DefaultCamera,
+		vrx:        media.VideoRxStats{RTPOrientation: -1, StanzaOrientation: -1, LastRaw: -1, Orientation: -1},
 	}
 	l.src = &sourceAdapter{src: &l.tx}
+	l.stanzas.wake = make(chan struct{}, 1)
+	go l.stanzas.run(l.done)
 	return l
 }
+
+// mediaReady is meowcaller's OnReady (once media flows; at now): Ready closes, and a
+// video call's camera mode is applied (D18).
+func (l *Leg) mediaReady(now time.Time) {
+	l.once.Do(func() {
+		l.log.Info().Msg("whatsapp media flowing (first inbound packet decoded)")
+		close(l.ready)
+		if l.offerVideo {
+			l.videoOn(now, false)
+		}
+	})
+}
+
+// Call is the wired meowcaller call, for wa-test's video sender only:
+// SendVideoWithDuration, OnVideoKeyframeRequest, IsSendingVideo and IsReceivingVideo.
+// Every other callback and every video stanza belongs to the Leg (m6-plan D19);
+// meowcaller keeps one slot per callback, so registering one here replaces the Leg's.
+func (l *Leg) Call() *meowcaller.Call { return l.mc }
 
 // Answer accepts the (ringing, inbound) call.
 func (l *Leg) Answer() error { return l.call.Answer() }

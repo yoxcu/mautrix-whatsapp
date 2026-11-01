@@ -21,12 +21,15 @@ type sent struct {
 }
 
 type fakeWriter struct {
+	delay time.Duration // each write takes this long (a slow SDK)
+
 	mu   sync.Mutex
 	got  []sent
 	fail error
 }
 
 func (w *fakeWriter) WriteSample(s pmedia.Sample, opts *lksdk.SampleWriteOptions) error {
+	time.Sleep(w.delay)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.fail != nil {

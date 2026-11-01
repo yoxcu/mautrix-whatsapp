@@ -14,8 +14,49 @@ type Leg interface {
 	EndReason() string
 }
 
-// Connect glues two legs: each plays the other's AudioOut.
+// Video is optional plumbing next to Leg (m6-plan V1, D19): a leg that receives video
+// is a VideoSource, one that can send it a VideoTarget, and Connect wires a source to
+// a target. In M6 only WhatsApp → Matrix exists (wa.Leg → matrixCall).
+
+// VideoSource is a leg that receives video from its far side (wa.Leg).
+type VideoSource interface {
+	SendVideoTo(sink media.VideoSink) // where this leg's received video goes; nil = drop
+	RequestKeyframe()                 // asks the far side for an IDR soon; never blocks
+	// VideoStats are the counters since the previous call; one taker per leg (the
+	// state machine, or wa-test).
+	VideoStats() media.VideoRxStats
+}
+
+// VideoTarget is a leg that can send video to its far side (matrixCall).
+type VideoTarget interface {
+	// VideoIn is where video for the far side is written; the leg calls
+	// requestKeyframe (which must not block) when its far side needs an IDR.
+	VideoIn(requestKeyframe func()) media.VideoSink
+}
+
+// Connect glues two legs: each plays the other's AudioOut, and video goes from a
+// VideoSource to a VideoTarget in either direction.
 func Connect(a, b Leg) {
 	a.Play(b.AudioOut())
 	b.Play(a.AudioOut())
+	connectVideo(a, b)
+	connectVideo(b, a)
+}
+
+// connectVideo sends from's video to to, if from is a VideoSource and to a VideoTarget.
+func connectVideo(from, to Leg) {
+	src, ok := from.(VideoSource)
+	if !ok {
+		return
+	}
+	if dst, ok := to.(VideoTarget); ok {
+		src.SendVideoTo(dst.VideoIn(src.RequestKeyframe))
+	}
+}
+
+// disconnectVideo drops from's video from now on, if it is a VideoSource.
+func disconnectVideo(from Leg) {
+	if src, ok := from.(VideoSource); ok {
+		src.SendVideoTo(nil)
+	}
 }

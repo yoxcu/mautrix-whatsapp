@@ -6,9 +6,10 @@ import (
 	"time"
 )
 
-// Clock makes tickers, so pipelines can run in virtual time in tests.
+// Clock makes tickers and tells the time, so pipelines can run in virtual time in tests.
 type Clock interface {
 	NewTicker(d time.Duration) Ticker
+	Now() time.Time
 }
 
 // Ticker is the part of *time.Ticker that pipelines use.
@@ -21,6 +22,7 @@ type Ticker interface {
 type RealClock struct{}
 
 func (RealClock) NewTicker(d time.Duration) Ticker { return realTicker{time.NewTicker(d)} }
+func (RealClock) Now() time.Time                   { return time.Now() }
 
 type realTicker struct{ t *time.Ticker }
 
@@ -69,6 +71,13 @@ func (c *FakeClock) NewTicker(d time.Duration) Ticker {
 	t := &fakeTicker{clk: c, c: make(chan time.Time), done: make(chan struct{}), period: d, next: c.now.Add(d)}
 	c.tickers = append(c.tickers, t)
 	return t
+}
+
+// Now is the virtual time: the zero time.Time plus everything Advance moved it.
+func (c *FakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
 }
 
 // Tickers returns how many tickers are running, so a test can wait for a goroutine to

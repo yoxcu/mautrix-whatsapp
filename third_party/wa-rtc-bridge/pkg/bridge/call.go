@@ -10,6 +10,7 @@ import (
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
+	"wa-rtc-bridge/pkg/lk"
 	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/matrix/rtc"
 	"wa-rtc-bridge/pkg/media"
@@ -85,8 +86,9 @@ func (o *CallOptions) defaults() {
 
 // Stats are one interval's counters of both legs.
 type Stats struct {
-	WARx, WATx media.RingStats // zero before an outgoing call is dialled
-	Matrix     MatrixStats     // zero before the Matrix call is joined
+	WARx, WATx media.RingStats    // zero before an outgoing call is dialled
+	WAVideo    media.VideoRxStats // zero unless the WhatsApp leg is a VideoSource
+	Matrix     MatrixStats        // zero before the Matrix call is joined
 }
 
 // Result is how a call went. The values mean the same in both directions, relative to
@@ -160,6 +162,7 @@ type callState struct {
 	dir  direction
 
 	wa       WALeg           // nil until attached (outbound: until dialled)
+	waVideo  VideoSource     // wa, if it receives video
 	waDone   <-chan struct{} // wa's Done; nil while there is no leg
 	ready    <-chan struct{} // wa's Ready; nil while there is no leg and once seen
 	accepted <-chan struct{} // outbound's accept; nil inbound and once seen
@@ -180,6 +183,36 @@ type totals struct {
 	lkLost          int           // of which lost
 	keepAliveErrors int           // failed delayed-leave keep-alive requests
 	rejoins         int           // memberships re-sent after they were found gone
+	video           videoTotals
+}
+
+// videoTotals are the video part of totals (m6-plan §7): WhatsApp's frames and our
+// LiveKit camera track.
+type videoTotals struct {
+	frames, keyFrames int
+	maxGap            time.Duration
+	orientation       int // the last frame's
+	states, upgrades  int // the peer's video state stanzas; accepted switches to video
+	requests          int // keyframe requests passed on to WhatsApp
+	lk                lk.VideoStats
+	lkDropped         int // all of lk's drops
+}
+
+// add counts one interval's video stats.
+func (t *videoTotals) add(v media.VideoRxStats, l lk.VideoStats) {
+	t.frames += v.Frames
+	t.keyFrames += v.KeyFrames
+	t.maxGap = max(t.maxGap, v.MaxGap)
+	t.states += v.States
+	t.requests += v.KeyframeRequests
+	t.orientation, t.upgrades = v.Orientation, v.Upgrades // kept across takes by the source
+	t.lk.Published = t.lk.Published || l.Published
+	t.lk.Bound = t.lk.Bound || l.Bound
+	t.lk.Subscribed = t.lk.Subscribed || l.Subscribed
+	t.lk.Frames += l.Frames
+	t.lk.SPSInserted += l.SPSInserted
+	t.lk.KeyframeRequests += l.KeyframeRequests
+	t.lkDropped += l.DroppedKey + l.DroppedOverflow + l.DroppedOff
 }
 
 func newCallState(ctx context.Context, room MatrixRoom, o CallOptions, dir direction) *callState {
@@ -191,6 +224,7 @@ func newCallState(ctx context.Context, room MatrixRoom, o CallOptions, dir direc
 // (outbound) or nil.
 func (r *callState) attach(leg WALeg, accepted <-chan struct{}) {
 	r.wa, r.waDone, r.ready, r.accepted = leg, leg.Done(), leg.Ready(), accepted
+	r.waVideo, _ = leg.(VideoSource)
 }
 
 // run runs the call to its end: the start notice, setup (which reports whether the
@@ -214,7 +248,8 @@ func (r *callState) run(start string, events <-chan *event.Event, setup func() b
 }
 
 // over logs the call over line, the call log (m5-plan §10): the result, the latencies
-// of the steps that happened and the run's totals.
+// of the steps that happened and the run's totals; the video fields only for a call
+// with video frames (m6-plan §7).
 func (r *callState) over() {
 	o, t := r.out, r.totals
 	e := r.log.Info().Str("result", string(o.Result)).Str("reason", o.Reason)
@@ -235,7 +270,18 @@ func (r *callState) over() {
 		e.Float64("wa_rx_max_gap_s", t.rxMaxGap.Seconds())
 	}
 	e.Int("lk_packets", t.lkPackets).Int("lk_lost", t.lkLost).Int("keepalive_errors", t.keepAliveErrors).
-		Int("rejoins", t.rejoins).Msg("call over")
+		Int("rejoins", t.rejoins)
+	v := t.video
+	e.Bool("lk_camera_published", v.lk.Published).Bool("lk_camera_bound", v.lk.Bound)
+	if v.frames > 0 {
+		e.Int("video_frames", v.frames).Int("video_key_frames", v.keyFrames).
+			Float64("video_max_gap_s", v.maxGap.Seconds()).Int("orientation", v.orientation).
+			Int("video_states", v.states).Int("video_upgrades", v.upgrades).
+			Int("lk_video_frames", v.lk.Frames).Int("lk_video_dropped", v.lkDropped).
+			Int("lk_sps_inserted", v.lk.SPSInserted).Int("lk_keyframe_requests", v.lk.KeyframeRequests).
+			Int("video_keyframe_requests", v.requests).Bool("lk_camera_subscribed", v.lk.Subscribed)
+	}
+	e.Msg("call over")
 }
 
 func (r *callState) answered() bool { return !r.out.Answered.IsZero() }
@@ -555,6 +601,9 @@ func (r *callState) stats(now time.Time) Stats {
 	if r.wa != nil {
 		s.WARx, s.WATx = r.wa.Stats()
 	}
+	if r.waVideo != nil {
+		s.WAVideo = r.waVideo.VideoStats()
+	}
 	if r.call != nil {
 		s.Matrix = r.call.Stats()
 	}
@@ -564,6 +613,7 @@ func (r *callState) stats(now time.Time) Stats {
 	}
 	r.totals.keepAliveErrors += s.Matrix.Membership.RestartErrors
 	r.totals.rejoins += s.Matrix.Membership.Rejoins
+	r.totals.video.add(s.WAVideo, s.Matrix.LK.Video)
 	if r.o.OnStats != nil {
 		r.o.OnStats(now, s)
 	}

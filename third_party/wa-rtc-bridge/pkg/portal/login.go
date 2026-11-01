@@ -84,7 +84,7 @@ func (h *Hub) attach(key any, lk LoginKey, sess session) *login {
 	}
 	l := &login{key: key, login: lk, sess: sess, log: h.loginLog(lk)}
 	l.ctx, l.cancel = context.WithCancel(context.Background())
-	l.gate.Admit(false) // for the sweep, which releases it
+	l.gate.Admit() // for the sweep, which releases it
 	l.sweeping = true
 	l.wg.Add(1)
 	h.mu.Lock()

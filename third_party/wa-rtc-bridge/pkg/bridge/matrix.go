@@ -139,7 +139,7 @@ func (m *Matrix) JoinCall(ctx context.Context) (MatrixCall, error) {
 	return c, nil
 }
 
-// ConnectMedia gets a LiveKit token, joins LiveKit and publishes our track. Remote
+// ConnectMedia gets a LiveKit token, joins LiveKit and publishes our tracks. Remote
 // audio goes through one ring per participant into the call's mixer (AudioOut). Call
 // it once, on the call's goroutine.
 func (c *matrixCall) ConnectMedia(ctx context.Context) error {
@@ -155,11 +155,34 @@ func (c *matrixCall) ConnectMedia(ctx context.Context) error {
 		return err
 	}
 	c.lk = room
+	if err := c.publish(ctx, room); err != nil {
+		return err
+	}
+	go c.watch()
+	return nil
+}
+
+// publisher is the part of *lk.Room that publishes our tracks (an interface so the
+// camera's failure is testable offline).
+type publisher interface {
+	Publish(ctx context.Context, name string, src media.Source, clk media.Clock) error
+	PublishVideo(name string, requestKeyframe func()) (media.VideoSink, error)
+}
+
+// publish publishes the microphone and then, for every call, the camera, muted until
+// the far side's first key frame (m6-plan D15). Without the camera the call goes on
+// audio-only: video is optional (V1).
+func (c *matrixCall) publish(ctx context.Context, room publisher) error {
 	// Detached from ctx: the pacer runs until Hangup closes the room.
 	if err := room.Publish(context.WithoutCancel(ctx), "wa-rtc-bridge", &c.tx, media.RealClock{}); err != nil {
 		return fmt.Errorf("publish our track: %w", err)
 	}
-	go c.watch()
+	cam, err := room.PublishVideo("wa-rtc-bridge camera", c.requestKeyframe)
+	if err != nil {
+		c.log.Error().Err(err).Msg("camera track not published") // the call goes on audio-only
+		return nil
+	}
+	c.video.Set(cam)
 	return nil
 }
 
@@ -194,13 +217,15 @@ type matrixCall struct {
 	lk      lkRoom // nil until ConnectMedia joined LiveKit; set before any concurrent use
 	log     zerolog.Logger
 	mix     *media.Mixer
-	tx      media.Switch // what our track publishes
+	tx      media.Switch      // what our track publishes
+	video   media.VideoSwitch // VideoIn: to our camera track once it is published
 
 	teardown sync.Once
 	done     chan struct{}
 
 	mu          sync.Mutex
 	rings       map[lk.RemoteTrack][]participant // live, oldest first
+	keyframe    func()                           // VideoIn's requester; nil before VideoIn
 	localReason string
 	reason      string
 }
@@ -211,7 +236,10 @@ type participant struct {
 	remove func()
 }
 
-var _ MatrixCall = (*matrixCall)(nil)
+var (
+	_ MatrixCall  = (*matrixCall)(nil)
+	_ VideoTarget = (*matrixCall)(nil)
+)
 
 func newMatrixCall(cli *mautrix.Client, room id.RoomID, info *rtc.RoomInfo, mem membership, log zerolog.Logger) *matrixCall {
 	return &matrixCall{cli: cli, room: room, self: cli.UserID, members: info.Members, service: info.Service, mem: mem,
@@ -258,6 +286,27 @@ func (c *matrixCall) watch() {
 
 // Play sets what our track publishes from the next 20 ms frame on; nil = silence.
 func (c *matrixCall) Play(src media.Source) { c.tx.Set(src) }
+
+// VideoIn is what our camera track publishes: frames written before ConnectMedia
+// published it, or when it could not be, are dropped. requestKeyframe replaces the
+// previous one; inbound connects before ConnectMedia, outbound after it.
+func (c *matrixCall) VideoIn(requestKeyframe func()) media.VideoSink {
+	c.mu.Lock()
+	c.keyframe = requestKeyframe
+	c.mu.Unlock()
+	return &c.video
+}
+
+// requestKeyframe is the camera track's requester (SDK goroutines and its writer): it
+// asks VideoIn's far side, if any. It never blocks.
+func (c *matrixCall) requestKeyframe() {
+	c.mu.Lock()
+	f := c.keyframe
+	c.mu.Unlock()
+	if f != nil {
+		f()
+	}
+}
 
 // AudioOut is the mix of every remote participant.
 func (c *matrixCall) AudioOut() media.Source { return c.mix }

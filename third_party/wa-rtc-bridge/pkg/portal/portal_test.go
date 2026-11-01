@@ -3,6 +3,7 @@ package portal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/matrix/rtc"
+	"wa-rtc-bridge/pkg/media"
 )
 
 func TestNilHub(t *testing.T) {
@@ -131,7 +133,7 @@ func TestConfig(t *testing.T) {
 			if got.Calls != tc.want || (strings.Contains(tc.old, "os_name") && got.OSName != "mine") {
 				t.Errorf("upgraded = %+v (os_name %q), want %+v\n%s", got.Calls, got.OSName, tc.want, out)
 			}
-			if !strings.Contains(string(out), "\n\n# Bridge 1:1 WhatsApp voice calls") {
+			if !strings.Contains(string(out), "\n\n# Bridge 1:1 WhatsApp voice and video calls") {
 				t.Errorf("the calls block lost its blank line:\n%s", out)
 			}
 		})
@@ -241,7 +243,7 @@ func TestRefusal(t *testing.T) {
 		name, notice string
 		setup        func(e *env)
 	}{
-		{"busy", noticeBusy.text, func(e *env) { e.l.gate.Admit(false) }},
+		{"busy", noticeBusy.text, func(e *env) { e.l.gate.Admit() }},
 		{"not connected", noticeNotConnected.text, func(e *env) { e.sess.disconnected.Store(true) }},
 		{"not attached", noticeNotConnected.text, func(e *env) { e.h.Detach(e.l.key); e.l = nil }},
 		{"sweeping", noticeSweeping.text, func(e *env) {
@@ -356,7 +358,7 @@ func TestRefusalWithoutNotificationExpires(t *testing.T) {
 	e := newEnv(t, Config{})
 	e.h.t.pendingWait = 50 * time.Millisecond
 	e.attach()
-	e.l.gate.Admit(false)
+	e.l.gate.Admit()
 	trig := e.ownerJoins(roomA)
 	waitFor(t, "the record to expire", func() bool { return e.idle(roomA) })
 	n := notification(roomA, owner, trig.ID)
@@ -538,31 +540,36 @@ func TestPulse(t *testing.T) {
 	})
 }
 
+// TestInbound bridges a voice and a video offer alike (m6-plan D11).
 func TestInbound(t *testing.T) {
-	e := newEnv(t, Config{})
-	e.attach()
-	leg := e.incoming(e.l, "CALL1", peerA, false)
-	if !e.h.Bridged("CALL1") {
-		t.Fatal("not recorded as bridged")
-	}
-	e.ghostJoined(t)
-	waitFor(t, "the ring", func() bool { return len(e.hs.sent(roomA, rtc.NotificationType)) == 1 })
-	e.ownerJoins(roomA)
-	waitFor(t, "the answer", func() bool { return slices.Contains(leg.calls(), "answer") })
-	e.ownerLeaves(roomA)
-	e.waitCallOver(roomA)
-	if got := e.hs.notices(roomA, ghostA); len(got) != 1 || !strings.HasPrefix(got[0], "WhatsApp call from "+label+" ended after") {
-		t.Errorf("ghost notices %q (no start notice, one end notice)", got)
-	}
-	if e.sess.dials.Load() != 0 {
-		t.Error("an inbound call dialled")
-	}
-	if logs := e.logs.String(); strings.Contains(logs, label) || !strings.Contains(logs, "<sensitive content omitted>") {
-		t.Error("a log line names the contact (m5-plan §10), or mautrix logged no request bodies")
-	}
-	e.noNumbers(t)
-	if len(e.hs.stateSent(roomA, "m.room.power_levels")) != 0 {
-		t.Error("a migrated portal's power levels were changed")
+	for _, video := range []bool{false, true} {
+		t.Run(fmt.Sprintf("video=%v", video), func(t *testing.T) {
+			e := newEnv(t, Config{})
+			e.attach()
+			leg := e.incoming(e.l, "CALL1", peerA, video)
+			if !e.h.Bridged("CALL1") {
+				t.Fatal("not recorded as bridged")
+			}
+			e.ghostJoined(t)
+			waitFor(t, "the ring", func() bool { return len(e.hs.sent(roomA, rtc.NotificationType)) == 1 })
+			e.ownerJoins(roomA)
+			waitFor(t, "the answer", func() bool { return slices.Contains(leg.calls(), "answer") })
+			e.ownerLeaves(roomA)
+			e.waitCallOver(roomA)
+			if got := e.hs.notices(roomA, ghostA); len(got) != 1 || !strings.HasPrefix(got[0], "WhatsApp call from "+label+" ended after") {
+				t.Errorf("ghost notices %q (no start notice, one end notice)", got)
+			}
+			if e.sess.dials.Load() != 0 {
+				t.Error("an inbound call dialled")
+			}
+			if logs := e.logs.String(); strings.Contains(logs, label) || !strings.Contains(logs, "<sensitive content omitted>") {
+				t.Error("a log line names the contact (m5-plan §10), or mautrix logged no request bodies")
+			}
+			e.noNumbers(t)
+			if len(e.hs.stateSent(roomA, "m.room.power_levels")) != 0 {
+				t.Error("a migrated portal's power levels were changed")
+			}
+		})
 	}
 }
 
@@ -571,23 +578,21 @@ func TestInboundUnbridged(t *testing.T) {
 		name  string
 		setup func(e *env)
 		peer  types.JID
-		video bool
 	}{
-		{"no portal", func(*env) {}, types.NewJID("333", types.HiddenUserServer), false},
-		{"video", func(*env) {}, peerA, true},
-		{"busy", func(e *env) { e.l.gate.Admit(false) }, peerA, false},
-		{"resolver failure", func(e *env) { e.res.err = errors.New("db down") }, peerA, false},
-		{"detached", func(e *env) { e.h.Detach(e.l.key) }, peerA, false},
+		{"no portal", func(*env) {}, types.NewJID("333", types.HiddenUserServer)},
+		{"busy", func(e *env) { e.l.gate.Admit() }, peerA},
+		{"resolver failure", func(e *env) { e.res.err = errors.New("db down") }, peerA},
+		{"detached", func(e *env) { e.h.Detach(e.l.key) }, peerA},
 		{"detached during the lookup", func(e *env) {
 			// Detach finds no call to wait for, so the offer must not start one.
 			e.res.inbound = func() { e.h.Detach(e.l.key) }
-		}, peerA, false},
+		}, peerA},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t, Config{})
 			e.attach()
 			tc.setup(e)
-			e.incoming(e.l, "CALL1", tc.peer, tc.video)
+			e.incoming(e.l, "CALL1", tc.peer, false)
 			if e.h.Bridged("CALL1") {
 				t.Error("bridged")
 			}
@@ -698,6 +703,13 @@ func TestSweep(t *testing.T) {
 		marker{Room: roomB, User: ghostB, Device: GhostDevice, ID: "2"}, // already empty
 		marker{Room: roomB, User: bot, Device: BotDevice, ID: "3"})      // never sent
 	release := make(chan struct{})
+	defer func() { // a failed check must not leave the held request blocking the server's Close
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
 	held := make(chan struct{}, 1)
 	e.hs.setHold(func(r hsReq) {
 		if r.Method == http.MethodPut && strings.HasSuffix(r.Path, ghostKey) {
@@ -885,5 +897,35 @@ func TestDeclineRoutedToCall(t *testing.T) {
 	e.waitCallOver(roomA)
 	if got := e.hs.notices(roomA, ghostA); !slices.Equal(got, []string{"Declined WhatsApp call from " + label}) {
 		t.Errorf("ghost notices %q", got)
+	}
+}
+
+// videoTarget is a MatrixCall that is a bridge.VideoTarget.
+type videoTarget struct {
+	bridge.MatrixCall
+	sink      media.VideoSwitch
+	requested bool
+}
+
+func (c *videoTarget) VideoIn(requestKeyframe func()) media.VideoSink {
+	requestKeyframe()
+	c.requested = true
+	return &c.sink
+}
+
+// markedCall wraps the core's call: bridge.Connect must still find its VideoTarget.
+func TestMarkedCallVideoIn(t *testing.T) {
+	inner := &videoTarget{}
+	var c bridge.MatrixCall = &markedCall{MatrixCall: inner}
+	vt, ok := c.(bridge.VideoTarget)
+	if !ok {
+		t.Fatal("markedCall is not a VideoTarget")
+	}
+	asked := false
+	if sink := vt.VideoIn(func() { asked = true }); sink != &inner.sink || !asked || !inner.requested {
+		t.Errorf("VideoIn not forwarded: sink %v, requester passed %v", sink, asked)
+	}
+	if sink := (&markedCall{}).VideoIn(func() {}); sink != nil {
+		t.Errorf("a call without video gave sink %v", sink)
 	}
 }

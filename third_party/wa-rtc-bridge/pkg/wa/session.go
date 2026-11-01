@@ -172,7 +172,12 @@ func resolved(number string, resp []types.IsOnWhatsAppResponse) (types.JID, erro
 // still rings: the leg's source is pulled (silence until Play) from then on. Dial fails
 // if any one of the callee's devices cannot be keyed.
 func (s *Session) Dial(ctx context.Context, jid types.JID, log zerolog.Logger) (*Leg, error) {
-	call, err := s.Calls.Call(ctx, jid.String())
+	return s.DialWith(ctx, jid, meowcaller.CallOptions{}, log)
+}
+
+// DialWith is Dial with meowcaller's call options: wa-test -video places a video call.
+func (s *Session) DialWith(ctx context.Context, jid types.JID, opts meowcaller.CallOptions, log zerolog.Logger) (*Leg, error) {
+	call, err := s.Calls.CallWithOptions(ctx, jid.String(), opts)
 	if err != nil {
 		return nil, fmt.Errorf("place call: %w", err)
 	}

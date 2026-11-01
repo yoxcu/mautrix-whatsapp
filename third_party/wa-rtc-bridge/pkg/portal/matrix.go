@@ -18,6 +18,7 @@ import (
 	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/matrix/rtc"
+	"wa-rtc-bridge/pkg/media"
 )
 
 // errUnknownDevice is Synapse's answer to a request as a device that does not exist
@@ -91,6 +92,16 @@ type markedCall struct {
 func (c *markedCall) Hangup(reason string) {
 	c.MatrixCall.Hangup(reason)
 	c.once.Do(c.unmark)
+}
+
+// VideoIn forwards to the wrapped call's (bridge.Matrix's is a bridge.VideoTarget),
+// which the embedded interface would hide from bridge.Connect. A call without one gets
+// nil: the far side's video is dropped.
+func (c *markedCall) VideoIn(requestKeyframe func()) media.VideoSink {
+	if t, ok := c.MatrixCall.(bridge.VideoTarget); ok {
+		return t.VideoIn(requestKeyframe)
+	}
+	return nil
 }
 
 // ensurePowerLevels gives the portal callLevels, as the bot, if it has stricter ones (a

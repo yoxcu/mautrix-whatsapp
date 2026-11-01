@@ -1,7 +1,8 @@
 // Package lk is the LiveKit leg of a call: it joins the SFU room it is given (URL and
-// token come from rtc.GetSFU), publishes our microphone track and turns every remote
-// audio track into a 16 kHz stream for a real-time sink. It knows nothing about
-// Matrix, so the matrix side and this one can be tested and ported separately.
+// token come from rtc.GetSFU), publishes our microphone track and a camera track for
+// passed-through H.264, and turns every remote audio track into a 16 kHz stream for a
+// real-time sink. It knows nothing about Matrix, so the matrix side and this one can be
+// tested and ported separately.
 package lk
 
 import (
@@ -48,9 +49,10 @@ type RemoteTrack struct{ Identity, TrackSID string }
 type Stats struct {
 	TxFrames, TxBytes    int  // frames handed to the track (also while unbound, when the SDK drops them)
 	TxErrors             int  // frames that failed to encode or write
-	RemoteSubscribedToUs bool // someone subscribed to our track (cumulative)
+	RemoteSubscribedToUs bool // someone subscribed to our microphone track (cumulative)
 	Tracks               []TrackStats
-	Reconnects           int // reconnect attempts (resume or restart)
+	Reconnects           int        // reconnect attempts (resume or restart)
+	Video                VideoStats // the camera track; zero unless PublishVideo succeeded
 }
 
 // TrackStats are one remote track's receive counters. A track that ended is reported
@@ -72,17 +74,19 @@ type Room struct {
 	done           chan struct{}
 	doneOnce       sync.Once
 	subscribedToUs atomic.Bool
-	wg             sync.WaitGroup // readers and the pacer
+	wg             sync.WaitGroup // readers, the pacer and the camera writer
 
-	mu         sync.Mutex
-	closed     bool
-	published  bool
-	tx         *encoderSink
-	stopTx     context.CancelFunc
-	readers    []*reader // running, plus ended ones not yet reported by Take
-	reconnects int
-	reason     string
-	superseded bool
+	mu             sync.Mutex
+	closed         bool
+	published      bool // Publish was called
+	videoPublished bool // PublishVideo was called
+	tx             *encoderSink
+	camera         *camera              // registered before its PublishTrack, so the callbacks find it
+	stops          []context.CancelFunc // of the goroutines spawn started
+	readers        []*reader            // running, plus ended ones not yet reported by Take
+	reconnects     int
+	reason         string
+	superseded     bool
 }
 
 // SetSDKLogger sends the LiveKit SDK's and pion's logs to z, tagged mod=lksdk. They
@@ -124,12 +128,23 @@ func (r *Room) callbacks() *lksdk.RoomCallback {
 				}
 			},
 			OnTrackSubscribed: r.onTrackSubscribed,
+			// Called inside PublishTrack for each of our tracks, and again with a new
+			// publication after an SDK restart. The track itself is the one rule for "our
+			// camera" (OnLocalTrackSubscribed uses it too).
+			OnLocalTrackPublished: func(pub *lksdk.LocalTrackPublication, _ *lksdk.LocalParticipant) {
+				r.localTrackPublished(pub.TrackLocal(), pub)
+			},
 			OnTrackSubscriptionFailed: func(sid string, rp *lksdk.RemoteParticipant) {
 				r.o.Log.Warn().Str("identity", logid.Mask(rp.Identity())).Str("track_sid", sid).Msg("track subscription failed")
 			},
 		},
-		OnLocalTrackSubscribed: func(*lksdk.LocalTrackPublication, *lksdk.LocalParticipant) {
-			r.subscribedToUs.Store(true)
+		// Tells the camera from the microphone by the track, as OnLocalTrackPublished does.
+		OnLocalTrackSubscribed: func(pub *lksdk.LocalTrackPublication, _ *lksdk.LocalParticipant) {
+			if c := r.cameraOf(pub.TrackLocal()); c != nil {
+				c.subscribed()
+			} else {
+				r.subscribedToUs.Store(true) // the microphone: we publish nothing else
+			}
 		},
 		OnReconnecting: func() {
 			r.mu.Lock()
@@ -246,6 +261,9 @@ func (r *Room) Take() Stats {
 	if r.tx != nil {
 		st.TxFrames, st.TxBytes, st.TxErrors = r.tx.take()
 	}
+	if r.camera != nil {
+		st.Video = r.camera.take()
+	}
 	st.Reconnects, r.reconnects = r.reconnects, 0
 	st.Tracks = takeTracks(r.readers)
 	r.readers = slices.DeleteFunc(r.readers, func(rd *reader) bool { return rd.ended })
@@ -263,18 +281,20 @@ func takeTracks(readers []*reader) []TrackStats {
 	return out
 }
 
-// Close leaves the room, stops the pacer and waits for every reader to exit (each has
-// run OnAudioEnd by then). Idempotent. It must not run on an SDK callback goroutine.
+// Close leaves the room, stops the pacer and the camera writer and waits for every
+// reader to exit (each has run OnAudioEnd by then). Idempotent. It must not run on an
+// SDK callback goroutine.
 func (r *Room) Close() {
 	r.mu.Lock()
 	first := !r.closed
 	r.closed = true
-	stopTx := r.stopTx
+	stops := slices.Clone(r.stops)
 	readers := slices.Clone(r.readers)
 	r.mu.Unlock()
 	if first {
-		if stopTx != nil {
-			stopTx()
+		// Before Disconnect, so nothing of ours writes to a room being left.
+		for _, stop := range stops {
+			stop()
 		}
 		r.lk.Disconnect()
 		for _, rd := range readers {

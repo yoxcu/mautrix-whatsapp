@@ -8,7 +8,7 @@ import (
 
 // Config is the network.calls section of mautrix-whatsapp's config (m5-plan §2).
 type Config struct {
-	// Enabled bridges 1:1 voice calls; false is upstream behaviour (New returns nil).
+	// Enabled bridges 1:1 voice and video calls; false is upstream behaviour (New returns nil).
 	Enabled bool `yaml:"enabled"`
 	// RingRecipientWorkaround switches on both halves of the Element Call ring-recipient
 	// workaround: (b) the bot's pulse at the accept, (a) the bot's decline when the
@@ -27,8 +27,8 @@ const DefaultRingRecipientPulse = 1500 * time.Millisecond
 // mautrix-whatsapp's example config: the upgrader keeps only the keys present there.
 // A Go constant, not a .yaml file: mautrix-whatsapp's .gitignore ignores *.yaml.
 const ExampleConfig = `
-# Bridge 1:1 WhatsApp voice calls to Element Call (MatrixRTC) in DM portals. Needs unencrypted portals, Synapse with
-# MSC4140 (max_event_delay_duration) and MSC4143 rtc/transports, and a LiveKit + lk-jwt focus.
+# Bridge 1:1 WhatsApp voice and video calls to Element Call (MatrixRTC) in DM portals. Needs unencrypted portals,
+# Synapse with MSC4140 (max_event_delay_duration) and MSC4143 rtc/transports, and a LiveKit + lk-jwt focus.
 # false = upstream behaviour: no call handling on the WhatsApp connection, no power-level changes.
 calls:
     enabled: false

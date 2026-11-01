@@ -104,9 +104,13 @@ func (in *inbound) timedOut() {
 func (in *inbound) waEnded() { in.end(CallerGone, "whatsapp: "+in.leg.EndReason(), nil) }
 
 // leave never hangs up the unanswered call (D7: it rings on until WhatsApp gives up; a
-// terminate before accept is not what a callee sends), but it stops it pulling from the
-// Matrix call's mixer, since meowcaller may run media before the answer.
-func (in *inbound) leave(string) { in.leg.Play(nil) }
+// terminate before accept is not what a callee sends), but it unwires it from the
+// Matrix call (Connect ran at setup): its audio stops pulling from the call's mixer,
+// since meowcaller may run media before the answer, and its video goes nowhere.
+func (in *inbound) leave(string) {
+	in.leg.Play(nil)
+	disconnectVideo(in.leg)
+}
 
 func (in *inbound) endNotice() (kind, text string) {
 	switch {

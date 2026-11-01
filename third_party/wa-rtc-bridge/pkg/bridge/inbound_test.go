@@ -109,9 +109,11 @@ func (w *fakeWA) Stats() (rx, tx media.RingStats) {
 	return media.RingStats{In: w.rxIn}, media.RingStats{Out: 960}
 }
 
-// fakeRoom hands out call, or fails with joinErr; every Notice fails with noticeErr.
+// fakeRoom hands out call (as as, if set), or fails with joinErr; every Notice fails
+// with noticeErr.
 type fakeRoom struct {
 	call      *fakeCall
+	as        MatrixCall // call with more methods (video_test.go)
 	joinErr   error
 	join      func(ctx context.Context) // runs inside JoinCall, if set
 	noticeErr error
@@ -133,6 +135,9 @@ func (r *fakeRoom) JoinCall(ctx context.Context) (MatrixCall, error) {
 	}
 	if r.joinErr != nil {
 		return nil, r.joinErr
+	}
+	if r.as != nil {
+		return r.as, nil
 	}
 	return r.call, nil
 }
@@ -244,6 +249,7 @@ func (c *fakeCall) hungUp() []string {
 // run is one RunInbound or RunOutbound in the background.
 type run struct {
 	wa     *fakeWA
+	video  *videoWA // wa as a VideoSource, handed over instead of wa (withVideo)
 	room   *fakeRoom
 	call   *fakeCall
 	events chan *event.Event
@@ -271,8 +277,19 @@ func newRun() *run {
 func (r *run) start(o CallOptions) *run {
 	ctx := r.prepare(&o)
 	r.notice = "Incoming WhatsApp call from Alice (+491)"
-	go func() { r.out <- RunInbound(ctx, r.wa, r.room, r.events, o) }()
+	go func() { r.out <- RunInbound(ctx, r.leg(), r.room, r.events, o) }()
 	return r
+}
+
+// leg is the WhatsApp leg the run hands over: wa, or wa as a VideoSource.
+func (r *run) leg() interface {
+	InboundLeg
+	OutboundLeg
+} {
+	if r.video != nil {
+		return r.video
+	}
+	return r.wa
 }
 
 // prepare makes the run's context and collects its stats.

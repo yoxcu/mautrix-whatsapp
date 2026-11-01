@@ -20,7 +20,7 @@ import (
 type offer struct {
 	callID string
 	peer   types.JID
-	video  bool
+	video  bool // for the offer's log line: video offers are bridged too (m6-plan D11)
 	at     time.Time
 	// newLeg wires the call; it runs once, before anything answers.
 	newLeg func(log zerolog.Logger) bridge.InboundLeg
@@ -29,7 +29,7 @@ type offer struct {
 // offer decides an incoming call synchronously, inside meowcaller's handler and so
 // before mautrix-whatsapp's handler posts its notice for the same event: a bridged call
 // is recorded for Bridged before this returns. Not bridged: no DM portal, a refusing
-// gate (busy, video, the startup sweep), a detached login.
+// gate (busy, the startup sweep), a detached login.
 func (h *Hub) offer(l *login, o offer) {
 	log := h.log.With().Str("direction", "inbound").Str("call_id", o.callID).
 		Str("peer_jid", l.sess.LID(l.ctx, o.peer).String()).Logger()
@@ -57,7 +57,7 @@ func (h *Hub) offer(l *login, o offer) {
 		why = "the login was detached"
 	} else if l.sweeping {
 		why = "cleaning up after a restart"
-	} else if ok, w := l.gate.Admit(o.video); !ok {
+	} else if ok, w := l.gate.Admit(); !ok {
 		why = w
 	} else if rs := h.rooms[room.ID]; rs != nil && rs.call != nil {
 		l.gate.Release()
@@ -73,7 +73,7 @@ func (h *Hub) offer(l *login, o offer) {
 	h.markBridged(o.callID)
 	l.wg.Add(1)
 	h.mu.Unlock()
-	log.Info().Time("offered_at", o.at).Msg("incoming call: bridging it into the portal")
+	log.Info().Time("offered_at", o.at).Bool("video", o.video).Msg("incoming call: bridging it into the portal")
 	leg := o.newLeg(log)
 	go h.runInbound(l, *room, o.peer, c, leg, log)
 }
@@ -125,7 +125,7 @@ func (h *Hub) trigger(ctx context.Context, evt *event.Event, room Room, login Lo
 	case l.sweeping:
 		refusal = noticeSweeping
 	default:
-		if ok, _ := l.gate.Admit(false); !ok {
+		if ok, _ := l.gate.Admit(); !ok {
 			refusal = noticeBusy
 		}
 	}

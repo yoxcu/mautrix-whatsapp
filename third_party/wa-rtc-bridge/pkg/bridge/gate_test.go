@@ -11,17 +11,14 @@ import (
 
 func TestGate(t *testing.T) {
 	var g Gate
-	if ok, why := g.Admit(true); ok || !strings.Contains(why, "video") {
-		t.Fatalf("video admitted: %v %q", ok, why)
+	if ok, _ := g.Admit(); !ok {
+		t.Fatal("first call refused")
 	}
-	if ok, _ := g.Admit(false); !ok {
-		t.Fatal("first voice call refused (a video offer must not close the gate)")
-	}
-	if ok, why := g.Admit(false); ok || !strings.Contains(why, "another call") {
+	if ok, why := g.Admit(); ok || !strings.Contains(why, "another call") {
 		t.Fatalf("second call admitted while busy: %v %q", ok, why)
 	}
 	g.Release()
-	if ok, _ := g.Admit(false); !ok {
+	if ok, _ := g.Admit(); !ok {
 		t.Fatal("refused after release")
 	}
 }

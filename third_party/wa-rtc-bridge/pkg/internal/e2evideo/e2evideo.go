@@ -1,0 +1,535 @@
+//go:build e2e
+
+// Package e2evideo is the video half of the local end-to-end tests (m6-plan §8.2),
+// shared by the e2e tests of pkg/lk, pkg/bridge and pkg/portal: Source, a fake WhatsApp
+// camera that loops pkg/media's Main test clip and answers keyframe requests the way a
+// phone that honours PLI would, and Subscriber, an in-process LiveKit participant in
+// Element Call's single-PeerConnection mode that watches a camera track and assembles
+// its access units. Decode checks a recording with the container's ffmpeg. Every file
+// carries the e2e build tag, so the package exists only for those tests (and is skipped
+// by the offline build, also in the fork).
+package e2evideo
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/livekit/protocol/livekit"
+	lksdk "github.com/livekit/server-sdk-go/v2"
+	"github.com/pion/rtcp"
+	"github.com/pion/rtp/codecs"
+	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v4/pkg/media/samplebuilder"
+	"github.com/rs/zerolog"
+
+	"wa-rtc-bridge/pkg/media"
+)
+
+const (
+	// FPS and RTPStep are the clip's pace as WhatsApp sends it: 15 frames a second, 6000
+	// ticks of the 90 kHz clock apart.
+	FPS     = 15
+	RTPStep = 90000 / FPS
+	// clipPath is pkg/media's Main clip as seen from a sibling package's directory (go
+	// test runs in the package's own directory).
+	clipPath = "../media/testdata/wa-main-320x212.h264"
+)
+
+// MainClip is pkg/media's WhatsApp-shaped test stream: 120 access units at 15 fps, IDRs
+// with SPS+PPS at 0 and 60. Call it from a package next to pkg/media.
+func MainClip(t testing.TB) [][]byte {
+	t.Helper()
+	data, err := os.ReadFile(clipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aus := media.SplitAccessUnits(data)
+	if len(aus) != 120 || !media.KeyFrame(aus[0]) || media.KeyFrame(aus[1]) || !media.KeyFrame(aus[60]) {
+		t.Fatalf("clip: %d access units", len(aus))
+	}
+	return aus
+}
+
+// HasParameterSets reports whether au starts with an SPS and a PPS, as the clip's key
+// frames do (what a subscriber needs to start decoding there).
+func HasParameterSets(au []byte) bool {
+	nals := media.NALTypes(au)
+	return len(nals) >= 2 && nals[0] == 7 && nals[1] == 8
+}
+
+// Write is one access unit Source wrote.
+type Write struct {
+	Index int    // the clip's access unit
+	RTP   uint32 // its RTP time
+	At    time.Time
+	Key   bool
+}
+
+// Source is the fake far side's camera: a bridge.VideoSource (embed it in a fake leg).
+// Once started it writes the clip, looped, at 15 fps with RTP time +6000 per frame; its
+// RTP clock runs on while it pauses, as a sender's does. A keyframe request is answered
+// on the next frame by jumping to the clip's next IDR, but only while it writes: one
+// that comes during a pause is counted and forgotten, like a phone whose camera is off.
+type Source struct {
+	clip [][]byte
+	out  media.VideoSwitch
+	want atomic.Bool // a keyframe request not answered yet
+	stop chan struct{}
+	wg   sync.WaitGroup
+
+	mu       sync.Mutex
+	started  bool // the loop runs
+	writing  bool
+	closed   bool
+	next     int    // the clip's access unit written next
+	rtp      uint32 // the next frame's RTP time
+	writes   []Write
+	requests []time.Time
+	st       media.VideoRxStats // since the previous VideoStats; times, Upgrades kept
+}
+
+// NewSource is a Source of clip that writes nothing until Start.
+func NewSource(clip [][]byte) *Source {
+	return &Source{clip: clip, stop: make(chan struct{}), rtp: 90000,
+		st: media.VideoRxStats{Orientation: -1, RTPOrientation: -1, StanzaOrientation: -1, LastRaw: -1}}
+}
+
+// SendVideoTo implements bridge.VideoSource.
+func (s *Source) SendVideoTo(sink media.VideoSink) { s.out.Set(sink) }
+
+// RequestKeyframe implements bridge.VideoSource: it never blocks.
+func (s *Source) RequestKeyframe() {
+	s.mu.Lock()
+	s.requests = append(s.requests, time.Now())
+	s.st.KeyframeRequests++
+	s.mu.Unlock()
+	s.want.Store(true)
+}
+
+// VideoStats implements bridge.VideoSource, with what a fake knows: the frames, the
+// requests, the start, the camera-off calls.
+func (s *Source) VideoStats() media.VideoRxStats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.st
+	s.st = media.VideoRxStats{First: st.First, FirstKey: st.FirstKey, Last: st.Last, VideoOn: st.VideoOn,
+		Upgrades: st.Upgrades, Orientation: st.Orientation, RTPOrientation: -1, StanzaOrientation: -1, LastRaw: st.LastRaw}
+	return st
+}
+
+// Start starts (or resumes) writing from the clip's current position, the first IDR
+// on the first start. upgrade counts it as an accepted switch to video; the first start
+// sets VideoOn either way.
+func (s *Source) Start(upgrade bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	if s.st.VideoOn.IsZero() {
+		s.st.VideoOn = time.Now()
+	}
+	if upgrade {
+		s.st.Upgrades++
+	}
+	s.writing = true
+	if !s.started {
+		s.started = true
+		s.wg.Add(1)
+		go s.loop()
+	}
+}
+
+// Pause stops writing; the RTP clock runs on.
+func (s *Source) Pause() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.writing = false
+}
+
+// ResumeP resumes writing with a P frame (the next non-IDR of the clip), as a stream
+// that pauses without a camera-off and comes back mid-GOP; requests from the pause are
+// forgotten.
+func (s *Source) ResumeP() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if media.KeyFrame(s.clip[s.next]) {
+		s.next = (s.next + 1) % len(s.clip)
+	}
+	s.want.Store(false)
+	s.writing = true
+}
+
+// SetActive passes a camera state stanza on (wa.Leg's SetVideoActive).
+func (s *Source) SetActive(on bool) {
+	s.mu.Lock()
+	s.st.States++
+	if on {
+		s.st.LastRaw = 1
+	} else {
+		s.st.LastRaw, s.st.CameraOff = 0, true
+	}
+	s.mu.Unlock()
+	s.out.SetVideoActive(on)
+}
+
+// Close stops the loop; nothing is written after it returns.
+func (s *Source) Close() {
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		close(s.stop)
+	}
+	s.mu.Unlock()
+	s.wg.Wait()
+}
+
+func (s *Source) loop() {
+	defer s.wg.Done()
+	tick := time.NewTicker(time.Second / FPS)
+	defer tick.Stop()
+	for {
+		select {
+		case <-s.stop:
+			return
+		case <-tick.C:
+		}
+		if f, ok := s.frame(time.Now()); ok {
+			s.out.WriteVideo(f) // never blocks: a VideoSink
+		}
+	}
+}
+
+// frame is the tick's frame, if writing; the RTP clock advances either way.
+func (s *Source) frame(now time.Time) (media.VideoFrame, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rtp := s.rtp
+	s.rtp += RTPStep
+	if !s.writing {
+		return media.VideoFrame{}, false
+	}
+	if s.want.Swap(false) {
+		for !media.KeyFrame(s.clip[s.next]) {
+			s.next = (s.next + 1) % len(s.clip)
+		}
+	}
+	i := s.next
+	s.next = (s.next + 1) % len(s.clip)
+	au := s.clip[i]
+	key := media.KeyFrame(au)
+	s.writes = append(s.writes, Write{Index: i, RTP: rtp, At: now, Key: key})
+	if !s.st.Last.IsZero() {
+		s.st.MaxGap = max(s.st.MaxGap, now.Sub(s.st.Last))
+	}
+	if s.st.First.IsZero() {
+		s.st.First = now
+	}
+	if key && s.st.FirstKey.IsZero() {
+		s.st.FirstKey = now
+	}
+	s.st.Last = now
+	s.st.Frames++
+	s.st.Bytes += len(au)
+	if key {
+		s.st.KeyFrames++
+	}
+	s.st.Orientation = 0
+	return media.VideoFrame{AU: au, RTPTime: rtp, At: now, Orientation: 0}, true
+}
+
+// Writes are the frames written so far, oldest first.
+func (s *Source) Writes() []Write {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.writes)
+}
+
+// RequestsSince are the times of the RequestKeyframe calls at or after t, oldest first.
+func (s *Source) RequestsSince(t time.Time) []time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.DeleteFunc(slices.Clone(s.requests), func(r time.Time) bool { return r.Before(t) })
+}
+
+// LastKey is when the last IDR was written (zero: none yet).
+func (s *Source) LastKey() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.writes) - 1; i >= 0; i-- {
+		if s.writes[i].Key {
+			return s.writes[i].At
+		}
+	}
+	return time.Time{}
+}
+
+// WrittenAt is when the clip's access unit au was last written at or before t (zero:
+// never), to time a unit a subscriber got.
+func (s *Source) WrittenAt(au []byte, t time.Time) time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.writes) - 1; i >= 0; i-- {
+		if w := s.writes[i]; !w.At.After(t) && bytes.Equal(s.clip[w.Index], au) {
+			return w.At
+		}
+	}
+	return time.Time{}
+}
+
+// Event is something a Subscriber learnt about a remote track.
+type Event struct {
+	At       time.Time
+	What     string // "published", "subscribed", "muted", "unmuted"
+	Identity string
+	Kind     lksdk.TrackKind
+	Source   livekit.TrackSource
+	Muted    bool // the publication's state at the event
+}
+
+func (e Event) String() string {
+	return fmt.Sprintf("%s %s %s %s muted=%v", e.At.Format("15:04:05.000"), e.What, e.Kind, e.Source, e.Muted)
+}
+
+// Unit is one access unit a Subscriber assembled.
+type Unit struct {
+	Data []byte
+	RTP  uint32    // its RTP time as the SFU forwards it
+	At   time.Time // when its last packet arrived
+}
+
+// Subscriber is a viewer in Element Call's mode: one PeerConnection, where the SFU
+// filters codecs. It subscribes to video tracks only, watches the first one (the only
+// camera in these tests) and records every event. Not to audio: in this mode the SFU
+// can send a new downtrack's RTP before the offer that declares it, and pion then probes
+// the undeclared stream while the receiver it starts for the offer reads the same SRTP
+// stream (a data race in pion v4.2.19, seen under -race with lk-test's microphone). Our
+// own Room never takes that path: it keeps two PeerConnections and subscribes only
+// after the SFU published the track.
+type Subscriber struct {
+	room *lksdk.Room
+	log  zerolog.Logger
+
+	mu           sync.Mutex
+	ev           []Event
+	tr           *webrtc.TrackRemote
+	pub          *lksdk.RemoteTrackPublication
+	rp           *lksdk.RemoteParticipant
+	subscribedAt time.Time
+	units        []Unit
+}
+
+// Join connects a Subscriber with token (identity and room are the token's); it
+// disconnects at the end of the test.
+func Join(t testing.TB, url, token string, log zerolog.Logger) *Subscriber {
+	t.Helper()
+	s := &Subscriber{log: log}
+	note := func(what string, pub lksdk.TrackPublication, rp lksdk.Participant) {
+		e := Event{At: time.Now(), What: what, Identity: rp.Identity(), Kind: pub.Kind(), Source: pub.Source(), Muted: pub.IsMuted()}
+		s.mu.Lock()
+		s.ev = append(s.ev, e)
+		s.mu.Unlock()
+		log.Info().Str("what", what).Str("kind", string(e.Kind)).Stringer("source", e.Source).Bool("muted", e.Muted).
+			Msg("subscriber: remote track")
+	}
+	cb := &lksdk.RoomCallback{ParticipantCallback: lksdk.ParticipantCallback{
+		OnTrackPublished: func(pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
+			note("published", pub, rp)
+			if pub.Kind() == lksdk.TrackKindVideo {
+				if err := pub.SetSubscribed(true); err != nil {
+					log.Error().Err(err).Msg("subscriber: subscribe to the video track failed")
+				}
+			}
+		},
+		OnTrackMuted:   func(pub lksdk.TrackPublication, rp lksdk.Participant) { note("muted", pub, rp) },
+		OnTrackUnmuted: func(pub lksdk.TrackPublication, rp lksdk.Participant) { note("unmuted", pub, rp) },
+		OnTrackSubscribed: func(tr *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
+			note("subscribed", pub, rp)
+			s.mu.Lock()
+			watch := s.tr == nil
+			if watch {
+				s.tr, s.pub, s.rp, s.subscribedAt = tr, pub, rp, time.Now()
+			}
+			s.mu.Unlock()
+			if watch {
+				go s.read(tr)
+			} else {
+				go drain(tr)
+			}
+		},
+	}}
+	// One retry: now and then lksdk's single-PeerConnection client fails to apply an
+	// answer ("could not set remote description: … stable->SetRemote(answer)->stable") and
+	// its connect times out; a new room then connects (once in about 25 joins here).
+	var err error
+	for try := range 2 {
+		s.room = lksdk.NewRoom(cb)
+		if err = s.room.JoinWithToken(url, token, lksdk.WithSinglePeerConnection(), lksdk.WithAutoSubscribe(false)); err == nil {
+			break
+		}
+		s.room.Disconnect()
+		log.Warn().Err(err).Int("try", try+1).Msg("subscriber: connect failed")
+	}
+	if err != nil {
+		t.Fatalf("subscriber: %v", err)
+	}
+	room := s.room
+	t.Cleanup(room.Disconnect)
+	return s
+}
+
+func drain(tr *webrtc.TrackRemote) {
+	for {
+		if _, _, err := tr.ReadRTP(); err != nil {
+			return
+		}
+	}
+}
+
+// read assembles the camera's RTP into Annex-B access units, timed by their marker
+// packet (samplebuilder releases a unit only when the next one starts).
+func (s *Subscriber) read(tr *webrtc.TrackRemote) {
+	sb := samplebuilder.New(256, &codecs.H264Packet{}, 90000)
+	done := map[uint32]time.Time{} // RTP time → its marker packet's arrival
+	for {
+		p, _, err := tr.ReadRTP()
+		if err != nil {
+			return
+		}
+		if p.Marker {
+			done[p.Timestamp] = time.Now()
+		}
+		sb.Push(p)
+		for smp := sb.Pop(); smp != nil; smp = sb.Pop() {
+			at, ok := done[smp.PacketTimestamp]
+			if !ok {
+				at = time.Now()
+			}
+			delete(done, smp.PacketTimestamp)
+			s.mu.Lock()
+			s.units = append(s.units, Unit{Data: smp.Data, RTP: smp.PacketTimestamp, At: at})
+			s.mu.Unlock()
+		}
+	}
+}
+
+// Events are the events so far, oldest first.
+func (s *Subscriber) Events() []Event {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.ev)
+}
+
+// VideoEvents are the events of video tracks, oldest first.
+func (s *Subscriber) VideoEvents() []Event {
+	return slices.DeleteFunc(s.Events(), func(e Event) bool { return e.Kind != lksdk.TrackKindVideo })
+}
+
+// Camera is the watched video track, its publisher's identity and when it was
+// subscribed (nil before).
+func (s *Subscriber) Camera() (tr *webrtc.TrackRemote, identity string, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tr == nil {
+		return nil, "", time.Time{}
+	}
+	return s.tr, s.rp.Identity(), s.subscribedAt
+}
+
+// Muted is the watched track's mute state now (true before there is one).
+func (s *Subscriber) Muted() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pub == nil || s.pub.IsMuted()
+}
+
+// Units are the access units so far, oldest first.
+func (s *Subscriber) Units() []Unit {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.units)
+}
+
+// UnitsSince are the access units that arrived at or after t.
+func (s *Subscriber) UnitsSince(t time.Time) []Unit {
+	return slices.DeleteFunc(s.Units(), func(u Unit) bool { return u.At.Before(t) })
+}
+
+// PLI sends a picture loss indication for the watched track, as a decoder that lost
+// the picture (or a re-shown tile) does. It goes out on the track's own transport:
+// lksdk's RemoteParticipant.WritePLI writes on the subscriber PeerConnection, which a
+// single-PeerConnection room does not have, and so drops the PLI without an error.
+func (s *Subscriber) PLI(t testing.TB) {
+	t.Helper()
+	s.mu.Lock()
+	pub, tr := s.pub, s.tr
+	s.mu.Unlock()
+	ssrc := uint32(tr.SSRC())
+	if _, err := pub.Receiver().Transport().WriteRTCP([]rtcp.Packet{
+		&rtcp.PictureLossIndication{SenderSSRC: ssrc, MediaSSRC: ssrc}}); err != nil {
+		t.Fatalf("PLI: %v", err)
+	}
+}
+
+// Tracks lists identity's publications the subscriber knows now, as "kind/source".
+func (s *Subscriber) Tracks(identity string) []string {
+	rp := s.room.GetParticipantByIdentity(identity)
+	if rp == nil {
+		return nil
+	}
+	var out []string
+	for _, pub := range rp.TrackPublications() {
+		out = append(out, fmt.Sprintf("%s/%s", pub.Kind(), pub.Source()))
+	}
+	slices.Sort(out)
+	return out
+}
+
+// Decode writes units as a raw H.264 stream to path and decodes it with ffmpeg,
+// stopping at the first error (-xerror). It returns the decoded frame count and
+// ffmpeg's error output ("" for a clean decode).
+func Decode(t testing.TB, units []Unit, path string) (frames int, errs string) {
+	t.Helper()
+	var raw []byte
+	for _, u := range units {
+		raw = append(raw, u.Data...)
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// framemd5 prints one line per decoded frame; passthrough keeps ffmpeg from
+	// duplicating or dropping frames to a frame rate.
+	cmd := exec.Command("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-f", "h264", "-i", path,
+		"-fps_mode", "passthrough", "-f", "framemd5", "-")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	for _, l := range strings.Split(stdout.String(), "\n") {
+		if l != "" && !strings.HasPrefix(l, "#") {
+			frames++
+		}
+	}
+	errs = strings.TrimSpace(stderr.String())
+	if err != nil && errs == "" {
+		errs = err.Error()
+	}
+	return frames, errs
+}
+
+// Wait polls cond every 20 ms until it holds, failing the test after timeout.
+func Wait(t testing.TB, what string, timeout time.Duration, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(timeout); !cond(); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out after %v: %s", timeout, what)
+		}
+	}
+}

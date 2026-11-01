@@ -1,9 +1,9 @@
-// Package portal bridges 1:1 WhatsApp voice calls into mautrix-whatsapp's DM portals
-// (m5-plan §4.5): the Hub turns a login's WhatsApp offers and its portals' MatrixRTC
-// events into bridge.RunInbound and bridge.RunOutbound calls, with the contact's ghost as
-// the call identity and the bridge bot for refusals and the Element Call ring-recipient
-// workaround. It does not import bridgev2: the fork's glue reaches bridgev2 through a
-// Resolver and a KV store, and converts the login ID to a LoginKey.
+// Package portal bridges 1:1 WhatsApp voice and video calls into mautrix-whatsapp's DM
+// portals (m5-plan §4.5): the Hub turns a login's WhatsApp offers and its portals'
+// MatrixRTC events into bridge.RunInbound and bridge.RunOutbound calls, with the
+// contact's ghost as the call identity and the bridge bot for refusals and the Element
+// Call ring-recipient workaround. It does not import bridgev2: the fork's glue reaches
+// bridgev2 through a Resolver and a KV store, and converts the login ID to a LoginKey.
 package portal
 
 import (

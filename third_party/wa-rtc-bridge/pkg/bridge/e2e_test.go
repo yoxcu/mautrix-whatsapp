@@ -6,8 +6,11 @@ package bridge
 // the real Matrix leg (the bot is a harness user), a fake WhatsApp leg that says 440 Hz
 // and records what it hears (outbound: handed out by a fake Dialer), and a second
 // harness user as the human, either through the M2 lk-test binary (real LiveKit media,
-// publishing 660 Hz) or through raw client-API requests. The harness scripts
-// /home/vscode/.cache/m0-local/tests/m3/e2e.sh and tests/m4/e2e.sh set the environment:
+// publishing 660 Hz) or through raw client-API requests. The video scenarios of m6-plan
+// §8.2 add the fake leg's camera (e2evideo.Source, the Main clip at 15 fps) and watch the
+// bot's camera track with in-process LiveKit viewers (e2evideo.Subscriber). The harness
+// scripts /home/vscode/.cache/m0-local/tests/m3/e2e.sh, tests/m4/e2e.sh and
+// tests/m6/e2e.sh set the environment:
 //
 //	WA_RTC_E2E_HS           homeserver base URL
 //	WA_RTC_E2E_ROOM         the unencrypted call room both users are joined to
@@ -23,6 +26,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"os"
@@ -42,6 +46,7 @@ import (
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
+	"wa-rtc-bridge/pkg/internal/e2evideo"
 	"wa-rtc-bridge/pkg/lk"
 	"wa-rtc-bridge/pkg/matrix/rtc"
 	"wa-rtc-bridge/pkg/media"
@@ -64,6 +69,8 @@ type e2eEnv struct {
 	matrix                        *Matrix
 	router                        *e2eRouter
 	log                           zerolog.Logger
+	console                       io.Writer           // log's writer; each call's log also goes to its run's logs
+	clip                          [][]byte            // the fake leg's camera: pkg/media's Main clip
 	rings                         map[id.EventID]bool // rings already seen
 	lastEnd                       time.Time           // when the previous call's RunInbound returned
 }
@@ -81,9 +88,10 @@ func TestE2E(t *testing.T) {
 		}
 		return v
 	}
+	console := zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: "15:04:05.000"}
 	e := &e2eEnv{hs: get("WA_RTC_E2E_HS"), room: id.RoomID(get("WA_RTC_E2E_ROOM")),
 		workdir: get("WA_RTC_E2E_WORKDIR"), lktest: get("WA_RTC_E2E_LKTEST"), password: get("WA_RTC_E2E_HUMAN_PASSWORD"),
-		log:   zerolog.New(zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: "15:04:05.000"}).With().Timestamp().Logger(),
+		log: zerolog.New(console).With().Timestamp().Logger(), console: console, clip: e2evideo.MainClip(t),
 		rings: map[id.EventID]bool{}}
 	zerolog.DurationFieldUnit = time.Second // as cmd's logger
 	zerolog.TimeFieldFormat = time.RFC3339Nano
@@ -121,6 +129,12 @@ func TestE2E(t *testing.T) {
 	t.Run("outbound: callee rejects", e.testOutReject)
 	t.Run("outbound: dial timeout", e.testOutDialTimeout)
 	t.Run("outbound: human leaves while WhatsApp rings", e.testOutLeaveWhileRinging)
+
+	// Video (m6-plan §8.2): WhatsApp's camera in LiveKit.
+	t.Run("video: answer, camera off and on, idle, resume", e.testAnswerVideo)
+	t.Run("video: a viewer's PLI, a late joiner", e.testVideoPLI)
+	t.Run("video: switch to video after the answer", e.testUpgradeVideo)
+	t.Run("video: outbound, video from the accept", e.testOutAnswerVideo)
 }
 
 // testAnswerAudio: the human joins with lk-test (660 Hz) after the ring, WhatsApp is
@@ -135,8 +149,11 @@ func (e *e2eEnv) testAnswerAudio(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	viewer := e.subscribe(t, "E2EVIEWER")
 	lkt := e.lkTest(t, dir, 15*time.Second, "-session", filepath.Join(e.workdir, "human-session.json"),
 		"-hs", e.hs, "-user", string(e.human.UserID), "-device", "LKHUMAN")
+	e2eWaitFor(t, "the answer", 20*time.Second, func() bool { return slices.Contains(c.wa.calls(), "answer") })
+	e.checkVoiceOnly(t, viewer)
 	out := c.wait(t, 90*time.Second)
 	lkt.wait(t)
 
@@ -336,11 +353,13 @@ func (e *e2eEnv) testOutAnswerAudio(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	viewer := e.subscribe(t, "E2EVIEWER")
 	lkt := e.lkTest(t, dir, 25*time.Second, "-session", filepath.Join(e.workdir, "human-session.json"),
 		"-hs", e.hs, "-user", string(e.human.UserID), "-device", "LKHUMAN")
 	c.waitDial(t)
 	time.Sleep(e2eAcceptAfter)
 	c.wa.accept()
+	e.checkVoiceOnly(t, viewer)
 	out := c.wait(t, 60*time.Second)
 	lkt.wait(t)
 
@@ -504,6 +523,386 @@ func (e *e2eEnv) testOutLeaveWhileRinging(t *testing.T) {
 	e.checkNotices(t, c.start, "Calling "+e2eCallee+" on WhatsApp: join the call", "Call to "+e2eCallee+" cancelled")
 }
 
+// testAnswerVideo (m6-plan §8.2): a WhatsApp video call. After the answer the fake
+// leg's camera writes the Main clip and a viewer watches the bot's camera track: its
+// label, the first unit, the frame rate, the RTP clock, the bytes, the delay and the mute
+// state before the first frame (checkCamera). Then the contact's camera goes off and on
+// (stanzas), the picture stops without one (idle mute) and comes back mid-GOP.
+func (e *e2eEnv) testAnswerVideo(t *testing.T) {
+	c := e.start(t, 60*time.Second)
+	e.waitRing(t, c.start)
+	key := e.rawJoin(t)
+	viewer := e.subscribe(t, "E2EVIEWER")
+	e2eWaitFor(t, "the answer", 5*time.Second, func() bool { return slices.Contains(c.wa.calls(), "answer") })
+	started := time.Now()
+	c.wa.Start(false) // a video call: the picture from the answer on
+	e.checkCamera(t, viewer, c.wa.Source, started)
+
+	// Camera off: muted at once, frames dropped while the fake goes on writing.
+	off := time.Now()
+	c.wa.SetActive(false)
+	muted := e2eVideoEvent(t, viewer, "muted", off, time.Second)
+	t.Logf("camera off: muted at the viewer %v after the stanza", muted.Sub(off).Round(time.Millisecond))
+	time.Sleep(2 * time.Second)
+	if n := len(viewer.UnitsSince(muted.Add(200 * time.Millisecond))); n > 0 {
+		t.Errorf("%d access units reached the viewer while the camera was off", n)
+	}
+	// Camera on: one request, the fake's IDR, unmuted.
+	on := time.Now()
+	c.wa.SetActive(true)
+	unmuted := e2eVideoEvent(t, viewer, "unmuted", on, 1500*time.Millisecond)
+	e2evideo.Wait(t, "frames again after the camera came on", 1500*time.Millisecond, func() bool {
+		return len(viewer.UnitsSince(on)) > 0
+	})
+	if u := viewer.UnitsSince(on)[0]; !media.KeyFrame(u.Data) || !e2evideo.HasParameterSets(u.Data) {
+		t.Errorf("the first unit after the camera came on has NAL types %v, want SPS, PPS, IDR", media.NALTypes(u.Data))
+	}
+	t.Logf("camera on: unmuted at the viewer %v after the stanza, first unit after %v", unmuted.Sub(on).Round(time.Millisecond),
+		viewer.UnitsSince(on)[0].At.Sub(on).Round(time.Millisecond))
+
+	// No stanza: the picture stops, the camera mutes after cameraIdle (5 s, checked every 250 ms).
+	time.Sleep(2 * time.Second)
+	c.wa.Pause()
+	ws := c.wa.Writes()
+	last := ws[len(ws)-1].At
+	idle := e2eVideoEvent(t, viewer, "muted", last, 7*time.Second)
+	t.Logf("no frames: muted at the viewer %v after the last one", idle.Sub(last).Round(time.Millisecond))
+	if d := idle.Sub(last); d < 5*time.Second || d > 6*time.Second {
+		t.Errorf("muted %v after the last frame, want 5-6 s (cameraIdle)", d.Round(time.Millisecond))
+	}
+	time.Sleep(time.Second)
+	// P frames resume (no stanza): dropped, they ask once for an IDR, which unmutes.
+	resume := time.Now()
+	c.wa.ResumeP()
+	e2eVideoEvent(t, viewer, "unmuted", resume, 1500*time.Millisecond)
+	e2evideo.Wait(t, "frames after the resume", 1500*time.Millisecond, func() bool { return len(viewer.UnitsSince(resume)) > 0 })
+	var p, idr int // P frames before the answer's IDR
+	for _, w := range c.wa.Writes() {
+		if w.At.Before(resume) {
+			continue
+		}
+		if w.Key {
+			idr = len(c.wa.RequestsSince(resume)) - len(c.wa.RequestsSince(w.At))
+			break
+		}
+		p++
+	}
+	if p == 0 || idr != 1 {
+		t.Errorf("after the resume: %d P frames, then the IDR after %d keyframe requests; want P frames and exactly one", p, idr)
+	}
+	if u := viewer.UnitsSince(resume)[0]; !media.KeyFrame(u.Data) {
+		t.Errorf("the first unit after the resume has NAL types %v, want a key frame", media.NALTypes(u.Data))
+	}
+	time.Sleep(2 * time.Second)
+
+	e.rawLeave(t, key)
+	out := c.wait(t, 15*time.Second)
+	e2eCheck(t, out, Answered, "everyone left the Matrix call")
+	e.checkLeft(t)
+	line := c.callOver()
+	t.Logf("call over: %v", line)
+	if n, _ := line["lk_video_frames"].(float64); n == 0 || line["lk_camera_subscribed"] != true ||
+		line["video_keyframe_requests"] == float64(0) {
+		t.Errorf("call over: lk_video_frames %v, lk_camera_subscribed %v, video_keyframe_requests %v",
+			line["lk_video_frames"], line["lk_camera_subscribed"], line["video_keyframe_requests"])
+	}
+}
+
+// testVideoPLI (m6-plan §8.2): a viewer's own PLI 1.3 s into a GOP (what an adaptive-
+// stream re-show or an unmute does) reaches the fake leg, its IDR reaches the viewer
+// and the recording from it decodes cleanly; then a second viewer joins 1.3 s into a GOP.
+func (e *e2eEnv) testVideoPLI(t *testing.T) {
+	c := e.start(t, 60*time.Second)
+	e.waitRing(t, c.start)
+	key := e.rawJoin(t)
+	viewer := e.subscribe(t, "E2EVIEWER")
+	e2eWaitFor(t, "the answer", 5*time.Second, func() bool { return slices.Contains(c.wa.calls(), "answer") })
+	c.wa.Start(false)
+	e2evideo.Wait(t, "the camera at the viewer", 3*time.Second, func() bool { tr, _, _ := viewer.Camera(); return tr != nil })
+	time.Sleep(5 * time.Second) // subscribed for more than 5 s: the SFU's own keyframe requests are over
+
+	e2eIntoGOP(t, c.wa.Source)
+	pli := time.Now()
+	viewer.PLI(t)
+	e2evideo.Wait(t, "the PLI at the fake leg", time.Second, func() bool { return len(c.wa.RequestsSince(pli)) > 0 })
+	request := c.wa.RequestsSince(pli)[0].Sub(pli)
+	if request > 200*time.Millisecond {
+		t.Errorf("the fake leg got the keyframe request %v after the PLI, want ≤ 200 ms", request.Round(time.Millisecond))
+	}
+	var first e2evideo.Unit
+	e2evideo.Wait(t, "an IDR with SPS+PPS after the PLI", time.Second, func() bool {
+		i := slices.IndexFunc(viewer.UnitsSince(pli), func(u e2evideo.Unit) bool {
+			return media.KeyFrame(u.Data) && e2evideo.HasParameterSets(u.Data)
+		})
+		if i >= 0 {
+			first = viewer.UnitsSince(pli)[i]
+		}
+		return i >= 0
+	})
+	if d := first.At.Sub(pli); d > 500*time.Millisecond {
+		t.Errorf("the IDR reached the viewer %v after the PLI, want ≤ 500 ms", d.Round(time.Millisecond))
+	}
+	time.Sleep(3 * time.Second)
+	rec := viewer.UnitsSince(first.At)
+	dir := filepath.Join(e.workdir, "video")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	frames, errs := e2evideo.Decode(t, rec, filepath.Join(dir, "pli.h264"))
+	t.Logf("PLI: request after %v, IDR at the viewer after %v; %d units from it decode to %d frames (%s)",
+		request.Round(time.Millisecond),
+		first.At.Sub(pli).Round(time.Millisecond), len(rec), frames, filepath.Join(dir, "pli.h264"))
+	if errs != "" || frames != len(rec) {
+		t.Errorf("ffmpeg decoded %d frames of %d units; errors: %s", frames, len(rec), errs)
+	}
+
+	// A late joiner: the SFU asks for a key frame for it, the fake answers.
+	e2eIntoGOP(t, c.wa.Source)
+	joined := time.Now()
+	late := e.subscribe(t, "E2EVIEWER2")
+	e2evideo.Wait(t, "the late joiner's first frame", 3*time.Second, func() bool { return len(late.Units()) > 0 })
+	_, _, subscribed := late.Camera()
+	u := late.Units()[0]
+	t.Logf("late joiner: subscribed %v after the join, first unit %v after the subscription",
+		subscribed.Sub(joined).Round(time.Millisecond), u.At.Sub(subscribed).Round(time.Millisecond))
+	if d := u.At.Sub(subscribed); d > time.Second || !media.KeyFrame(u.Data) || !e2evideo.HasParameterSets(u.Data) {
+		t.Errorf("late joiner: first unit %v after the subscription with NAL types %v, want ≤ 1 s, SPS, PPS, IDR",
+			d.Round(time.Millisecond), media.NALTypes(u.Data))
+	}
+	if len(c.wa.RequestsSince(joined)) == 0 {
+		t.Error("the fake leg got no keyframe request for the late joiner")
+	}
+
+	e.rawLeave(t, key)
+	out := c.wait(t, 15*time.Second)
+	e2eCheck(t, out, Answered, "everyone left the Matrix call")
+	e.checkLeft(t)
+}
+
+// testUpgradeVideo (m6-plan §8.2): a voice call the contact switches to video 3 s after
+// the answer: the camera appears then, on the track published at join.
+func (e *e2eEnv) testUpgradeVideo(t *testing.T) {
+	c := e.start(t, 60*time.Second)
+	e.waitRing(t, c.start)
+	key := e.rawJoin(t)
+	viewer := e.subscribe(t, "E2EVIEWER")
+	e2eWaitFor(t, "the answer", 5*time.Second, func() bool { return slices.Contains(c.wa.calls(), "answer") })
+	time.Sleep(3 * time.Second)
+	e.checkVoiceOnly(t, viewer)
+	switched := time.Now()
+	c.wa.Start(true)
+	e2evideo.Wait(t, "the camera after the switch", 2*time.Second, func() bool { return len(viewer.Units()) > 0 })
+	u := viewer.Units()[0]
+	t.Logf("switch to video: first unit at the viewer %v after it", u.At.Sub(switched).Round(time.Millisecond))
+	if !media.KeyFrame(u.Data) || !e2evideo.HasParameterSets(u.Data) {
+		t.Errorf("the first unit has NAL types %v, want SPS, PPS, IDR", media.NALTypes(u.Data))
+	}
+	time.Sleep(3 * time.Second)
+	e.rawLeave(t, key)
+	out := c.wait(t, 15*time.Second)
+	e2eCheck(t, out, Answered, "everyone left the Matrix call")
+	e.checkLeft(t)
+	if line := c.callOver(); line["video_upgrades"] != float64(1) {
+		t.Errorf("call over: video_upgrades %v, want 1", line["video_upgrades"])
+	}
+}
+
+// testOutAnswerVideo (m6-plan §8.2): an outgoing call; the callee's camera comes on
+// with the accept (Connect wires video only then) and appears in LiveKit.
+func (e *e2eEnv) testOutAnswerVideo(t *testing.T) {
+	c := e.dial(t, CallOptions{RingTimeout: 60 * time.Second}, nil)
+	e.waitRing(t, c.start)
+	key := e.rawJoin(t)
+	viewer := e.subscribe(t, "E2EVIEWER")
+	c.waitDial(t)
+	time.Sleep(2 * time.Second)
+	accepted := time.Now()
+	c.wa.accept()
+	c.wa.Start(true) // D13: a voice call, the callee switches the camera on at once
+	e2evideo.Wait(t, "the camera after the accept", 2*time.Second, func() bool { return len(viewer.Units()) > 0 })
+	u := viewer.Units()[0]
+	t.Logf("outbound: first unit at the viewer %v after the accept", u.At.Sub(accepted).Round(time.Millisecond))
+	if !media.KeyFrame(u.Data) || !e2evideo.HasParameterSets(u.Data) {
+		t.Errorf("the first unit has NAL types %v, want SPS, PPS, IDR", media.NALTypes(u.Data))
+	}
+	time.Sleep(3 * time.Second)
+	e.checkPassThrough(t, viewer, c.wa.Source)
+	e.rawLeave(t, key)
+	out := c.wait(t, 15*time.Second)
+	e2eCheck(t, out, Answered, "everyone left the Matrix call")
+	c.checkDials(t, 1)
+	e.checkLeft(t)
+}
+
+// subscribe joins LiveKit as an in-process viewer of the human's (lk-jwt's identity
+// is user:device, so device tells two viewers apart; LiveKit refuses a duplicate
+// identity). It sends no call.member: the bridge does not count it as in the call.
+func (e *e2eEnv) subscribe(t *testing.T, device id.DeviceID) *e2evideo.Subscriber {
+	t.Helper()
+	cli, err := mautrix.NewClient(e.hs, e.human.UserID, e.human.AccessToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli.DeviceID = device
+	svc, err := rtc.ServiceURL(t.Context(), cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sfu, err := rtc.GetSFU(t.Context(), &http.Client{}, cli, svc, e.room)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e2evideo.Join(t, sfu.URL, sfu.JWT, e.log.With().Str("leg", string(device)).Logger())
+}
+
+// botIdentity is the bot's LiveKit identity (lk-jwt: user:device).
+func (e *e2eEnv) botIdentity() string { return string(e.bot.UserID) + ":" + string(e.bot.DeviceID) }
+
+// checkVoiceOnly checks that the viewer sees the bot's microphone and nothing else:
+// the camera is published at join, muted and frameless, so the SFU shows it to no one
+// (m6-plan D15).
+func (e *e2eEnv) checkVoiceOnly(t *testing.T, viewer *e2evideo.Subscriber) {
+	t.Helper()
+	e2evideo.Wait(t, "the bot's microphone at the viewer", 10*time.Second, func() bool {
+		return len(viewer.Tracks(e.botIdentity())) > 0
+	})
+	time.Sleep(time.Second)
+	if got := viewer.Tracks(e.botIdentity()); !slices.Equal(got, []string{"audio/MICROPHONE"}) {
+		t.Errorf("the viewer sees the bot's tracks %q, want only its microphone", got)
+	}
+	if ev := viewer.VideoEvents(); len(ev) > 0 {
+		t.Errorf("the viewer saw a video track: %v", ev)
+	}
+}
+
+// checkCamera checks the bot's camera at the viewer, the fake leg writing since started
+// (m6-plan §8.2 testAnswerVideo): the bot's CAMERA track labelled H.264 42e01f
+// packetization-mode 1; the first unit a key frame with SPS+PPS ≤ 1.5 s after the
+// subscription; ≥ 13 fps over 10 s with RTP deltas of exactly 6000; the bytes passed
+// through, ≤ 300 ms after the write (median); and no unmuted interval longer than 300 ms
+// before the first frame.
+func (e *e2eEnv) checkCamera(t *testing.T, viewer *e2evideo.Subscriber, src *e2evideo.Source, started time.Time) {
+	t.Helper()
+	e2evideo.Wait(t, "the camera at the viewer", 3*time.Second, func() bool { return len(viewer.Units()) > 0 })
+	tr, identity, subscribed := viewer.Camera()
+	t.Logf("camera: subscribed %v after the first write", subscribed.Sub(started).Round(time.Millisecond))
+	if identity != e.botIdentity() {
+		t.Errorf("the camera is %s's, want the bot's (%s)", identity, e.botIdentity())
+	}
+	if codec := tr.Codec(); !strings.EqualFold(codec.MimeType, "video/H264") ||
+		!strings.Contains(codec.SDPFmtpLine, "packetization-mode=1") || !strings.Contains(codec.SDPFmtpLine, "profile-level-id=42e01f") {
+		t.Errorf("camera codec %s %q, want H.264 packetization-mode=1 profile-level-id=42e01f", codec.MimeType, codec.SDPFmtpLine)
+	}
+	ev := viewer.VideoEvents()
+	if i := slices.IndexFunc(ev, func(e e2evideo.Event) bool { return e.What == "subscribed" }); i < 0 || ev[i].Source.String() != "CAMERA" {
+		t.Errorf("video events %v: want a CAMERA track subscribed", ev)
+	}
+	time.Sleep(11 * time.Second)
+
+	units := viewer.Units()
+	u0 := units[0]
+	if d := u0.At.Sub(subscribed); d > 1500*time.Millisecond || !media.KeyFrame(u0.Data) || !e2evideo.HasParameterSets(u0.Data) {
+		t.Errorf("first unit %v after the subscription, NAL types %v; want ≤ 1.5 s, SPS, PPS, IDR",
+			d.Round(time.Millisecond), media.NALTypes(u0.Data))
+	}
+	var window []e2evideo.Unit
+	for _, u := range units {
+		if u.At.Sub(u0.At) < 10*time.Second {
+			window = append(window, u)
+		}
+	}
+	if len(window) < 130 {
+		t.Errorf("%d access units in the first 10 s, want ≥ 130 (13 fps)", len(window))
+	}
+	for i := 1; i < len(window); i++ {
+		if d := window[i].RTP - window[i-1].RTP; d != e2evideo.RTPStep {
+			t.Errorf("RTP delta %d between units %d and %d, want %d", d, i-1, i, e2evideo.RTPStep)
+			break
+		}
+	}
+	e.checkPassThrough(t, viewer, src)
+
+	// The mute state before the first frame: the camera may appear unmuted (our unmute
+	// can reach the SFU before it publishes the track) but not long before a frame.
+	var unmuted time.Time
+	for _, x := range ev {
+		if x.At.After(u0.At) {
+			break
+		}
+		switch {
+		case (x.What == "published" && !x.Muted) || x.What == "unmuted":
+			if unmuted.IsZero() {
+				unmuted = x.At
+			}
+		case x.What == "muted":
+			unmuted = time.Time{}
+		}
+	}
+	if !unmuted.IsZero() && u0.At.Sub(unmuted) > 300*time.Millisecond {
+		t.Errorf("the camera was unmuted %v before its first frame, want ≤ 300 ms", u0.At.Sub(unmuted).Round(time.Millisecond))
+	}
+	t.Logf("camera: %d units in the first 10 s, first %v after the subscription, unmuted %v before it; events %v",
+		len(window), u0.At.Sub(subscribed).Round(time.Millisecond), e2eSince(unmuted, u0.At), ev)
+}
+
+// checkPassThrough checks that every unit the viewer got is one the fake leg wrote,
+// byte for byte (no transcoding, M6a), and that the median delay from the write is
+// ≤ 300 ms.
+func (e *e2eEnv) checkPassThrough(t *testing.T, viewer *e2evideo.Subscriber, src *e2evideo.Source) {
+	t.Helper()
+	var delays []time.Duration
+	for i, u := range viewer.Units() {
+		w := src.WrittenAt(u.Data, u.At)
+		if w.IsZero() {
+			t.Errorf("access unit %d (%d bytes, NAL types %v) is none the fake leg wrote", i, len(u.Data), media.NALTypes(u.Data))
+			return
+		}
+		delays = append(delays, u.At.Sub(w))
+	}
+	slices.Sort(delays)
+	med := delays[len(delays)/2]
+	t.Logf("pass-through: %d units equal to the fake leg's; write → viewer median %v, max %v",
+		len(delays), med.Round(time.Millisecond), delays[len(delays)-1].Round(time.Millisecond))
+	if med > 300*time.Millisecond {
+		t.Errorf("write → viewer median %v, want ≤ 300 ms", med.Round(time.Millisecond))
+	}
+}
+
+// e2eVideoEvent waits up to timeout for the viewer's first video event what after
+// since and returns its time.
+func e2eVideoEvent(t *testing.T, viewer *e2evideo.Subscriber, what string, since time.Time, timeout time.Duration) time.Time {
+	t.Helper()
+	var at time.Time
+	e2evideo.Wait(t, "the camera "+what+" at the viewer", timeout, func() bool {
+		for _, x := range viewer.VideoEvents() {
+			if x.What == what && !x.At.Before(since) {
+				at = x.At
+				return true
+			}
+		}
+		return false
+	})
+	return at
+}
+
+// e2eIntoGOP waits until 1.3 s after the fake leg's last IDR: the clip's next one is
+// 2.7 s away, so a key frame sooner answers a request.
+func e2eIntoGOP(t *testing.T, src *e2evideo.Source) {
+	t.Helper()
+	e2evideo.Wait(t, "1.3 s into a GOP", 10*time.Second, func() bool {
+		d := time.Since(src.LastKey())
+		return d >= 1300*time.Millisecond && d < 1400*time.Millisecond
+	})
+}
+
+// e2eSince is to - from for the log, "never" for a zero from.
+func e2eSince(from, to time.Time) string {
+	if from.IsZero() {
+		return "never"
+	}
+	return to.Sub(from).Round(time.Millisecond).String()
+}
+
 // e2eRingbackThenCallee checks the human's recording of the bot's track around the
 // accept: before it the ringback's 425 Hz bursts and none of the callee's 440 Hz, after
 // it the callee. It returns where in rec the callee's audio starts (0: not found).
@@ -555,6 +954,8 @@ type e2eRun struct {
 	start  time.Time
 	cancel context.CancelFunc
 	out    chan Outcome
+	log    zerolog.Logger // the call's log (CallOptions.Log): the console and logs
+	logs   *logBuf
 }
 
 // start waits until nobody is in the call, then runs an incoming call.
@@ -568,7 +969,7 @@ func (e *e2eEnv) start(t *testing.T, ringTimeout time.Duration) *e2eRun {
 func (e *e2eEnv) startBusy(t *testing.T, ringTimeout time.Duration) *e2eRun {
 	t.Helper()
 	return e.launch(t, func(ctx context.Context, c *e2eRun, events <-chan *event.Event) Outcome {
-		return RunInbound(ctx, c.wa, e.matrix, events, e.options(e2eCaller, ringTimeout))
+		return RunInbound(ctx, c.wa, e.matrix, events, e.options(c, e2eCaller, ringTimeout))
 	})
 }
 
@@ -585,9 +986,9 @@ func (e *e2eEnv) dial(t *testing.T, o CallOptions, dialErr error) *e2eRun {
 // itself.
 func (e *e2eEnv) dialBusy(t *testing.T, o CallOptions, dialErr error) *e2eRun {
 	t.Helper()
-	full := e.options(e2eCallee, o.RingTimeout)
-	full.DialTimeout = o.DialTimeout
 	return e.launch(t, func(ctx context.Context, c *e2eRun, events <-chan *event.Event) Outcome {
+		full := e.options(c, e2eCallee, o.RingTimeout)
+		full.DialTimeout = o.DialTimeout
 		return RunOutbound(ctx, func(context.Context) (OutboundLeg, error) {
 			c.dials.Add(1)
 			if dialErr != nil {
@@ -598,8 +999,8 @@ func (e *e2eEnv) dialBusy(t *testing.T, o CallOptions, dialErr error) *e2eRun {
 	})
 }
 
-func (e *e2eEnv) options(peer string, ringTimeout time.Duration) CallOptions {
-	return CallOptions{Peer: peer, RingTimeout: ringTimeout, Log: e.log, OnStats: func(_ time.Time, s Stats) {
+func (e *e2eEnv) options(c *e2eRun, peer string, ringTimeout time.Duration) CallOptions {
+	return CallOptions{Peer: peer, RingTimeout: ringTimeout, Log: c.log, OnStats: func(_ time.Time, s Stats) {
 		for tr, rs := range s.Matrix.Rings {
 			e.log.Debug().Str("identity", tr.Identity).Int("in", rs.In).Int("underruns", rs.Underruns).Msg("mixer input")
 		}
@@ -617,7 +1018,8 @@ func (e *e2eEnv) launch(t *testing.T, run func(context.Context, *e2eRun, <-chan 
 	t.Helper()
 	time.Sleep(time.Until(e.lastEnd.Add(e2ePause)))
 	ctx, cancel := context.WithCancel(t.Context())
-	c := &e2eRun{wa: newE2EWA(), start: time.Now(), cancel: cancel, out: make(chan Outcome, 1)}
+	c := &e2eRun{wa: newE2EWA(e.clip), start: time.Now(), cancel: cancel, out: make(chan Outcome, 1), logs: &logBuf{}}
+	c.log = e.log.Output(zerolog.MultiLevelWriter(e.console, c.logs))
 	returned := make(chan struct{})
 	t.Cleanup(func() {
 		cancel()
@@ -634,17 +1036,43 @@ func (e *e2eEnv) launch(t *testing.T, run func(context.Context, *e2eRun, <-chan 
 	return c
 }
 
+// wait waits for the call's outcome and checks its call over line (checkCallOver).
 func (c *e2eRun) wait(t *testing.T, timeout time.Duration) Outcome {
 	t.Helper()
 	select {
 	case out := <-c.out:
 		t.Logf("outcome %s (%s), err %v", out.Result, out.Reason, out.Err)
+		c.checkCallOver(t, out)
 		return out
 	case <-time.After(timeout):
 		t.Fatal("the call did not return")
 		return Outcome{}
 	}
 }
+
+// checkCallOver checks the video part of the call over line (m6-plan §7, §8.2): the
+// video fields only when the fake leg's camera wrote frames, and the camera track
+// published and bound on every call that talked (voice calls too, D15).
+func (c *e2eRun) checkCallOver(t *testing.T, out Outcome) {
+	t.Helper()
+	line := c.logs.line("call over")
+	if line == nil {
+		t.Error("no call over line")
+		return
+	}
+	_, fields := line["video_frames"]
+	if frames := len(c.wa.Writes()); fields != (frames > 0) {
+		t.Errorf("call over has the video fields: %v, with %d frames from the fake leg", fields, frames)
+	}
+	if !out.Answered.IsZero() && out.Ended.Sub(out.Answered) >= 2*time.Second &&
+		(line["lk_camera_published"] != true || line["lk_camera_bound"] != true) {
+		t.Errorf("call over: lk_camera_published %v, lk_camera_bound %v; want both true",
+			line["lk_camera_published"], line["lk_camera_bound"])
+	}
+}
+
+// callOver is the call's call over line (nil before it ended).
+func (c *e2eRun) callOver() map[string]any { return c.logs.line("call over") }
 
 // waitDial waits for the Dialer's first call.
 func (c *e2eRun) waitDial(t *testing.T) {
@@ -865,8 +1293,10 @@ func (l *e2eLKTest) wait(t *testing.T) {
 // e2eWA is the fake WhatsApp leg: once answered (inbound) or accepted (outbound) its
 // far side says a steady 440 Hz (before, AudioOut has nothing, as wa.Leg's rx ring),
 // and it pulls what it sends in 60 ms frames, as meowcaller does (also before the
-// answer), recording it from the answer on.
+// answer), recording it from the answer on. It is a VideoSource, as wa.Leg: its camera
+// writes only once a video scenario starts it.
 type e2eWA struct {
+	*e2evideo.Source
 	say      *media.Clip
 	tx       media.Switch
 	ready    chan struct{}
@@ -882,9 +1312,9 @@ type e2eWA struct {
 	closed   bool
 }
 
-func newE2EWA() *e2eWA {
-	w := &e2eWA{say: media.NewClip(e2eSine(e2eCallerHz), true), ready: make(chan struct{}),
-		accepted: make(chan struct{}), done: make(chan struct{}), stop: make(chan struct{})}
+func newE2EWA(clip [][]byte) *e2eWA {
+	w := &e2eWA{Source: e2evideo.NewSource(clip), say: media.NewClip(e2eSine(e2eCallerHz), true),
+		ready: make(chan struct{}), accepted: make(chan struct{}), done: make(chan struct{}), stop: make(chan struct{})}
 	go w.pull()
 	return w
 }
@@ -943,11 +1373,12 @@ func (w *e2eWA) end(reason string) {
 
 func (w *e2eWA) close() {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if !w.closed {
 		w.closed = true
 		close(w.stop)
 	}
+	w.mu.Unlock()
+	w.Source.Close()
 }
 
 func (w *e2eWA) Play(src media.Source) {
@@ -1008,6 +1439,8 @@ func (w *e2eWA) Stats() (rx, tx media.RingStats) {
 	}
 	return rx, tx
 }
+
+var _ VideoSource = (*e2eWA)(nil)
 
 // e2eRouter hands the room's events from /sync to the active call, as cmd's router
 // (Routed).

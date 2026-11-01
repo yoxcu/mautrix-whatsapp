@@ -91,7 +91,9 @@ func (h *Hub) onCallMember(ctx context.Context, evt *event.Event) {
 	log := h.log.With().Stringer("room_id", evt.RoomID).Str("sender", logid.Mask(string(evt.Sender))).
 		Stringer("event_id", evt.ID).Logger()
 	sent := time.UnixMilli(evt.Timestamp)
-	if age := now.Sub(sent); stale || age > h.t.triggerMaxAge || sent.Before(h.start) {
+	// In whole milliseconds, the resolution of evt.Timestamp: a membership sent in the
+	// hub's first millisecond is new, not a replay.
+	if age := now.Sub(sent); stale || age > h.t.triggerMaxAge || evt.Timestamp < h.start.UnixMilli() {
 		log.Info().Float64("age_s", age.Seconds()).Bool("older_than_seen", stale).
 			Msg("ignoring an old call membership (a replay?): not calling")
 		return

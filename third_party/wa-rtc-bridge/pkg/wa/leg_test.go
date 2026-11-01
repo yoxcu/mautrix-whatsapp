@@ -2,6 +2,9 @@ package wa
 
 import (
 	"errors"
+	"fmt"
+	"slices"
+	"sync"
 	"testing"
 
 	"github.com/purpshell/meowcaller"
@@ -60,20 +63,52 @@ func TestAdaptersThroughRings(t *testing.T) {
 
 // fakeCall stands in for *meowcaller.Call: like meowcaller it reports the end via
 // onEnd synchronously inside Reject/Hangup (finishCall runs before the stanza is sent),
-// unless the call is already over.
+// unless the call is already over. The video stanzas come from the Leg's stanza
+// goroutine, so the calls are recorded under a lock.
 type fakeCall struct {
-	onEnd   func(reason string)
-	ended   bool
-	sendErr error
-	calls   []string
+	onEnd       func(reason string)
+	ended       bool
+	sendErr     error
+	video       bool  // IsVideo
+	acceptErr   error // AcceptVideo's
+	keyframeErr error // RequestPeerKeyframe's
+
+	mu    sync.Mutex
+	calls []string
 }
 
-func (f *fakeCall) Answer() error { f.calls = append(f.calls, "answer"); return nil }
+func (f *fakeCall) record(call string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, call)
+}
+
+func (f *fakeCall) got() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.calls)
+}
+
+func (f *fakeCall) Answer() error { f.record("answer"); return nil }
 func (f *fakeCall) Reject() error { return f.finish("reject", "rejected") }
 func (f *fakeCall) Hangup() error { return f.finish("hangup", "hangup") }
+func (f *fakeCall) IsVideo() bool { return f.video }
+func (f *fakeCall) AcceptVideo() error {
+	f.record("accept video")
+	return f.acceptErr
+}
+func (f *fakeCall) SetVideoEnabled(enabled bool) error {
+	f.record(fmt.Sprintf("video enabled %v", enabled))
+	return nil
+}
+func (f *fakeCall) StopVideo() error { f.record("stop video"); return nil }
+func (f *fakeCall) RequestPeerKeyframe() error {
+	f.record("keyframe")
+	return f.keyframeErr
+}
 
 func (f *fakeCall) finish(call, reason string) error {
-	f.calls = append(f.calls, call)
+	f.record(call)
 	if !f.ended {
 		f.ended = true
 		f.onEnd(reason)
@@ -81,9 +116,11 @@ func (f *fakeCall) finish(call, reason string) error {
 	return f.sendErr
 }
 
-func newFakeLeg() (*Leg, *fakeCall) {
-	f := &fakeCall{}
-	l := newLeg(f, DefaultRing, zerolog.Nop())
+func newFakeLeg() (*Leg, *fakeCall) { return newFakeCallLeg(&fakeCall{}, zerolog.Nop()) }
+
+// newFakeCallLeg wires a Leg to f as NewLeg wires one to a *meowcaller.Call.
+func newFakeCallLeg(f *fakeCall, log zerolog.Logger) (*Leg, *fakeCall) {
+	l := newLeg(f, DefaultRing, log)
 	f.onEnd = l.finish
 	return l, f
 }
@@ -135,8 +172,8 @@ func TestLegReject(t *testing.T) {
 func TestLegHangupReason(t *testing.T) {
 	l, f := newFakeLeg()
 	l.Hangup("watchdog")
-	if !isDone(l) || l.EndReason() != "watchdog" || len(f.calls) != 1 || f.calls[0] != "hangup" {
-		t.Fatalf("done %v, reason %q, calls %v", isDone(l), l.EndReason(), f.calls)
+	if calls := f.got(); !isDone(l) || l.EndReason() != "watchdog" || len(calls) != 1 || calls[0] != "hangup" {
+		t.Fatalf("done %v, reason %q, calls %v", isDone(l), l.EndReason(), calls)
 	}
 }
 
@@ -177,8 +214,8 @@ func TestLegHangupAfterEnd(t *testing.T) {
 	l, f := newFakeLeg()
 	l.finish("rejected")
 	l.Hangup("dial timeout")
-	if len(f.calls) != 0 || l.EndReason() != "rejected" {
-		t.Fatalf("calls %v, reason %q", f.calls, l.EndReason())
+	if len(f.got()) != 0 || l.EndReason() != "rejected" {
+		t.Fatalf("calls %v, reason %q", f.got(), l.EndReason())
 	}
 }
 

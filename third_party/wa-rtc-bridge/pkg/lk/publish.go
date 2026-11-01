@@ -2,7 +2,6 @@ package lk
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 
@@ -24,17 +23,9 @@ const txBitrate = 32000
 // blocks the goroutine that would deliver that ack if called from an SDK callback,
 // so it must not be.
 func (r *Room) Publish(ctx context.Context, name string, src media.Source, clk media.Clock) error {
-	r.mu.Lock()
-	switch {
-	case r.closed:
-		r.mu.Unlock()
-		return errors.New("publish: room closed")
-	case r.published:
-		r.mu.Unlock()
-		return errors.New("publish: already published")
+	if err := r.claim("publish", &r.published); err != nil {
+		return err
 	}
-	r.published = true
-	r.mu.Unlock()
 
 	enc, err := media.NewOpusEncoder(txBitrate)
 	if err != nil {
@@ -56,26 +47,54 @@ func (r *Room) Publish(ctx context.Context, name string, src media.Source, clk m
 	}
 
 	sink := newEncoderSink(enc, track, r.o.Log)
-	pctx, cancel := context.WithCancel(ctx)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed {
-		cancel()
-		return errors.New("publish: room closed")
-	}
-	r.tx, r.stopTx = sink, cancel
-	r.wg.Add(1)
-	go func() {
-		defer r.wg.Done()
-		defer cancel()
+	return r.spawn("publish", ctx, func() { r.tx = sink }, func(ctx context.Context) {
 		select {
 		case <-r.bound:
-		case <-pctx.Done():
+		case <-ctx.Done():
 			return
 		}
 		// Stop on ctx, not on OnUnbind: the SDK rebinds the same track itself after a
 		// restart, and the RTP timestamps must keep running through it.
-		media.Pump(pctx, clk, media.FrameSamples, src, sink)
+		media.Pump(ctx, clk, media.FrameSamples, src, sink)
+	})
+}
+
+// claim takes one of the room's publish-once slots (Publish's, PublishVideo's) for op:
+// it fails when the room is closed or the slot was taken before.
+func (r *Room) claim(op string, taken *bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch {
+	case r.closed:
+		return fmt.Errorf("%s: room closed", op)
+	case *taken:
+		return fmt.Errorf("%s: already published", op)
+	}
+	*taken = true
+	return nil
+}
+
+// spawn runs run on a goroutine Close waits for, with a context that ends with parent
+// or when Close begins (before it leaves the room). register, if not nil, runs first
+// under r.mu, so Take sees what it stores. It fails, running nothing, once the room is
+// closed: a track published while Close ran is left to Close's Disconnect.
+func (r *Room) spawn(op string, parent context.Context, register func(), run func(ctx context.Context)) error {
+	ctx, cancel := context.WithCancel(parent)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		cancel()
+		return fmt.Errorf("%s: room closed", op)
+	}
+	if register != nil {
+		register()
+	}
+	r.stops = append(r.stops, cancel)
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		defer cancel()
+		run(ctx)
 	}()
 	return nil
 }

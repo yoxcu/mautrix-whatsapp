@@ -7,8 +7,10 @@ package portal
 // in transaction order as bridgev2 runs it), in portal-shaped rooms the bot creates
 // (v10, bot at 9001 and the only functional member, bob = you and the contact's ghost at
 // 0). The WhatsApp side is fake (fake legs, a fake Dialer; the legs say 440 Hz and record
-// what they get); bob is lk-test (real LiveKit media, 660 Hz) or raw client-API requests.
-// /home/vscode/.cache/m0-local/tests/m5/e2e.sh sets the environment:
+// what they get, and have a camera, e2evideo.Source); bob is lk-test (real LiveKit media,
+// 660 Hz), raw client-API requests, or an in-process LiveKit viewer (e2evideo.Subscriber,
+// m6-plan §8.2). /home/vscode/.cache/m0-local/tests/m5/e2e.sh and tests/m6/e2e.sh set the
+// environment:
 //
 //	WA_RTC_E2E_HS               homeserver base URL
 //	WA_RTC_E2E_AS_REGISTRATION  the appservice registration Synapse loads (its url is
@@ -49,6 +51,7 @@ import (
 	"maunium.net/go/mautrix/id"
 
 	"wa-rtc-bridge/pkg/bridge"
+	"wa-rtc-bridge/pkg/internal/e2evideo"
 	"wa-rtc-bridge/pkg/lk"
 	"wa-rtc-bridge/pkg/matrix/rtc"
 	"wa-rtc-bridge/pkg/media"
@@ -78,6 +81,7 @@ type e2eEnv struct {
 	cur                           atomic.Pointer[Hub] // the hub Synapse's events go to
 	rooms                         map[string]Room     // "A", "B" (migrated), "C" (not migrated)
 	rings                         map[id.EventID]bool // rings already seen
+	clip                          [][]byte            // the fake legs' camera: pkg/media's Main clip
 
 	mu     sync.Mutex
 	tapped []*event.Event // bob's call.member events as the appservice got them
@@ -100,7 +104,8 @@ func TestE2E(t *testing.T) {
 	}
 	e := &e2eEnv{hs: get("WA_RTC_E2E_HS"), workdir: get("WA_RTC_E2E_WORKDIR"), lktest: get("WA_RTC_E2E_LKTEST"),
 		password: get("WA_RTC_E2E_HUMAN_PASSWORD"), logs: &syncBuffer{}, kv: &fakeKV{m: map[string]string{}},
-		res: &fakeResolver{rooms: map[id.RoomID]Room{}}, rooms: map[string]Room{}, rings: map[id.EventID]bool{}}
+		res: &fakeResolver{rooms: map[id.RoomID]Room{}}, rooms: map[string]Room{}, rings: map[id.EventID]bool{},
+		clip: e2evideo.MainClip(t)}
 	console := zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: "15:04:05.000"}
 	e.log = zerolog.New(zerolog.MultiLevelWriter(console, e.logs)).With().Timestamp().Logger()
 	zerolog.DurationFieldUnit = time.Second
@@ -129,6 +134,7 @@ func TestE2E(t *testing.T) {
 	})
 	t.Run("inbound: interrupted (Detach while ringing)", func(t *testing.T) { e.testInboundInterrupted(t, hub) })
 	t.Run("inbound: matrix leg superseded before the answer", func(t *testing.T) { e.testInboundSuperseded(t, hub) })
+	t.Run("video: inbound video call, the ghost's camera", func(t *testing.T) { e.testInboundVideo(t, hub) })
 	t.Run("outbound: trigger, accept, bot pulse, audio both ways", func(t *testing.T) { e.testOutboundAudio(t, hub) })
 	t.Run("outbound: reject, the bot declines before the ghost leaves", func(t *testing.T) { e.testOutboundReject(t, hub) })
 	t.Run("outbound: cancel while ringing", func(t *testing.T) { e.testOutboundCancel(t, hub) })
@@ -252,7 +258,7 @@ func (e *e2eEnv) newHub(t *testing.T, newClient func(id.UserID) *mautrix.Client,
 		Deps{NewClient: newClient, Bot: e.botID, Resolver: e.res, KV: kv, HTTP: hc},
 		e.log.With().Str("component", "calls").Logger())
 	h.t.lateAnswer = e2eLateAnswer
-	x := &e2eHub{h: h, sess: &e2eSession{legs: make(chan *e2eLeg, 4)}}
+	x := &e2eHub{h: h, sess: &e2eSession{legs: make(chan *e2eLeg, 4), clip: e.clip}}
 	x.reattach(t)
 	e.cur.Store(h)
 	return x
@@ -284,7 +290,7 @@ func (x *e2eHub) idle(t *testing.T, room id.RoomID, timeout time.Duration) {
 
 // offer offers an incoming call on x's login and returns its leg.
 func (x *e2eHub) offer(t *testing.T, callID string, peer types.JID) *e2eLeg {
-	leg := newE2ELeg()
+	leg := newE2ELeg(x.sess.clip)
 	t.Cleanup(leg.close)
 	x.h.offer(x.l, offer{callID: callID, peer: peer, at: time.Now(),
 		newLeg: func(zerolog.Logger) bridge.InboundLeg { return leg }})
@@ -550,6 +556,59 @@ func (e *e2eEnv) testInboundSuperseded(t *testing.T, x *e2eHub) {
 	}
 	lkt.wait(t)
 	e.checkLeft(t, room.ID, room.Ghost, GhostDevice)
+	time.Sleep(e2ePause)
+}
+
+// testInboundVideo (m6-plan §8.2): an incoming video call in portal A. After the answer
+// the fake leg's camera writes the Main clip, and bob's in-process viewer gets the
+// ghost's camera track (the token and the membership need nothing new): H.264 42e01f,
+// the first unit a key frame with SPS+PPS, every unit one the leg wrote; call over has
+// the video fields.
+func (e *e2eEnv) testInboundVideo(t *testing.T, x *e2eHub) {
+	room := e.rooms["A"]
+	start := time.Now()
+	leg := x.offer(t, "E2E-IN-VIDEO", room.Peer)
+	e.waitRing(t, start)
+	key, _ := e.rawJoin(t, room.ID)
+	viewer := e.subscribe(t, room.ID, "E2EVIEWER")
+	e2eWaitFor(t, "the answer", 10*time.Second, func() bool { return slices.Contains(leg.calls(), "answer") })
+	started := time.Now()
+	leg.Start(false) // a video call: the picture from the answer on
+	e2evideo.Wait(t, "the ghost's camera at the viewer", 3*time.Second, func() bool { return len(viewer.Units()) > 0 })
+	tr, identity, subscribed := viewer.Camera()
+	if want := string(room.Ghost) + ":" + string(GhostDevice); identity != want {
+		t.Errorf("the camera is %s's, want the ghost's (%s)", identity, want)
+	}
+	if codec := tr.Codec(); !strings.EqualFold(codec.MimeType, "video/H264") ||
+		!strings.Contains(codec.SDPFmtpLine, "packetization-mode=1") || !strings.Contains(codec.SDPFmtpLine, "profile-level-id=42e01f") {
+		t.Errorf("camera codec %s %q, want H.264 packetization-mode=1 profile-level-id=42e01f", codec.MimeType, codec.SDPFmtpLine)
+	}
+	u := viewer.Units()[0]
+	if !media.KeyFrame(u.Data) || !e2evideo.HasParameterSets(u.Data) {
+		t.Errorf("the first unit has NAL types %v, want SPS, PPS, IDR", media.NALTypes(u.Data))
+	}
+	time.Sleep(3 * time.Second)
+	units := viewer.Units()
+	for i, u := range units {
+		if leg.WrittenAt(u.Data, u.At).IsZero() {
+			t.Fatalf("access unit %d (%d bytes) is none the fake leg wrote", i, len(u.Data))
+		}
+	}
+	t.Logf("ghost's camera: subscribed %v after the first write, first unit %v after that; %d units, all the leg's",
+		subscribed.Sub(started).Round(time.Millisecond), u.At.Sub(subscribed).Round(time.Millisecond), len(units))
+
+	e.rawLeave(t, room.ID, key)
+	x.idle(t, room.ID, 15*time.Second)
+	if got := leg.calls(); !slices.Equal(got, []string{"answer", "hangup everyone left the Matrix call"}) {
+		t.Errorf("WhatsApp leg calls %q", got)
+	}
+	e.checkLeft(t, room.ID, room.Ghost, GhostDevice)
+	line := e.lastLine(t, "call over")
+	t.Logf("call over: %v", line)
+	if n, _ := line["video_frames"].(float64); n == 0 || line["lk_camera_subscribed"] != true || line["lk_video_frames"] == float64(0) {
+		t.Errorf("call over: video_frames %v, lk_video_frames %v, lk_camera_subscribed %v",
+			line["video_frames"], line["lk_video_frames"], line["lk_camera_subscribed"])
+	}
 	time.Sleep(e2ePause)
 }
 
@@ -832,13 +891,14 @@ func (d deadKV) Delete(ctx context.Context, key string) error {
 type e2eSession struct {
 	dials atomic.Int32
 	legs  chan *e2eLeg
+	clip  [][]byte // the legs' camera
 }
 
 func (s *e2eSession) Connected() bool { return true }
 
 func (s *e2eSession) Dial(context.Context, types.JID, zerolog.Logger) (bridge.OutboundLeg, error) {
 	s.dials.Add(1)
-	leg := newE2ELeg()
+	leg := newE2ELeg(s.clip)
 	s.legs <- leg
 	return leg, nil
 }
@@ -861,8 +921,10 @@ func (s *e2eSession) dialled(t *testing.T, timeout time.Duration) *e2eLeg {
 
 // e2eLeg is the fake WhatsApp leg of pkg/bridge's e2e: once answered (inbound) or
 // accepted (outbound) its far side says 440 Hz, and it pulls what it sends in 60 ms
-// frames as meowcaller does, recording it from the answer on.
+// frames as meowcaller does, recording it from the answer on. It is a VideoSource, as
+// wa.Leg: its camera writes only once the video scenario starts it.
 type e2eLeg struct {
+	*e2evideo.Source
 	say      *media.Clip
 	tx       media.Switch
 	ready    chan struct{}
@@ -878,9 +940,9 @@ type e2eLeg struct {
 	closed   bool
 }
 
-func newE2ELeg() *e2eLeg {
-	l := &e2eLeg{say: media.NewClip(e2eSine(e2eWAHz), true), ready: make(chan struct{}),
-		accepted: make(chan struct{}), done: make(chan struct{}), stop: make(chan struct{})}
+func newE2ELeg(clip [][]byte) *e2eLeg {
+	l := &e2eLeg{Source: e2evideo.NewSource(clip), say: media.NewClip(e2eSine(e2eWAHz), true),
+		ready: make(chan struct{}), accepted: make(chan struct{}), done: make(chan struct{}), stop: make(chan struct{})}
 	go l.pull()
 	return l
 }
@@ -939,11 +1001,12 @@ func (l *e2eLeg) end(reason string) {
 
 func (l *e2eLeg) close() {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if !l.closed {
 		l.closed = true
 		close(l.stop)
 	}
+	l.mu.Unlock()
+	l.Source.Close()
 }
 
 func (l *e2eLeg) Play(src media.Source) {
@@ -996,6 +1059,8 @@ func (l *e2eLeg) Stats() (rx, tx media.RingStats) {
 	}
 	return rx, tx
 }
+
+var _ bridge.VideoSource = (*e2eLeg)(nil)
 
 // e2eRing is a ring notification as bob's /notifications lists it.
 type e2eRing struct {
@@ -1182,6 +1247,41 @@ func (e *e2eEnv) eventLevel(t *testing.T, room id.RoomID) int {
 		t.Fatal(err)
 	}
 	return pl.GetEventLevel(rtc.CallMemberEventType)
+}
+
+// subscribe joins room's LiveKit call as an in-process viewer of bob's on device (lk-jwt's
+// identity is user:device). It sends no call.member: the hub does not count it as in
+// the call.
+func (e *e2eEnv) subscribe(t *testing.T, room id.RoomID, device id.DeviceID) *e2evideo.Subscriber {
+	t.Helper()
+	cli, err := mautrix.NewClient(e.hs, e.human.UserID, e.human.AccessToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli.DeviceID = device
+	svc, err := rtc.ServiceURL(t.Context(), cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sfu, err := rtc.GetSFU(t.Context(), &http.Client{}, cli, svc, room)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e2evideo.Join(t, sfu.URL, sfu.JWT, e.log.With().Str("leg", string(device)).Logger())
+}
+
+// lastLine is the fields of the hubs' last log line with message msg.
+func (e *e2eEnv) lastLine(t *testing.T, msg string) map[string]any {
+	t.Helper()
+	lines := strings.Split(e.logs.String(), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		var m map[string]any
+		if json.Unmarshal([]byte(lines[i]), &m) == nil && m["message"] == msg {
+			return m
+		}
+	}
+	t.Fatalf("no %q line in the log", msg)
+	return nil
 }
 
 // checkLeft: user's membership on device is {} after the call.

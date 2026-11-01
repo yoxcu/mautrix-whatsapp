@@ -26,7 +26,7 @@ func (r *run) dialOut(o CallOptions, dialErr error, onDial func()) *run {
 		if dialErr != nil {
 			return nil, dialErr
 		}
-		return r.wa, nil
+		return r.leg(), nil
 	}
 	go func() { r.out <- RunOutbound(ctx, dial, r.room, r.events, o) }()
 	return r
