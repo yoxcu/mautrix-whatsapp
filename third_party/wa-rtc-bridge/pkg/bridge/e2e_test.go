@@ -138,6 +138,7 @@ func TestE2E(t *testing.T) {
 	t.Run("video: a viewer's PLI, a late joiner", e.testVideoPLI)
 	t.Run("video: switch to video after the answer", e.testUpgradeVideo)
 	t.Run("video: outbound, video from the accept", e.testOutAnswerVideo)
+	t.Run("video: a call that bridges no video (VideoNone)", e.testNoVideo)
 }
 
 // testAnswerAudio: the human joins with lk-test (660 Hz) after the ring, WhatsApp is
@@ -145,7 +146,7 @@ func TestE2E(t *testing.T) {
 func (e *e2eEnv) testAnswerAudio(t *testing.T) {
 	c := e.start(t, 60*time.Second)
 	ring := e.waitRing(t, c.start)
-	e.checkRing(t, ring, 60*time.Second)
+	e.checkRing(t, ring, 60*time.Second, rtc.IntentAudio)
 
 	dir := filepath.Join(e.workdir, "answer")
 	os.RemoveAll(dir)
@@ -156,6 +157,7 @@ func (e *e2eEnv) testAnswerAudio(t *testing.T) {
 	lkt := e.lkTest(t, dir, 15*time.Second, "-session", filepath.Join(e.workdir, "human-session.json"),
 		"-hs", e.hs, "-user", string(e.human.UserID), "-device", "LKHUMAN")
 	e2eWaitFor(t, "the answer", 20*time.Second, func() bool { return slices.Contains(c.wa.calls(), "answer") })
+	e.checkIntent(t, rtc.IntentAudio) // a WhatsApp voice call (m6-plan D12)
 	e.checkVoiceOnly(t, viewer)
 	out := c.wait(t, 90*time.Second)
 	lkt.wait(t)
@@ -198,7 +200,7 @@ func (e *e2eEnv) testAnswerAudio(t *testing.T) {
 func (e *e2eEnv) testDecline(t *testing.T) {
 	c := e.start(t, 60*time.Second)
 	ring := e.waitRing(t, c.start)
-	e.checkRing(t, ring, 60*time.Second)
+	e.checkRing(t, ring, 60*time.Second, rtc.IntentAudio)
 
 	e.decline(t, e.botMemberEventID(t)) // any event but our ring
 	select {
@@ -221,7 +223,7 @@ func (e *e2eEnv) testDecline(t *testing.T) {
 func (e *e2eEnv) testRingTimeout(t *testing.T) {
 	c := e.start(t, 5*time.Second)
 	ring := e.waitRing(t, c.start)
-	e.checkRing(t, ring, 5*time.Second)
+	e.checkRing(t, ring, 5*time.Second, rtc.IntentAudio)
 	out := c.wait(t, 20*time.Second)
 	e2eCheck(t, out, Missed, "nobody joined within 5s")
 	if d := out.Ended.Sub(out.Rang); d < 5*time.Second || d > 7*time.Second {
@@ -349,7 +351,7 @@ const e2eAcceptAfter = 10 * time.Second
 func (e *e2eEnv) testOutAnswerAudio(t *testing.T) {
 	c := e.dial(t, CallOptions{RingTimeout: 60 * time.Second}, nil)
 	ring := e.waitRing(t, c.start)
-	e.checkRing(t, ring, 60*time.Second)
+	e.checkRing(t, ring, 60*time.Second, rtc.IntentAudio)
 
 	dir := filepath.Join(e.workdir, "outbound")
 	os.RemoveAll(dir)
@@ -360,6 +362,7 @@ func (e *e2eEnv) testOutAnswerAudio(t *testing.T) {
 	lkt := e.lkTest(t, dir, 25*time.Second, "-session", filepath.Join(e.workdir, "human-session.json"),
 		"-hs", e.hs, "-user", string(e.human.UserID), "-device", "LKHUMAN")
 	c.waitDial(t)
+	e.checkIntent(t, rtc.IntentAudio) // outgoing calls are voice calls (m6-plan D13)
 	time.Sleep(e2eAcceptAfter)
 	c.wa.accept()
 	e.checkVoiceOnly(t, viewer)
@@ -447,7 +450,7 @@ func (e *e2eEnv) testOutDecline(t *testing.T) {
 func (e *e2eEnv) testOutRingTimeout(t *testing.T) {
 	c := e.dial(t, CallOptions{RingTimeout: 5 * time.Second}, nil)
 	ring := e.waitRing(t, c.start)
-	e.checkRing(t, ring, 5*time.Second)
+	e.checkRing(t, ring, 5*time.Second, rtc.IntentAudio)
 	out := c.wait(t, 20*time.Second)
 	e2eCheck(t, out, CallerGone, "nobody joined within 5s")
 	if d := out.Ended.Sub(out.Rang); d < 5*time.Second || d > 7*time.Second {
@@ -534,8 +537,9 @@ func (e *e2eEnv) testOutLeaveWhileRinging(t *testing.T) {
 // contact's camera goes off and on (stanzas), the picture stops without one (idle mute)
 // and comes back mid-GOP with P frames that stay muted until the key frame is written.
 func (e *e2eEnv) testAnswerVideo(t *testing.T) {
-	c := e.start(t, 60*time.Second)
-	e.waitRing(t, c.start)
+	c := e.startVideo(t, 60*time.Second, VideoCall) // a WhatsApp video call: rings and joins as one (D12)
+	e.checkRing(t, e.waitRing(t, c.start), 60*time.Second, rtc.IntentVideo)
+	e.checkIntent(t, rtc.IntentVideo)
 	dir := filepath.Join(e.workdir, "answer-video")
 	os.RemoveAll(dir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -793,6 +797,39 @@ func (e *e2eEnv) testOutAnswerVideo(t *testing.T) {
 	e.checkLeft(t)
 }
 
+// testNoVideo (m6-plan D21 "voice"): a call with VideoNone publishes no camera although
+// the far side sends frames; the viewer sees the bot's microphone only, the call rings and
+// joins as a voice call, and no keyframe request reaches the WhatsApp side.
+func (e *e2eEnv) testNoVideo(t *testing.T) {
+	c := e.startVideo(t, 60*time.Second, VideoNone)
+	e.checkRing(t, e.waitRing(t, c.start), 60*time.Second, rtc.IntentAudio)
+	e.checkIntent(t, rtc.IntentAudio)
+	key := e.rawJoin(t)
+	viewer := e.subscribe(t, "E2EVIEWER")
+	e2eWaitFor(t, "the answer", 5*time.Second, func() bool { return slices.Contains(c.wa.calls(), "answer") })
+	started := time.Now()
+	c.wa.Start(false) // a WhatsApp video call, bridged as a voice call
+	e.checkVoiceOnly(t, viewer)
+	time.Sleep(2 * time.Second)
+	if n := len(viewer.Units()); n > 0 {
+		t.Errorf("%d access units reached the viewer", n)
+	}
+	if r := c.wa.RequestsSince(started); len(r) > 0 {
+		t.Errorf("%d keyframe requests reached the WhatsApp side", len(r))
+	}
+	e.rawLeave(t, key)
+	out := c.wait(t, 15*time.Second)
+	e2eCheck(t, out, Answered, "everyone left the Matrix call")
+	e.checkLeft(t)
+	if line := c.callOver(); line["lk_camera_published"] != false || !(line["video_frames"].(float64) > 0) {
+		t.Errorf("call over: lk_camera_published %v, video_frames %v; want false and > 0",
+			line["lk_camera_published"], line["video_frames"])
+	}
+	if e.matrixLogs.line("no camera track: this call bridges no video") == nil {
+		t.Error("no \"no camera track\" line")
+	}
+}
+
 // subscribe joins LiveKit as an in-process viewer of the human's (lk-jwt's identity
 // is user:device, so device tells two viewers apart; LiveKit refuses a duplicate
 // identity). It sends no call.member: the bridge does not count it as in the call.
@@ -1015,20 +1052,35 @@ type e2eRun struct {
 	out    chan Outcome
 	log    zerolog.Logger // the call's log (CallOptions.Log): the console and logs
 	logs   *logBuf
+	video  VideoMode // CallOptions.Video
 }
 
-// start waits until nobody is in the call, then runs an incoming call.
+// start waits until nobody is in the call, then runs an incoming voice call.
 func (e *e2eEnv) start(t *testing.T, ringTimeout time.Duration) *e2eRun {
 	t.Helper()
+	return e.startVideo(t, ringTimeout, VideoBridged)
+}
+
+// startVideo is start with the call's VideoMode (m6-plan D12, D21).
+func (e *e2eEnv) startVideo(t *testing.T, ringTimeout time.Duration, video VideoMode) *e2eRun {
+	t.Helper()
 	e.waitEmpty(t)
-	return e.startBusy(t, ringTimeout)
+	return e.launchInbound(t, ringTimeout, video)
 }
 
 // startBusy runs an incoming call without waiting for an empty one.
 func (e *e2eEnv) startBusy(t *testing.T, ringTimeout time.Duration) *e2eRun {
 	t.Helper()
+	return e.launchInbound(t, ringTimeout, VideoBridged)
+}
+
+func (e *e2eEnv) launchInbound(t *testing.T, ringTimeout time.Duration, video VideoMode) *e2eRun {
+	t.Helper()
 	return e.launch(t, func(ctx context.Context, c *e2eRun, events <-chan *event.Event) Outcome {
-		return RunInbound(ctx, c.wa, e.matrix, events, e.options(c, e2eCaller, ringTimeout))
+		c.video = video
+		o := e.options(c, e2eCaller, ringTimeout)
+		o.Video = video
+		return RunInbound(ctx, c.wa, e.matrix, events, o)
 	})
 }
 
@@ -1123,10 +1175,11 @@ func (c *e2eRun) checkCallOver(t *testing.T, out Outcome) {
 	if frames := len(c.wa.Writes()); fields != (frames > 0) {
 		t.Errorf("call over has the video fields: %v, with %d frames from the fake leg", fields, frames)
 	}
+	camera := c.video != VideoNone // VideoNone publishes no camera (m6-plan D21)
 	if !out.Answered.IsZero() && out.Ended.Sub(out.Answered) >= 2*time.Second &&
-		(line["lk_camera_published"] != true || line["lk_camera_bound"] != true) {
-		t.Errorf("call over: lk_camera_published %v, lk_camera_bound %v; want both true",
-			line["lk_camera_published"], line["lk_camera_bound"])
+		(line["lk_camera_published"] != camera || line["lk_camera_bound"] != camera) {
+		t.Errorf("call over: lk_camera_published %v, lk_camera_bound %v; want both %v",
+			line["lk_camera_published"], line["lk_camera_bound"], camera)
 	}
 }
 
@@ -1200,9 +1253,9 @@ func (e *e2eEnv) waitRing(t *testing.T, since time.Time) e2eRing {
 	return e2eRing{}
 }
 
-// checkRing compares the ring with m3-plan §2.4 exactly, and its push actions with
-// Synapse's msc4075 rule: notify with sound "ring".
-func (e *e2eEnv) checkRing(t *testing.T, r e2eRing, lifetime time.Duration) {
+// checkRing compares the ring with m3-plan §2.4 exactly (with the call's intent, m6-plan
+// D12), and its push actions with Synapse's msc4075 rule: notify with sound "ring".
+func (e *e2eEnv) checkRing(t *testing.T, r e2eRing, lifetime time.Duration, intent rtc.Intent) {
 	t.Helper()
 	member := e.botMemberEventID(t)
 	ts, _ := r.Content["sender_ts"].(float64)
@@ -1215,7 +1268,7 @@ func (e *e2eEnv) checkRing(t *testing.T, r e2eRing, lifetime time.Duration) {
 		"m.relates_to":      map[string]any{"rel_type": "m.reference", "event_id": string(member)},
 		"sender_ts":         ts,
 		"lifetime":          float64(lifetime.Milliseconds()),
-		"m.call.intent":     "audio",
+		"m.call.intent":     string(intent),
 	}
 	if !reflect.DeepEqual(r.Content, want) {
 		got, _ := json.Marshal(r.Content)
@@ -1244,6 +1297,19 @@ func (e *e2eEnv) botMemberEventID(t *testing.T) id.EventID {
 	}
 	t.Fatal("the bot has no call.member event")
 	return ""
+}
+
+// checkIntent checks the m.call.intent of the bot's call.member, read from the room state.
+func (e *e2eEnv) checkIntent(t *testing.T, want rtc.Intent) {
+	t.Helper()
+	var content map[string]any
+	key := rtc.StateKey(e.bot.UserID, e.bot.DeviceID, e.roomVersion)
+	if err := e.bot.StateEvent(t.Context(), e.room, rtc.CallMemberEventType, key, &content); err != nil {
+		t.Fatal(err)
+	}
+	if content["m.call.intent"] != string(want) {
+		t.Errorf("the bot's call.member has m.call.intent %v, want %q", content["m.call.intent"], want)
+	}
 }
 
 // checkLeft checks that the bot's membership is gone right after RunInbound returned.
@@ -1298,7 +1364,7 @@ func (e *e2eEnv) rawJoin(t *testing.T) string {
 	}
 	key := rtc.StateKey(e.human.UserID, "E2ERAW", e.roomVersion)
 	if _, err := e.human.SendStateEvent(t.Context(), e.room, rtc.CallMemberEventType, key,
-		rtc.MemberContent(e.human.UserID, "E2ERAW", svc, e.room)); err != nil {
+		rtc.MemberContent(e.human.UserID, "E2ERAW", svc, e.room, rtc.IntentAudio)); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { e.rawLeave(t, key) })

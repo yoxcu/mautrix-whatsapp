@@ -55,17 +55,19 @@ type MembershipStats struct {
 // Join cancels delayed leaves an earlier run left on the same state key, schedules the
 // delayed leave, sends the join content and restarts the leave right away (proving it
 // survived) and then every RestartEvery until Leave, in the order js-sdk uses. ctx
-// bounds only these first requests: the membership lives until Leave or Abandon.
-func Join(ctx context.Context, cli *mautrix.Client, room id.RoomID, info *RoomInfo, serviceURL string, log zerolog.Logger) (*Membership, error) {
-	return join(ctx, cli, room, info, serviceURL, log, func() (<-chan time.Time, func()) {
+// bounds only these first requests: the membership lives until Leave or Abandon. intent is
+// the call's for every send of the content, re-sends included.
+func Join(ctx context.Context, cli *mautrix.Client, room id.RoomID, info *RoomInfo, serviceURL string, intent Intent,
+	log zerolog.Logger) (*Membership, error) {
+	return join(ctx, cli, room, info, serviceURL, intent, log, func() (<-chan time.Time, func()) {
 		t := time.NewTicker(RestartEvery)
 		return t.C, t.Stop
 	})
 }
 
 // join is Join with the ticker injected, so tests drive the keep-alive by hand.
-func join(ctx context.Context, cli *mautrix.Client, room id.RoomID, info *RoomInfo, serviceURL string, log zerolog.Logger,
-	newTicker func() (<-chan time.Time, func())) (*Membership, error) {
+func join(ctx context.Context, cli *mautrix.Client, room id.RoomID, info *RoomInfo, serviceURL string, intent Intent,
+	log zerolog.Logger, newTicker func() (<-chan time.Time, func())) (*Membership, error) {
 	if cli.DeviceID == "" { // the state key and membershipID would silently lack it
 		return nil, errors.New("client has no device ID")
 	}
@@ -73,7 +75,7 @@ func join(ctx context.Context, cli *mautrix.Client, room id.RoomID, info *RoomIn
 		cli:      cli,
 		room:     room,
 		stateKey: StateKey(cli.UserID, cli.DeviceID, info.Version),
-		content:  MemberContent(cli.UserID, cli.DeviceID, serviceURL, room),
+		content:  MemberContent(cli.UserID, cli.DeviceID, serviceURL, room, intent),
 		log:      log,
 		done:     make(chan struct{}),
 	}

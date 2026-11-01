@@ -56,11 +56,11 @@ func (h *Hub) forgetDevice(user id.UserID) {
 	delete(h.devices, user)
 }
 
-// joinCall joins room's call as user's call device, marked for the startup sweep from
-// before the join until after the hangup. A join refused for an unknown device creates
-// the device and joins once more.
+// joinCall joins room's call as user's call device with video's mode, marked for the
+// startup sweep from before the join until after the hangup. A join refused for an
+// unknown device creates the device and joins once more.
 func (h *Hub) joinCall(ctx context.Context, l *login, room id.RoomID, user id.UserID, device id.DeviceID,
-	log zerolog.Logger) (bridge.MatrixCall, error) {
+	video bridge.VideoMode, log zerolog.Logger) (bridge.MatrixCall, error) {
 	unmark := h.mark(l, marker{Room: room, User: user, Device: device})
 	for retried := false; ; retried = true {
 		cli, err := h.callClient(ctx, user, device)
@@ -68,7 +68,7 @@ func (h *Hub) joinCall(ctx context.Context, l *login, room id.RoomID, user id.Us
 			unmark()
 			return nil, err
 		}
-		call, err := h.join(ctx, cli, room, log)
+		call, err := h.join(ctx, cli, room, video, log)
 		if err == nil {
 			return &markedCall{MatrixCall: call, unmark: unmark}, nil
 		}

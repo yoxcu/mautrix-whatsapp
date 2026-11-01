@@ -62,12 +62,17 @@ func TestStateKey(t *testing.T) {
 	}
 }
 
+// goldenVideoMember is goldenMember for a video call: only the intent differs.
+var goldenVideoMember = strings.Replace(goldenMember, `"m.call.intent":"audio"`, `"m.call.intent":"video"`, 1)
+
 func TestMemberContent(t *testing.T) {
-	got, err := json.Marshal(MemberContent(bot, device, svc, room))
-	if err != nil {
-		t.Fatal(err)
+	for intent, want := range map[Intent]string{IntentAudio: goldenMember, IntentVideo: goldenVideoMember} {
+		got, err := json.Marshal(MemberContent(bot, device, svc, room, intent))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertJSON(t, string(got), want)
 	}
-	assertJSON(t, string(got), goldenMember)
 }
 
 // assertJSON compares two JSON documents structurally.
@@ -674,8 +679,13 @@ func settle(t *testing.T, m *Membership) {
 
 func startCall(t *testing.T, f *fakeHS) (*Membership, tickers) {
 	t.Helper()
+	return startCallIntent(t, f, IntentAudio)
+}
+
+func startCallIntent(t *testing.T, f *fakeHS, intent Intent) (*Membership, tickers) {
+	t.Helper()
 	tk := tickers{make(chan time.Time)}
-	m, err := join(context.Background(), f.client(), room, &RoomInfo{Version: "10"}, svc, zerolog.Nop(), tk.new)
+	m, err := join(context.Background(), f.client(), room, &RoomInfo{Version: "10"}, svc, intent, zerolog.Nop(), tk.new)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -722,7 +732,7 @@ func TestJoinNeedsDelayID(t *testing.T) {
 	f := newFakeHS(t)
 	f.reply("PUT "+member, 200, map[string]string{"event_id": "$sent-at-once"})
 	tk := tickers{make(chan time.Time)}
-	if _, err := join(context.Background(), f.client(), room, &RoomInfo{Version: "10"}, svc, zerolog.Nop(), tk.new); err == nil {
+	if _, err := join(context.Background(), f.client(), room, &RoomInfo{Version: "10"}, svc, IntentAudio, zerolog.Nop(), tk.new); err == nil {
 		t.Fatal("joined without a delayed leave")
 	}
 	if k := keys(f.since(0)); !reflect.DeepEqual(k, []string{list, sched, "PUT " + member}) {
@@ -773,6 +783,23 @@ func TestReadBackRejoins(t *testing.T) {
 	assertJSON(t, f.member(), goldenMember)
 	settle(t, m)
 	if st := m.Take(); st != (MembershipStats{Restarts: 2, Rejoins: 1}) {
+		t.Fatalf("stats %+v", st)
+	}
+}
+
+// The re-sent join carries the call's intent: a video call stays one (m6-plan D12).
+func TestRejoinKeepsIntent(t *testing.T) {
+	f := callHS(t)
+	m, tk := startCallIntent(t, f, IntentVideo)
+	assertJSON(t, f.member(), goldenVideoMember)
+	f.mu.Lock()
+	f.pending["old"] = key
+	f.mu.Unlock()
+	f.fire("old")
+	tick(t, m, tk)
+	assertJSON(t, f.member(), goldenVideoMember)
+	settle(t, m)
+	if st := m.Take(); st.Rejoins != 1 {
 		t.Fatalf("stats %+v", st)
 	}
 }

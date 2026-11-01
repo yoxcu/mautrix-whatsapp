@@ -9,6 +9,7 @@ package portal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"sync"
@@ -80,6 +81,15 @@ var (
 	noticeCallEnded    = notice{"call_ended", "The WhatsApp call has already ended. To call back, start a new call in a few seconds"}
 )
 
+// noticeCallsOff is the bot's notice for a call started in a portal while the owner's
+// setting is off (m6-plan D21). It names the command with prefix: the bot posts it in the
+// portal, where bridgev2 takes only a prefixed message for a command, and a bare "calls
+// video" would go to the WhatsApp contact.
+func noticeCallsOff(prefix string) notice {
+	return notice{"calls_off", fmt.Sprintf("WhatsApp calls are off for you. To turn them on, send \"%s %s video\".",
+		prefix, CommandName)}
+}
+
 // noticeSweepFailed is the bot's notice for a membership the sweep could not clear.
 func noticeSweepFailed(err error) notice {
 	return notice{"sweep_failed", "Ending a WhatsApp call left over from a restart failed: " + err.Error()}
@@ -143,8 +153,11 @@ type Deps struct {
 	NewClient func(user id.UserID) *mautrix.Client
 	Bot       id.UserID // the bridge bot
 	Resolver  Resolver
-	KV        KV
+	KV        KV           // the membership markers and the users' call settings
 	HTTP      *http.Client // plain client for lk-jwt (never the Matrix one); nil = default
+	// CommandPrefix is the bridge's command prefix (bridgev2's command_prefix, "!wa"): the
+	// bot's texts name the calls command with it.
+	CommandPrefix string
 }
 
 // Hub bridges the calls of every attached login. A nil Hub (calls disabled) is valid:
@@ -156,7 +169,8 @@ type Hub struct {
 	start time.Time // triggers older than this are replays
 	t     timing
 	// join joins room's call as cli (bridge.OpenMatrix + JoinCall); tests replace it.
-	join func(ctx context.Context, cli *mautrix.Client, room id.RoomID, log zerolog.Logger) (bridge.MatrixCall, error)
+	join func(ctx context.Context, cli *mautrix.Client, room id.RoomID, video bridge.VideoMode,
+		log zerolog.Logger) (bridge.MatrixCall, error)
 
 	kvMu sync.Mutex // serialises the markers' read-modify-writes
 
@@ -206,8 +220,9 @@ func New(cfg Config, d Deps, log zerolog.Logger) *Hub {
 		logins: map[any]*login{}, current: map[LoginKey]*login{}, rooms: map[id.RoomID]*roomState{},
 		members: map[id.RoomID]map[string]seenMember{}, bridged: map[string]time.Time{}, late: map[id.RoomID]time.Time{},
 		devices: map[id.UserID]bool{}, sticky: map[id.RoomID]bool{}}
-	h.join = func(ctx context.Context, cli *mautrix.Client, room id.RoomID, log zerolog.Logger) (bridge.MatrixCall, error) {
-		return bridge.OpenMatrix(cli, room, h.d.HTTP, log).JoinCall(ctx)
+	h.join = func(ctx context.Context, cli *mautrix.Client, room id.RoomID, video bridge.VideoMode,
+		log zerolog.Logger) (bridge.MatrixCall, error) {
+		return bridge.OpenMatrix(cli, room, h.d.HTTP, log).JoinCall(ctx, video)
 	}
 	return h
 }

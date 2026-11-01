@@ -315,30 +315,56 @@ func (r *fakeResolver) Outbound(_ context.Context, roomID id.RoomID, _ id.UserID
 	return &room, loginA, nil
 }
 
-// fakeKV is an in-memory kv_store.
+// fakeKV is an in-memory kv_store. Like bridgev2's KVQuery it fails on a done context, so
+// a read on a cancelled one fails here too; err, if set, fails every request.
 type fakeKV struct {
-	mu sync.Mutex
-	m  map[string]string
+	mu  sync.Mutex
+	m   map[string]string
+	err error
 }
 
-func (k *fakeKV) Get(_ context.Context, key string) (string, error) {
+func (k *fakeKV) Get(ctx context.Context, key string) (string, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if err := k.fail(ctx); err != nil {
+		return "", err
+	}
 	return k.m[key], nil
 }
 
-func (k *fakeKV) Set(_ context.Context, key, value string) error {
+func (k *fakeKV) Set(ctx context.Context, key, value string) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if err := k.fail(ctx); err != nil {
+		return err
+	}
 	k.m[key] = value
 	return nil
 }
 
-func (k *fakeKV) Delete(_ context.Context, key string) error {
+func (k *fakeKV) Delete(ctx context.Context, key string) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if err := k.fail(ctx); err != nil {
+		return err
+	}
 	delete(k.m, key)
 	return nil
+}
+
+// fail is the request's error: ctx's, or err. k.mu must be held.
+func (k *fakeKV) fail(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return k.err
+}
+
+// set stores key directly (a test's setup).
+func (k *fakeKV) set(key, value string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.m[key] = value
 }
 
 func (k *fakeKV) markers(t *testing.T) []marker {
@@ -466,7 +492,8 @@ type fakeCall struct {
 	room   id.RoomID
 	key    string
 	out    media.Source
-	hangup func() // runs at the start of Hangup, if set (may block)
+	mode   bridge.VideoMode // JoinCall's
+	hangup func()           // runs at the start of Hangup, if set (may block)
 
 	done     chan struct{}
 	once     sync.Once
@@ -485,7 +512,7 @@ func (c *fakeCall) ConnectMedia(context.Context) error { return nil }
 func (c *fakeCall) Bound() <-chan struct{}             { return nil }
 func (c *fakeCall) Stats() bridge.MatrixStats          { return bridge.MatrixStats{} }
 func (c *fakeCall) Ring(ctx context.Context, lifetime time.Duration) (id.EventID, error) {
-	ring, err := rtc.Ring(ctx, c.cli, c.room, "$ghostmember", []id.UserID{owner}, lifetime)
+	ring, err := rtc.Ring(ctx, c.cli, c.room, "$ghostmember", []id.UserID{owner}, lifetime, rtc.IntentAudio)
 	c.mu.Lock()
 	c.ring = ring
 	c.mu.Unlock()
@@ -527,6 +554,8 @@ type env struct {
 	l     *login
 	logs  *syncBuffer
 	calls chan *fakeCall // every ghost join
+	// botModes are the modes of the bot's joins (the pulse), in order.
+	botModes chan bridge.VideoMode
 	// beforeJoin, if set, runs in the ghost's join before its membership is sent.
 	beforeJoin func()
 	hangup     func() // becomes every ghost call's hangup hook
@@ -549,24 +578,46 @@ func (s *syncBuffer) String() string {
 	return s.b.String()
 }
 
+// lines are the JSON log lines with message msg, oldest first.
+func (s *syncBuffer) lines(msg string) []map[string]any {
+	var out []map[string]any
+	for _, l := range strings.Split(s.String(), "\n") {
+		var m map[string]any
+		if json.Unmarshal([]byte(l), &m) == nil && m["message"] == msg {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// line is the latest line with message msg, or nil.
+func (s *syncBuffer) line(msg string) map[string]any {
+	if ls := s.lines(msg); len(ls) > 0 {
+		return ls[len(ls)-1]
+	}
+	return nil
+}
+
 // newEnv makes a hub with cfg (Enabled is set) on the fakes; set e.h.t before attach.
 func newEnv(t *testing.T, cfg Config) *env {
 	cfg.Enabled = true
 	e := &env{t: t, hs: newFakeHS(t), kv: &fakeKV{m: map[string]string{}}, sess: newFakeSession(),
-		logs: &syncBuffer{}, calls: make(chan *fakeCall, 8),
+		logs: &syncBuffer{}, calls: make(chan *fakeCall, 8), botModes: make(chan bridge.VideoMode, 8),
 		res: &fakeResolver{rooms: map[id.RoomID]Room{
 			roomA: {ID: roomA, Ghost: ghostA, Owner: owner, Peer: peerA},
 			roomB: {ID: roomB, Ghost: ghostB, Owner: owner, Peer: peerB}}}}
 	e.hs.portal(roomA, ghostA, true)
 	e.hs.portal(roomB, ghostB, true)
-	e.h = New(cfg, Deps{NewClient: e.client, Bot: bot, Resolver: e.res, KV: e.kv},
+	e.h = New(cfg, Deps{NewClient: e.client, Bot: bot, Resolver: e.res, KV: e.kv, CommandPrefix: "!wa"},
 		zerolog.New(e.logs).With().Str("component", "calls").Logger())
 	real := e.h.join
-	e.h.join = func(ctx context.Context, cli *mautrix.Client, room id.RoomID, log zerolog.Logger) (bridge.MatrixCall, error) {
+	e.h.join = func(ctx context.Context, cli *mautrix.Client, room id.RoomID, video bridge.VideoMode,
+		log zerolog.Logger) (bridge.MatrixCall, error) {
 		if cli.UserID == bot {
-			return real(ctx, cli, room, log)
+			e.botModes <- video
+			return real(ctx, cli, room, video, log)
 		}
-		return e.ghostJoin(ctx, cli, room)
+		return e.ghostJoin(ctx, cli, room, video)
 	}
 	t.Cleanup(func() {
 		if e.l != nil {
@@ -623,16 +674,17 @@ func (e *env) client(user id.UserID) *mautrix.Client {
 	return cli
 }
 
-func (e *env) ghostJoin(ctx context.Context, cli *mautrix.Client, room id.RoomID) (bridge.MatrixCall, error) {
+func (e *env) ghostJoin(ctx context.Context, cli *mautrix.Client, room id.RoomID, video bridge.VideoMode) (bridge.MatrixCall, error) {
 	if e.beforeJoin != nil {
 		e.beforeJoin()
 	}
 	key := rtc.StateKey(cli.UserID, cli.DeviceID, "10")
 	if _, err := cli.SendStateEvent(ctx, room, rtc.CallMemberEventType, key,
-		rtc.MemberContent(cli.UserID, cli.DeviceID, "https://lk.hs", room)); err != nil {
+		rtc.MemberContent(cli.UserID, cli.DeviceID, "https://lk.hs", room, rtc.IntentAudio)); err != nil {
 		return nil, err
 	}
-	c := &fakeCall{cli: cli, room: room, key: key, out: media.NewMixer(), hangup: e.hangup, done: make(chan struct{})}
+	c := &fakeCall{cli: cli, room: room, key: key, out: media.NewMixer(), mode: video, hangup: e.hangup,
+		done: make(chan struct{})}
 	e.calls <- c
 	return c, nil
 }
@@ -716,7 +768,7 @@ func member(room id.RoomID, sender id.UserID, device id.DeviceID, active bool, a
 	key := rtc.StateKey(sender, device, "10")
 	content := map[string]any{}
 	if active {
-		content = rtc.MemberContent(sender, device, "https://lk.hs", room)
+		content = rtc.MemberContent(sender, device, "https://lk.hs", room, rtc.IntentAudio)
 	}
 	return &event.Event{Type: rtc.CallMemberEventType, StateKey: &key, Sender: sender, RoomID: room,
 		ID: id.EventID(fmt.Sprintf("$m%d", evtN.Add(1))), Timestamp: time.Now().Add(-ago).UnixMilli(),

@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"wa-rtc-bridge/pkg/lk"
+	"wa-rtc-bridge/pkg/matrix/rtc"
 	"wa-rtc-bridge/pkg/media"
 )
 
@@ -293,4 +295,66 @@ func TestMatrixPublishCamera(t *testing.T) {
 		t.Errorf("microphone failed: err %v, camera published %d times", err, p.videoCalls)
 	}
 	c.requestKeyframe() // no VideoIn yet: nothing to ask, no panic
+
+	// VideoNone (m6-plan D21 "voice"): the microphone only; the far side's frames drop.
+	logs = logBuf{}
+	c, _, _ = newTestCall(t, nil, nil)
+	defer c.Hangup("done")
+	c.log, c.mode = zerolog.New(&logs), VideoNone
+	p = &fakePublisher{}
+	if err := c.publish(context.Background(), p); err != nil || p.videoCalls != 0 {
+		t.Errorf("VideoNone: err %v, camera published %d times", err, p.videoCalls)
+	}
+	c.VideoIn(func() {}).WriteVideo(media.VideoFrame{})
+	if p.camera.count() != 0 || logs.line("no camera track: this call bridges no video") == nil ||
+		logs.line("camera track not published") != nil {
+		t.Errorf("VideoNone: %d frames reached a camera; logs:\n%s", p.camera.count(), logs.String())
+	}
+}
+
+// VideoMode: the one mapping to an intent, and D12's mirror for incoming calls.
+func TestVideoMode(t *testing.T) {
+	for _, tc := range []struct {
+		mode   VideoMode
+		intent rtc.Intent
+		name   string
+	}{
+		{VideoBridged, rtc.IntentAudio, "bridged"},
+		{VideoCall, rtc.IntentVideo, "call"},
+		{VideoNone, rtc.IntentAudio, "none"},
+	} {
+		if tc.mode.intent() != tc.intent || tc.mode.String() != tc.name {
+			t.Errorf("%d: intent %q, name %q", tc.mode, tc.mode.intent(), tc.mode)
+		}
+	}
+	if IncomingVideo(true) != VideoCall || IncomingVideo(false) != VideoBridged {
+		t.Error("IncomingVideo does not mirror the offer")
+	}
+	var o CallOptions
+	if o.Video != VideoBridged {
+		t.Error("the zero CallOptions is not today's behaviour")
+	}
+}
+
+// Each direction joins the Matrix call with the mode its options carry (m6-plan D12).
+func TestJoinCallMode(t *testing.T) {
+	o := options()
+	o.RingTimeout = 50 * time.Millisecond
+	o.Video = VideoCall
+	r := newRun().start(o)
+	r.rang(t)
+	r.wait(t)
+	if got := r.room.joinedWith(); !slices.Equal(got, []VideoMode{VideoCall}) {
+		t.Errorf("inbound joined with %v", got)
+	}
+
+	o = options()
+	o.Video = VideoNone
+	r = newRun().dialOut(o, nil, nil)
+	r.rang(t)
+	r.cancel()
+	r.wait(t)
+	if got := r.room.joinedWith(); !slices.Equal(got, []VideoMode{VideoNone}) {
+		t.Errorf("outbound joined with %v", got)
+	}
 }

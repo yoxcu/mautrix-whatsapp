@@ -30,15 +30,16 @@ var (
 // and we name the users with room:false (D4: room:true needs power level
 // notifications.room). It relates to member, our own call.member event. It must stay
 // ruma-parseable (integer ms sender_ts and lifetime, notification_type), or Element X
-// fails to send its decline; 90 s is the longest lifetime any client honours.
-func NotificationContent(member id.EventID, users []id.UserID, lifetime time.Duration, now time.Time) map[string]any {
+// fails to send its decline; 90 s is the longest lifetime any client honours. intent is the
+// call's, the same as in member (Element X shows a voice or a video ring by it).
+func NotificationContent(member id.EventID, users []id.UserID, lifetime time.Duration, now time.Time, intent Intent) map[string]any {
 	return map[string]any{
 		"m.mentions":        map[string]any{"user_ids": append([]id.UserID{}, users...), "room": false},
 		"notification_type": "ring",
 		"m.relates_to":      map[string]any{"rel_type": "m.reference", "event_id": member},
 		"sender_ts":         now.UnixMilli(),
 		"lifetime":          lifetime.Milliseconds(),
-		"m.call.intent":     callIntent,
+		"m.call.intent":     string(intent),
 	}
 }
 
@@ -46,8 +47,9 @@ func NotificationContent(member id.EventID, users []id.UserID, lifetime time.Dur
 // member to users and returns its event ID, which a decline refers to. member must
 // already be sent: Element X rings only if the room has a call within 3-5 s of the
 // notification. With no users nobody is pushed, so there is nothing to ring.
-func Ring(ctx context.Context, cli *mautrix.Client, room id.RoomID, member id.EventID, users []id.UserID, lifetime time.Duration) (id.EventID, error) {
-	resp, err := cli.SendMessageEvent(ctx, room, NotificationEventType, NotificationContent(member, users, lifetime, time.Now()))
+func Ring(ctx context.Context, cli *mautrix.Client, room id.RoomID, member id.EventID, users []id.UserID, lifetime time.Duration,
+	intent Intent) (id.EventID, error) {
+	resp, err := cli.SendMessageEvent(ctx, room, NotificationEventType, NotificationContent(member, users, lifetime, time.Now(), intent))
 	if err != nil {
 		return "", fmt.Errorf("send %s: %w", NotificationType, err)
 	}

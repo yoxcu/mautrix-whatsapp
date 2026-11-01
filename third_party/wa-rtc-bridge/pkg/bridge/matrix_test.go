@@ -94,7 +94,7 @@ func newTestCall(t *testing.T, cli *mautrix.Client, members []id.UserID) (*matri
 		cli = &mautrix.Client{UserID: self}
 	}
 	o := &order{}
-	c := newMatrixCall(cli, "!room:hs", &rtc.RoomInfo{Members: members}, fakeMembership{o}, zerolog.Nop())
+	c := newMatrixCall(cli, "!room:hs", &rtc.RoomInfo{Members: members}, fakeMembership{o}, VideoBridged, zerolog.Nop())
 	l := newFakeLK(o)
 	c.lk = l
 	go c.watch()
@@ -168,7 +168,7 @@ func TestMatrixHangupReasonWins(t *testing.T) {
 // Setup failures before LiveKit is joined leave only the membership.
 func TestMatrixHangupWithoutLiveKit(t *testing.T) {
 	o := &order{}
-	c := newMatrixCall(&mautrix.Client{UserID: self}, "!room:hs", &rtc.RoomInfo{}, fakeMembership{o}, zerolog.Nop())
+	c := newMatrixCall(&mautrix.Client{UserID: self}, "!room:hs", &rtc.RoomInfo{}, fakeMembership{o}, VideoBridged, zerolog.Nop())
 	c.Hangup("setup failed")
 	waitDone(t, c)
 	if got := o.get(); !slices.Equal(got, []string{"leave"}) {
@@ -300,9 +300,20 @@ func TestMatrixRingAndPresent(t *testing.T) {
 	rel, _ := sent["m.relates_to"].(map[string]any)
 	mentions, _ := sent["m.mentions"].(map[string]any)
 	mu.Unlock()
-	if rel["event_id"] != "$member" || len(mentions["user_ids"].([]any)) != 1 || sent["lifetime"] != 90000.0 {
+	if rel["event_id"] != "$member" || len(mentions["user_ids"].([]any)) != 1 || sent["lifetime"] != 90000.0 ||
+		sent["m.call.intent"] != "audio" {
 		t.Errorf("ring content = %v", sent)
 	}
+	// A video call rings as one: the intent is the call's (m6-plan D12).
+	c.mode = VideoCall
+	if _, err := c.Ring(ctx, 90*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if sent["m.call.intent"] != "video" {
+		t.Errorf("video call's ring = %v", sent)
+	}
+	mu.Unlock()
 
 	present, err := c.Present(ctx)
 	if err != nil {
@@ -360,7 +371,7 @@ func TestOpenMatrixJoinCallPrepares(t *testing.T) {
 	}
 	mu.Unlock()
 	for range 2 {
-		if _, err := m.JoinCall(context.Background()); err == nil || !strings.Contains(err.Error(), "rtc transports") {
+		if _, err := m.JoinCall(context.Background(), VideoBridged); err == nil || !strings.Contains(err.Error(), "rtc transports") {
 			t.Fatalf("JoinCall = %v, want the rtc/transports error", err)
 		}
 	}
@@ -383,7 +394,7 @@ func TestOpenMatrixJoinCallPrepares(t *testing.T) {
 // IsService answers from the RoomInfo at JoinCall.
 func TestMatrixIsService(t *testing.T) {
 	c := newMatrixCall(&mautrix.Client{UserID: self}, "!room:hs",
-		&rtc.RoomInfo{Members: []id.UserID{alice}, Service: []id.UserID{"@whatsappbot:hs"}}, fakeMembership{&order{}}, zerolog.Nop())
+		&rtc.RoomInfo{Members: []id.UserID{alice}, Service: []id.UserID{"@whatsappbot:hs"}}, fakeMembership{&order{}}, VideoBridged, zerolog.Nop())
 	if !c.IsService("@whatsappbot:hs") || c.IsService(alice) || c.IsService(self) {
 		t.Error("IsService does not match RoomInfo.Service")
 	}

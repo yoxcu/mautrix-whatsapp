@@ -20,7 +20,7 @@ import (
 type offer struct {
 	callID string
 	peer   types.JID
-	video  bool // for the offer's log line: video offers are bridged too (m6-plan D11)
+	video  bool // a WhatsApp video call: rings as one (m6-plan D12)
 	at     time.Time
 	// newLeg wires the call; it runs once, before anything answers.
 	newLeg func(log zerolog.Logger) bridge.InboundLeg
@@ -28,8 +28,9 @@ type offer struct {
 
 // offer decides an incoming call synchronously, inside meowcaller's handler and so
 // before mautrix-whatsapp's handler posts its notice for the same event: a bridged call
-// is recorded for Bridged before this returns. Not bridged: no DM portal, a refusing
-// gate (busy, the startup sweep), a detached login.
+// is recorded for Bridged before this returns. Not bridged: no DM portal, the owner's
+// call setting off (or unreadable), a refusing gate (busy, the startup sweep), a detached
+// login.
 func (h *Hub) offer(l *login, o offer) {
 	log := h.log.With().Str("direction", "inbound").Str("call_id", o.callID).
 		Str("peer_jid", l.sess.LID(l.ctx, o.peer).String()).Logger()
@@ -49,12 +50,21 @@ func (h *Hub) offer(l *login, o offer) {
 		return
 	}
 	log = log.With().Stringer("room_id", room.ID).Logger()
+	// l.ctx, not the lookup's ctx: that one is cancelled (setting bounds its own read).
+	s, err := h.setting(l.ctx, room.Owner)
+	if err != nil {
+		log.Warn().Err(err).Msg("reading the call setting failed: not bridged")
+		return
+	}
 	h.mu.Lock()
 	why := ""
 	if h.logins[l.key] != l {
 		// Detached during the lookup: Detach removes the generation under h.mu before it
 		// waits for l.wg, so a call admitted here would escape that wait.
 		why = "the login was detached"
+	} else if s == SettingOff {
+		// Before markBridged: Bridged stays false, so mautrix-whatsapp posts its notice.
+		why = "calls are off for this account"
 	} else if l.sweeping {
 		why = "cleaning up after a restart"
 	} else if ok, w := l.gate.Admit(); !ok {
@@ -73,17 +83,20 @@ func (h *Hub) offer(l *login, o offer) {
 	h.markBridged(o.callID)
 	l.wg.Add(1)
 	h.mu.Unlock()
-	log.Info().Time("offered_at", o.at).Bool("video", o.video).Msg("incoming call: bridging it into the portal")
+	log.Info().Time("offered_at", o.at).Bool("video", o.video).Stringer("setting", s).
+		Msg("incoming call: bridging it into the portal")
 	leg := o.newLeg(log)
-	go h.runInbound(l, *room, o.peer, c, leg, log)
+	go h.runInbound(l, *room, o.peer, c, leg, s.limit(bridge.IncomingVideo(o.video)), log)
 }
 
 // runInbound runs an admitted incoming call as the ghost.
-func (h *Hub) runInbound(l *login, room Room, peer types.JID, c *activeCall, leg bridge.InboundLeg, log zerolog.Logger) {
+func (h *Hub) runInbound(l *login, room Room, peer types.JID, c *activeCall, leg bridge.InboundLeg, video bridge.VideoMode,
+	log zerolog.Logger) {
 	defer l.wg.Done()
 	var out bridge.Outcome
 	defer func() { h.callOver(l, room, c, nil, h.answerableUntil(out)) }()
-	o := bridge.CallOptions{Peer: l.sess.Label(l.ctx, peer), NoStartNotice: true, RingTimeout: h.t.ring, Log: log}
+	o := bridge.CallOptions{Peer: l.sess.Label(l.ctx, peer), NoStartNotice: true, RingTimeout: h.t.ring,
+		Video: video, Log: log}
 	out = bridge.RunInbound(l.ctx, leg, &portalRoom{h: h, l: l, room: room, log: log}, c.events, o)
 }
 
@@ -103,11 +116,12 @@ func (h *Hub) answerableUntil(out bridge.Outcome) time.Time {
 }
 
 // trigger starts an outgoing call for a trigger membership (conditions 1-4 hold, see
-// onCallMember), or refuses it with the bot's notice when it may be a late answer to an
-// incoming call's ring (condition 4), the login is not connected or its gate is closed.
-// Either way it opens the room's pending decline, before the next event: Element Call
-// sends its ring notification right after the membership.
-func (h *Hub) trigger(ctx context.Context, evt *event.Event, room Room, login LoginKey) {
+// onCallMember) with the owner's call setting s, or refuses it with the bot's notice when
+// it may be a late answer to an incoming call's ring (condition 4), s is off, the login is
+// not connected or its gate is closed. Either way it opens the room's pending decline,
+// before the next event: Element Call sends its ring notification right after the
+// membership.
+func (h *Hub) trigger(ctx context.Context, evt *event.Event, room Room, login LoginKey, s Setting) {
 	log := h.log.With().Str("direction", "outbound").Stringer("room_id", room.ID).Stringer("trigger", evt.ID).Logger()
 	h.mu.Lock()
 	rs := h.room(room.ID)
@@ -120,6 +134,8 @@ func (h *Hub) trigger(ctx context.Context, evt *event.Event, room Room, login Lo
 	switch {
 	case time.Now().Before(h.late[room.ID]):
 		refusal = noticeCallEnded
+	case s == SettingOff:
+		refusal = noticeCallsOff(h.d.CommandPrefix)
 	case l == nil || !l.sess.Connected():
 		refusal = noticeNotConnected
 	case l.sweeping:
@@ -150,13 +166,13 @@ func (h *Hub) trigger(ctx context.Context, evt *event.Event, room Room, login Lo
 	l.wg.Add(1)
 	h.mu.Unlock()
 	log = log.With().Str("peer_jid", l.sess.LID(ctx, room.Peer).String()).Logger()
-	log.Info().Msg("outbound trigger: calling the contact on WhatsApp")
-	go h.runOutbound(l, room, c, p, log)
+	log.Info().Stringer("setting", s).Msg("outbound trigger: calling the contact on WhatsApp")
+	go h.runOutbound(l, room, c, p, s.limit(bridge.VideoBridged), log) // D13: a voice call
 }
 
 // runOutbound runs an admitted outgoing call as the ghost, with the ring-recipient
 // workaround's pulse at the accept and bot decline at an unanswered end.
-func (h *Hub) runOutbound(l *login, room Room, c *activeCall, p *pending, log zerolog.Logger) {
+func (h *Hub) runOutbound(l *login, room Room, c *activeCall, p *pending, video bridge.VideoMode, log zerolog.Logger) {
 	defer l.wg.Done()
 	defer h.callOver(l, room, c, p, time.Time{})
 	ctx := l.ctx
@@ -164,7 +180,7 @@ func (h *Hub) runOutbound(l *login, room Room, c *activeCall, p *pending, log ze
 	pctx, stopPulse := context.WithCancel(ctx)
 	defer pulses.Wait() // before the gate opens: the next call's pulse has the same state key
 	defer stopPulse()
-	o := bridge.CallOptions{Peer: l.sess.Label(ctx, room.Peer), NoRing: true, NoStartNotice: true, Log: log}
+	o := bridge.CallOptions{Peer: l.sess.Label(ctx, room.Peer), NoRing: true, NoStartNotice: true, Video: video, Log: log}
 	pr := &portalRoom{h: h, l: l, room: room, log: log}
 	if h.cfg.RingRecipientWorkaround {
 		o.OnAnswered = func() {
@@ -221,7 +237,7 @@ func (h *Hub) callOver(l *login, room Room, c *activeCall, p *pending, answerabl
 // as the answer and stops its 90 s auto-leave.
 func (h *Hub) pulse(ctx context.Context, l *login, room Room, log zerolog.Logger) {
 	log = log.With().Str("leg", "pulse").Logger()
-	call, err := h.joinCall(ctx, l, room.ID, h.d.Bot, BotDevice, log)
+	call, err := h.joinCall(ctx, l, room.ID, h.d.Bot, BotDevice, bridge.VideoNone, log)
 	if err != nil {
 		log.Warn().Err(err).Msg("ring recipient workaround: the bot could not join the call")
 		return
@@ -253,11 +269,11 @@ func (r *portalRoom) Notice(ctx context.Context, text string) error {
 // JoinCall makes the portal callable first (a portal created before the fork lacks
 // the power levels), then joins as the ghost's call device, so a failure of either
 // ends the call as failed with the ghost's notice.
-func (r *portalRoom) JoinCall(ctx context.Context) (bridge.MatrixCall, error) {
+func (r *portalRoom) JoinCall(ctx context.Context, video bridge.VideoMode) (bridge.MatrixCall, error) {
 	if err := r.h.ensurePowerLevels(ctx, r.room.ID, r.log); err != nil {
 		return nil, fmt.Errorf("allowing calls in the portal: %w", err)
 	}
-	call, err := r.h.joinCall(ctx, r.l, r.room.ID, r.room.Ghost, GhostDevice, r.log)
+	call, err := r.h.joinCall(ctx, r.l, r.room.ID, r.room.Ghost, GhostDevice, video, r.log)
 	r.joined = err == nil
 	return call, err
 }

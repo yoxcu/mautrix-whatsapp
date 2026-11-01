@@ -120,6 +120,7 @@ type fakeRoom struct {
 
 	mu      sync.Mutex
 	notices []string
+	modes   []VideoMode // each JoinCall's
 }
 
 func (r *fakeRoom) Notice(_ context.Context, text string) error {
@@ -129,7 +130,10 @@ func (r *fakeRoom) Notice(_ context.Context, text string) error {
 	return r.noticeErr
 }
 
-func (r *fakeRoom) JoinCall(ctx context.Context) (MatrixCall, error) {
+func (r *fakeRoom) JoinCall(ctx context.Context, video VideoMode) (MatrixCall, error) {
+	r.mu.Lock()
+	r.modes = append(r.modes, video)
+	r.mu.Unlock()
 	if r.join != nil {
 		r.join(ctx)
 	}
@@ -140,6 +144,12 @@ func (r *fakeRoom) JoinCall(ctx context.Context) (MatrixCall, error) {
 		return r.as, nil
 	}
 	return r.call, nil
+}
+
+func (r *fakeRoom) joinedWith() []VideoMode {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.modes)
 }
 
 func (r *fakeRoom) posted() []string {

@@ -40,6 +40,52 @@ type WALeg interface {
 	Stats() (rx, tx media.RingStats)
 }
 
+// VideoMode is what a call does with video on the Matrix side (m6-plan D12, D21). It is
+// fixed when the call is admitted: a switch to video mid-call changes nothing here (the
+// ring is already out), the far side's picture just appears.
+type VideoMode int
+
+const (
+	// VideoBridged (the zero value): a voice call whose far-side camera is bridged, through
+	// a camera track published at the join.
+	VideoBridged VideoMode = iota
+	// VideoCall is VideoBridged, ringing and joining as a video call: a WhatsApp video call
+	// (D12's mirror). Element Call then turns the answerer's own camera on.
+	VideoCall
+	// VideoNone bridges no video: no camera track, the far side's frames are dropped (D21
+	// "voice", and the bot's ring-recipient pulse).
+	VideoNone
+)
+
+func (v VideoMode) String() string {
+	switch v {
+	case VideoBridged:
+		return "bridged"
+	case VideoCall:
+		return "call"
+	case VideoNone:
+		return "none"
+	}
+	return fmt.Sprintf("VideoMode(%d)", int(v))
+}
+
+// intent is the m.call.intent of v's membership and ring: the one mapping.
+func (v VideoMode) intent() rtc.Intent {
+	if v == VideoCall {
+		return rtc.IntentVideo
+	}
+	return rtc.IntentAudio
+}
+
+// IncomingVideo is the mode of a bridged incoming call: D12 mirrors the WhatsApp call
+// type, so a video offer rings as a video call and a voice offer as a voice call.
+func IncomingVideo(offerVideo bool) VideoMode {
+	if offerVideo {
+		return VideoCall
+	}
+	return VideoBridged
+}
+
 // CallOptions configure RunInbound and RunOutbound; zero durations take the defaults.
 type CallOptions struct {
 	Peer           string        // the WhatsApp side for the notices, e.g. "Alice (+49…)"
@@ -49,6 +95,9 @@ type CallOptions struct {
 	NoMediaTimeout time.Duration // default 30 s
 	MaxDuration    time.Duration // default MaxCallDuration
 	StatsEvery     time.Duration // default 1 s
+	// Video is the call's VideoMode; the zero value bridges the far side's camera into a
+	// voice call (outgoing calls always: m6-plan D13).
+	Video VideoMode
 	// NoStartNotice skips the start notice (in a portal the ring and the call tile are
 	// the start, m5-plan §1.5).
 	NoStartNotice bool
@@ -302,7 +351,7 @@ func (r *callState) fail(err error) { r.end(Failed, err.Error(), err) }
 func (r *callState) join() bool {
 	r.out.Joining = time.Now()
 	r.log.Info().Msg("joining the Matrix call")
-	call, err := r.room.JoinCall(r.ctx)
+	call, err := r.room.JoinCall(r.ctx, r.o.Video)
 	if err != nil {
 		r.setupFailed(err)
 		return false

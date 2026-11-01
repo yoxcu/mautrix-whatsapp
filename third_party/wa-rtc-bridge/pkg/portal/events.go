@@ -14,7 +14,8 @@ import (
 
 // OnEvent handles one Matrix event of the EventTypes, from every room the appservice
 // sees. It never waits for the network (an outgoing call's trigger costs one Resolver
-// lookup, a cached read), so the transaction's next event is not held up, and it never
+// lookup, a cached read, and one read of the owner's call setting, a kv_store row in the
+// bridge DB), so the transaction's next event is not held up, and it never
 // changes evt, which bridgev2's own handlers share. Only a call.member that may start a
 // call and a legacy m.call.invite (to find the ghost that rejects it) reach the Resolver;
 // the other types are looked up in the rooms with a call or a pending decline.
@@ -63,7 +64,8 @@ func (h *Hub) forward(evt *event.Event) {
 //  4. the room has no call (else a second device of yours just joins it), and no
 //     incoming call's ring there may still be answered (checked by trigger: Element X's
 //     answer to a ring that ended meanwhile must not call the contact back);
-//  5. and 6. are checked by trigger: the login is connected, and its gate admits.
+//  5. and 6. are checked by trigger: the owner's call setting is not off, the login is
+//     connected, and its gate admits.
 func (h *Hub) onCallMember(ctx context.Context, evt *event.Event) {
 	now := time.Now()
 	key := *evt.StateKey
@@ -118,7 +120,13 @@ func (h *Hub) onCallMember(ctx context.Context, evt *event.Event) {
 		log.Debug().Msg("call membership from someone other than the login's user: not calling")
 		return
 	}
-	h.trigger(ctx, evt, *room, login)
+	// ctx, not rctx: that one is cancelled (setting bounds its own read).
+	s, err := h.setting(ctx, room.Owner)
+	if err != nil {
+		log.Warn().Err(err).Msg("reading the call setting failed: not calling")
+		return
+	}
+	h.trigger(ctx, evt, *room, login, s)
 }
 
 // onNotification fills in a pending decline: the ring notification from the room's

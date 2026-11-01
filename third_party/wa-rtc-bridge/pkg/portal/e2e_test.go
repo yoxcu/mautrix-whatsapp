@@ -135,6 +135,8 @@ func TestE2E(t *testing.T) {
 	t.Run("inbound: interrupted (Detach while ringing)", func(t *testing.T) { e.testInboundInterrupted(t, hub) })
 	t.Run("inbound: matrix leg superseded before the answer", func(t *testing.T) { e.testInboundSuperseded(t, hub) })
 	t.Run("video: inbound video call, the ghost's camera", func(t *testing.T) { e.testInboundVideo(t, hub) })
+	t.Run("setting voice: a video call rings as a voice call, no camera", func(t *testing.T) { e.testSettingVoice(t, hub) })
+	t.Run("setting off: not bridged, a trigger refused", func(t *testing.T) { e.testSettingOff(t, hub) })
 	t.Run("outbound: trigger, accept, bot pulse, audio both ways", func(t *testing.T) { e.testOutboundAudio(t, hub) })
 	t.Run("outbound: reject, the bot declines before the ghost leaves", func(t *testing.T) { e.testOutboundReject(t, hub) })
 	t.Run("outbound: cancel while ringing", func(t *testing.T) { e.testOutboundCancel(t, hub) })
@@ -255,7 +257,7 @@ func (e *e2eEnv) newHub(t *testing.T, newClient func(id.UserID) *mautrix.Client,
 		kv = e.kv
 	}
 	h := New(Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse},
-		Deps{NewClient: newClient, Bot: e.botID, Resolver: e.res, KV: kv, HTTP: hc},
+		Deps{NewClient: newClient, Bot: e.botID, Resolver: e.res, KV: kv, HTTP: hc, CommandPrefix: "!wa"},
 		e.log.With().Str("component", "calls").Logger())
 	h.t.lateAnswer = e2eLateAnswer
 	x := &e2eHub{h: h, sess: &e2eSession{legs: make(chan *e2eLeg, 4), clip: e.clip}}
@@ -569,7 +571,11 @@ func (e *e2eEnv) testInboundVideo(t *testing.T, x *e2eHub) {
 	room := e.rooms["A"]
 	start := time.Now()
 	leg := x.offer(t, "E2E-IN-VIDEO", room.Peer, true)
-	e.waitRing(t, start)
+	// The default setting (video): a WhatsApp video call rings and joins as one (m6-plan D12).
+	if ring := e.waitRing(t, start); ring.Content["m.call.intent"] != "video" {
+		t.Errorf("the ring has m.call.intent %v, want video", ring.Content["m.call.intent"])
+	}
+	e.checkIntent(t, room, "video")
 	key, _ := e.rawJoin(t, room.ID)
 	viewer := e.subscribe(t, room.ID, "E2EVIEWER")
 	e2eWaitFor(t, "the answer", 10*time.Second, func() bool { return slices.Contains(leg.calls(), "answer") })
@@ -614,6 +620,110 @@ func (e *e2eEnv) testInboundVideo(t *testing.T, x *e2eHub) {
 			line["video_frames"], line["lk_video_frames"], line["lk_camera_subscribed"])
 	}
 	time.Sleep(e2ePause)
+}
+
+// testSettingVoice (m6-plan D21): with bob's setting voice, a WhatsApp video call rings and
+// joins as a voice call and the ghost publishes no camera, although the leg sends frames.
+func (e *e2eEnv) testSettingVoice(t *testing.T, x *e2eHub) {
+	room := e.rooms["A"]
+	e.setting(t, x, "voice")
+	start := time.Now()
+	leg := x.offer(t, "E2E-IN-VOICE", room.Peer, true)
+	if ring := e.waitRing(t, start); ring.Content["m.call.intent"] != "audio" {
+		t.Errorf("the ring has m.call.intent %v, want audio", ring.Content["m.call.intent"])
+	}
+	e.checkIntent(t, room, "audio")
+	key, _ := e.rawJoin(t, room.ID)
+	viewer := e.subscribe(t, room.ID, "E2EVIEWER")
+	e2eWaitFor(t, "the answer", 10*time.Second, func() bool { return slices.Contains(leg.calls(), "answer") })
+	leg.Start(false)
+	ghost := string(room.Ghost) + ":" + string(GhostDevice)
+	e2evideo.Wait(t, "the ghost's microphone at the viewer", 10*time.Second, func() bool {
+		return len(viewer.Tracks(ghost)) > 0
+	})
+	time.Sleep(2 * time.Second)
+	if got := viewer.Tracks(ghost); !slices.Equal(got, []string{"audio/MICROPHONE"}) || len(viewer.Units()) > 0 {
+		t.Errorf("the viewer sees the ghost's tracks %q and %d units, want only its microphone", got, len(viewer.Units()))
+	}
+	e.rawLeave(t, room.ID, key)
+	x.idle(t, room.ID, 15*time.Second)
+	if line := e.lastLine(t, "incoming call: bridging it into the portal"); line["setting"] != "voice" || line["video"] != true {
+		t.Errorf("offer line: setting %v, video %v", line["setting"], line["video"])
+	}
+	line := e.lastLine(t, "call over")
+	if n, _ := line["video_frames"].(float64); n == 0 || line["lk_camera_published"] != false {
+		t.Errorf("call over: video_frames %v, lk_camera_published %v; want > 0 and false",
+			line["video_frames"], line["lk_camera_published"])
+	}
+	time.Sleep(e2ePause)
+}
+
+// testSettingOff (m6-plan D21): with bob's setting off, an offer is left to the phones
+// (Bridged false, so mautrix-whatsapp posts its notice; no ghost membership, no ring) and
+// a call bob starts is refused: the bot's notice names the command, both declines, no dial.
+func (e *e2eEnv) testSettingOff(t *testing.T, x *e2eHub) {
+	room := e.rooms["A"]
+	e.setting(t, x, "off")
+	start := time.Now()
+	x.offer(t, "E2E-IN-OFF", room.Peer, false)
+	if x.h.Bridged("E2E-IN-OFF") {
+		t.Error("the offer was bridged")
+	}
+	if line := e.lastLine(t, "not bridged; it keeps ringing on the phones"); line["why"] != "calls are off for this account" {
+		t.Errorf("why = %v", line["why"])
+	}
+	dials := x.sess.dials.Load()
+	key, member := e.rawJoin(t, room.ID)
+	e2eWaitFor(t, "the refusal notice", 10*time.Second, func() bool {
+		return len(e.notices(t, room.ID, e.botID, start)) > 0
+	})
+	notification := e.notify(t, room.ID, member)
+	e2eWaitFor(t, "the declines", 10*time.Second, func() bool {
+		return len(e.decliners(t, room.ID, notification, start)) == 2
+	})
+	if got := e.decliners(t, room.ID, notification, start); !slices.Equal(got, []id.UserID{e.botID, room.Ghost}) {
+		t.Errorf("declines from %v, want the bot's and the ghost's", got)
+	}
+	want := `WhatsApp calls are off for you. To turn them on, send "!wa calls video".`
+	if got := e.notices(t, room.ID, e.botID, start); !slices.Equal(got, []string{want}) {
+		t.Errorf("bot notices %q, want %q", got, want)
+	}
+	if line := e.lastLine(t, "outbound trigger refused: declining for the bot and the ghost"); line["why"] != "calls_off" {
+		t.Errorf("why = %v", line["why"])
+	}
+	e.rawLeave(t, room.ID, key)
+	time.Sleep(time.Second)
+	if c := e.stateContent(t, room.ID, rtc.CallMemberType, rtc.StateKey(room.Ghost, GhostDevice, "10")); len(c) > 0 {
+		t.Error("the ghost joined a call")
+	}
+	if n := x.sess.dials.Load() - dials; n != 0 {
+		t.Errorf("dialled %d times", n)
+	}
+	if slices.ContainsFunc(e.timeline(t, room.ID, start), func(evt *event.Event) bool {
+		return evt.Type.Type == rtc.NotificationType && evt.Sender != e.human.UserID
+	}) {
+		t.Error("the ghost rang")
+	}
+	time.Sleep(e2ePause)
+}
+
+// setting sets bob's call setting with the bot command's code for the rest of the
+// scenario, and back to the default after it.
+func (e *e2eEnv) setting(t *testing.T, x *e2eHub, value string) {
+	t.Helper()
+	if got := x.h.Command(t.Context(), e.human.UserID, []string{value}); !strings.HasPrefix(got, "Your WhatsApp calls: **"+value+"**") {
+		t.Fatalf("calls %s: %q", value, got)
+	}
+	t.Cleanup(func() { x.h.Command(context.Background(), e.human.UserID, []string{"video"}) })
+}
+
+// checkIntent checks the m.call.intent of the ghost's call.member in room.
+func (e *e2eEnv) checkIntent(t *testing.T, room Room, want string) {
+	t.Helper()
+	c := e.stateContent(t, room.ID, rtc.CallMemberType, rtc.StateKey(room.Ghost, GhostDevice, "10"))
+	if c["m.call.intent"] != want {
+		t.Errorf("the ghost's call.member has m.call.intent %v, want %s", c["m.call.intent"], want)
+	}
 }
 
 func (e *e2eEnv) testOutboundAudio(t *testing.T, x *e2eHub) {
@@ -1141,7 +1251,7 @@ func (e *e2eEnv) rawJoin(t *testing.T, room id.RoomID) (string, id.EventID) {
 	}
 	key := rtc.StateKey(e.human.UserID, "E2ERAW", "10")
 	resp, err := e.human.SendStateEvent(t.Context(), room, rtc.CallMemberEventType, key,
-		rtc.MemberContent(e.human.UserID, "E2ERAW", svc, room))
+		rtc.MemberContent(e.human.UserID, "E2ERAW", svc, room, rtc.IntentAudio))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -37,7 +37,9 @@ const (
 // contact's ghost in the portal).
 type MatrixRoom interface {
 	Notice(ctx context.Context, text string) error
-	JoinCall(ctx context.Context) (MatrixCall, error)
+	// JoinCall joins the room's call as our identity; video is fixed for the call: its
+	// intent (membership and ring) and whether a camera track is published.
+	JoinCall(ctx context.Context, video VideoMode) (MatrixCall, error)
 }
 
 // MatrixCall is the room's MatrixRTC call joined by our identity.
@@ -120,7 +122,7 @@ func SendNotice(ctx context.Context, cli *mautrix.Client, room id.RoomID, text s
 // JoinCall checks the room (members, power levels and encryption may have changed
 // since the last call), finds its LiveKit service and sends our call.member with its
 // delayed leave; ConnectMedia does the rest.
-func (m *Matrix) JoinCall(ctx context.Context) (MatrixCall, error) {
+func (m *Matrix) JoinCall(ctx context.Context, video VideoMode) (MatrixCall, error) {
 	info, err := rtc.Prepare(ctx, m.cli, m.room, m.log)
 	if err != nil {
 		return nil, err
@@ -129,12 +131,13 @@ func (m *Matrix) JoinCall(ctx context.Context) (MatrixCall, error) {
 	if err != nil {
 		return nil, err
 	}
-	mem, err := rtc.Join(ctx, m.cli, m.room, info, svc, m.log)
+	mem, err := rtc.Join(ctx, m.cli, m.room, info, svc, video.intent(), m.log)
 	if err != nil {
 		return nil, fmt.Errorf("join the MatrixRTC call: %w", err)
 	}
-	m.log.Info().Str("state_key", logid.Mask(mem.StateKey())).Stringer("event_id", mem.EventID()).Msg("call.member sent")
-	c := newMatrixCall(m.cli, m.room, info, mem, m.log)
+	m.log.Info().Str("state_key", logid.Mask(mem.StateKey())).Stringer("event_id", mem.EventID()).
+		Str("intent", string(video.intent())).Msg("call.member sent")
+	c := newMatrixCall(m.cli, m.room, info, mem, video, m.log)
 	c.hc, c.svc = m.hc, svc
 	return c, nil
 }
@@ -169,13 +172,18 @@ type publisher interface {
 	PublishVideo(name string, requestKeyframe func()) (media.VideoSink, error)
 }
 
-// publish publishes the microphone and then, for every call, the camera, muted until
-// the far side's first key frame (m6-plan D15). Without the camera the call goes on
-// audio-only: video is optional (V1).
+// publish publishes the microphone and then, for every call that bridges video, the
+// camera, muted until the far side's first key frame (m6-plan D15). Without the camera the
+// call goes on audio-only: video is optional (V1).
 func (c *matrixCall) publish(ctx context.Context, room publisher) error {
 	// Detached from ctx: the pacer runs until Hangup closes the room.
 	if err := room.Publish(context.WithoutCancel(ctx), "wa-rtc-bridge", &c.tx, media.RealClock{}); err != nil {
 		return fmt.Errorf("publish our track: %w", err)
+	}
+	if c.mode == VideoNone {
+		// Not "camera track not published", which is an Error that docs/m6.md greps for.
+		c.log.Info().Msg("no camera track: this call bridges no video")
+		return nil // c.video keeps no sink: the far side's frames are dropped
 	}
 	cam, err := room.PublishVideo("wa-rtc-bridge camera", c.requestKeyframe)
 	if err != nil {
@@ -214,7 +222,8 @@ type matrixCall struct {
 	mem     membership
 	hc      *http.Client // for lk-jwt (ConnectMedia)
 	svc     string
-	lk      lkRoom // nil until ConnectMedia joined LiveKit; set before any concurrent use
+	mode    VideoMode // JoinCall's: the ring's intent (the membership's is in mem) and the camera
+	lk      lkRoom    // nil until ConnectMedia joined LiveKit; set before any concurrent use
 	log     zerolog.Logger
 	mix     *media.Mixer
 	tx      media.Switch      // what our track publishes
@@ -241,9 +250,10 @@ var (
 	_ VideoTarget = (*matrixCall)(nil)
 )
 
-func newMatrixCall(cli *mautrix.Client, room id.RoomID, info *rtc.RoomInfo, mem membership, log zerolog.Logger) *matrixCall {
+func newMatrixCall(cli *mautrix.Client, room id.RoomID, info *rtc.RoomInfo, mem membership, mode VideoMode,
+	log zerolog.Logger) *matrixCall {
 	return &matrixCall{cli: cli, room: room, self: cli.UserID, members: info.Members, service: info.Service, mem: mem,
-		log: log, mix: media.NewMixer(), done: make(chan struct{}), rings: map[lk.RemoteTrack][]participant{}}
+		mode: mode, log: log, mix: media.NewMixer(), done: make(chan struct{}), rings: map[lk.RemoteTrack][]participant{}}
 }
 
 // onAudio is lk.Options.OnAudio: a new ring in the mixer for every track start.
@@ -380,14 +390,14 @@ func (c *matrixCall) finish(reason string) {
 	c.log.Info().Str("reason", reason).Msg("matrix call ended")
 }
 
-// Ring rings the members Prepare found at JoinCall. With none it sends nothing: a ring
-// without mentions pushes nobody.
+// Ring rings the members Prepare found at JoinCall, with the call's intent (the same as
+// its membership's). With none it sends nothing: a ring without mentions pushes nobody.
 func (c *matrixCall) Ring(ctx context.Context, lifetime time.Duration) (id.EventID, error) {
 	if len(c.members) == 0 {
 		c.log.Warn().Msg("nobody else is in the room: not ringing; the call waits for a joiner until the ring timeout")
 		return "", nil
 	}
-	return rtc.Ring(ctx, c.cli, c.room, c.mem.EventID(), c.members, lifetime)
+	return rtc.Ring(ctx, c.cli, c.room, c.mem.EventID(), c.members, lifetime, c.mode.intent())
 }
 
 func (c *matrixCall) Present(ctx context.Context) (map[string]rtc.CallMember, error) {

@@ -206,7 +206,9 @@ func TestTriggerFilters(t *testing.T) {
 				}
 				return
 			}
-			e.ghostJoined(t)
+			if c := e.ghostJoined(t); c.mode != bridge.VideoBridged {
+				t.Errorf("an outgoing call joined with %v (m6-plan D13: a voice call)", c.mode)
+			}
 			e.dialled(t)
 			e.ownerLeaves(roomA)
 			e.waitCallOver(roomA)
@@ -251,6 +253,7 @@ func TestRefusal(t *testing.T) {
 			e.l.sweeping = true
 			e.h.mu.Unlock()
 		}},
+		{"calls off", noticeCallsOff("!wa").text, func(e *env) { e.kv.set(settingPrefix+string(owner), "off") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t, Config{RingRecipientWorkaround: true})
@@ -483,6 +486,9 @@ func TestPulse(t *testing.T) {
 		}
 		leg.accept()
 		waitFor(t, "the bot's join", func() bool { return len(e.hs.requests(isBotJoin)) == 1 })
+		if mode := <-e.botModes; mode != bridge.VideoNone {
+			t.Errorf("the bot's pulse joined with %v, want none", mode)
+		}
 		var markers []marker
 		waitFor(t, "the bot's leave", func() bool {
 			if len(markers) < 2 {
@@ -550,7 +556,9 @@ func TestInbound(t *testing.T) {
 			if !e.h.Bridged("CALL1") {
 				t.Fatal("not recorded as bridged")
 			}
-			e.ghostJoined(t)
+			if c := e.ghostJoined(t); c.mode != bridge.IncomingVideo(video) {
+				t.Errorf("the ghost joined with %v (m6-plan D12)", c.mode)
+			}
 			waitFor(t, "the ring", func() bool { return len(e.hs.sent(roomA, rtc.NotificationType)) == 1 })
 			e.ownerJoins(roomA)
 			waitFor(t, "the answer", func() bool { return slices.Contains(leg.calls(), "answer") })
@@ -695,7 +703,7 @@ func TestSweep(t *testing.T) {
 	e := newEnv(t, Config{})
 	ghostKey := rtc.StateKey(ghostA, GhostDevice, "10")
 	e.hs.mu.Lock()
-	e.hs.setState(roomA, rtc.CallMemberType, ghostKey, ghostA, rtc.MemberContent(ghostA, GhostDevice, "https://lk.hs", roomA))
+	e.hs.setState(roomA, rtc.CallMemberType, ghostKey, ghostA, rtc.MemberContent(ghostA, GhostDevice, "https://lk.hs", roomA, rtc.IntentAudio))
 	e.hs.setState(roomB, rtc.CallMemberType, rtc.StateKey(ghostB, GhostDevice, "10"), ghostB, map[string]any{})
 	e.hs.mu.Unlock()
 	e.kv.setMarkers(t,

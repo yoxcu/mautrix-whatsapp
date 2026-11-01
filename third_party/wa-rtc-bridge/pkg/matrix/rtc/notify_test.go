@@ -35,11 +35,13 @@ func syncEvent(t *testing.T, js string) *event.Event {
 func TestNotificationContent(t *testing.T) {
 	now := time.UnixMilli(1761650000123)
 	users := []id.UserID{"@alice:hs", "@bob:hs"}
-	got, err := json.Marshal(NotificationContent("$member1", users, 90*time.Second, now))
+	got, err := json.Marshal(NotificationContent("$member1", users, 90*time.Second, now, IntentAudio))
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertJSON(t, string(got), goldenNotification)
+	video, _ := json.Marshal(NotificationContent("$member1", users, 90*time.Second, now, IntentVideo))
+	assertJSON(t, string(video), strings.Replace(goldenNotification, `"m.call.intent":"audio"`, `"m.call.intent":"video"`, 1))
 	// ruma wants integers: a float or exponent form would break Element X's decline.
 	for _, want := range []string{`"sender_ts":1761650000123`, `"lifetime":90000`} {
 		if !strings.Contains(string(got), want) {
@@ -47,7 +49,7 @@ func TestNotificationContent(t *testing.T) {
 		}
 	}
 
-	got, _ = json.Marshal(NotificationContent("$member1", nil, 90*time.Second, now))
+	got, _ = json.Marshal(NotificationContent("$member1", nil, 90*time.Second, now, IntentAudio))
 	if !strings.Contains(string(got), `"user_ids":[]`) {
 		t.Fatalf("no users must give an empty list, not null: %s", got)
 	}
@@ -57,7 +59,7 @@ func TestRing(t *testing.T) {
 	f := newFakeHS(t)
 	f.reply("PUT /_matrix/client/v3/rooms/!room:hs/send/"+NotificationType+"/*", 200, map[string]string{"event_id": "$ring"})
 	before := time.Now().UnixMilli()
-	got, err := Ring(context.Background(), f.client(), room, "$member1", []id.UserID{"@alice:hs", "@bob:hs"}, 90*time.Second)
+	got, err := Ring(context.Background(), f.client(), room, "$member1", []id.UserID{"@alice:hs", "@bob:hs"}, 90*time.Second, IntentAudio)
 	after := time.Now().UnixMilli()
 	if err != nil || got != "$ring" {
 		t.Fatalf("got %q, %v", got, err)
@@ -79,7 +81,7 @@ func TestRing(t *testing.T) {
 	assertJSON(t, string(fixed), goldenNotification)
 
 	f.reply("PUT /_matrix/client/v3/rooms/!room:hs/send/"+NotificationType+"/*", 403, errBody("M_FORBIDDEN"))
-	if _, err := Ring(context.Background(), f.client(), room, "$member1", []id.UserID{"@alice:hs"}, time.Minute); err == nil ||
+	if _, err := Ring(context.Background(), f.client(), room, "$member1", []id.UserID{"@alice:hs"}, time.Minute, IntentAudio); err == nil ||
 		!strings.Contains(err.Error(), "M_FORBIDDEN") {
 		t.Fatalf("err = %v", err)
 	}
@@ -115,7 +117,7 @@ func TestDeclinedNotification(t *testing.T) {
 
 func TestNotifiedMember(t *testing.T) {
 	const head = `"event_id":"$n","sender":"@alice:hs","room_id":"!room:hs","origin_server_ts":1,`
-	ours, err := json.Marshal(NotificationContent("$m", []id.UserID{"@bob:hs"}, time.Minute, time.UnixMilli(1)))
+	ours, err := json.Marshal(NotificationContent("$m", []id.UserID{"@bob:hs"}, time.Minute, time.UnixMilli(1), IntentAudio))
 	if err != nil {
 		t.Fatal(err)
 	}

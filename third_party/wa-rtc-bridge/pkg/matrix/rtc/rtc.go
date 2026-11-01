@@ -41,17 +41,21 @@ const (
 	// assumes for one that declares none.
 	memberExpires = 4 * time.Hour
 
-	// callIntent is the m.call.intent of our membership and our ring (m6-plan D12): "audio"
-	// also for a WhatsApp video call, so the answerer's own camera stays off (Element Call
-	// turns it on for any other intent) while the contact's camera still shows. The ring's
-	// icon and text and Element X's audio route (earpiece) follow it too. One value for
-	// every call; D12's alternative ("video" only for WhatsApp video calls) would make it
-	// a per-call value passed to MemberContent and NotificationContent.
-	callIntent = "audio"
-
 	// featureDelayedEvents gates Join: without it the delayed leave cannot be scheduled
 	// (and a 403 on scheduling is ambiguous, see m2-verify matrix gotcha 2).
 	featureDelayedEvents = "org.matrix.msc4140"
+)
+
+// Intent is a call's m.call.intent, in our membership and our ring (m6-plan D12): Element
+// Call turns the answerer's own camera on for anything but "audio", and the ring's icon and
+// text and Element X's audio route (earpiece for "audio", speaker otherwise) follow it. It
+// never decides whether the far side's camera shows: Element Call renders a remote camera
+// with any intent.
+type Intent string
+
+const (
+	IntentAudio Intent = "audio"
+	IntentVideo Intent = "video"
 )
 
 // legacyFreeVersion matches the room versions whose state-key auth rules allow a key
@@ -68,9 +72,9 @@ func StateKey(user id.UserID, device id.DeviceID, roomVersion string) string {
 	return "_" + key
 }
 
-// MemberContent is the join content exactly as Element Call sends it for an audio call;
+// MemberContent is the join content exactly as Element Call sends it for a call of intent;
 // serviceURL must be byte-identical to the one in rtc/transports (EC compares strings).
-func MemberContent(user id.UserID, device id.DeviceID, serviceURL string, room id.RoomID) map[string]any {
+func MemberContent(user id.UserID, device id.DeviceID, serviceURL string, room id.RoomID, intent Intent) map[string]any {
 	return map[string]any{
 		"application":   "m.call",
 		"call_id":       "",
@@ -78,7 +82,7 @@ func MemberContent(user id.UserID, device id.DeviceID, serviceURL string, room i
 		"device_id":     string(device),
 		"membershipID":  fmt.Sprintf("%s:%s", user, device),
 		"expires":       memberExpires.Milliseconds(),
-		"m.call.intent": callIntent,
+		"m.call.intent": string(intent),
 		"focus_active":  map[string]any{"type": "livekit", "focus_selection": "multi_sfu"},
 		"foci_preferred": []any{map[string]any{
 			"type":                "livekit",
