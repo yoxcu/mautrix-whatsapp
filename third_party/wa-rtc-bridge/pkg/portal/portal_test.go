@@ -254,6 +254,7 @@ func TestRefusal(t *testing.T) {
 			e.h.mu.Unlock()
 		}},
 		{"calls off", noticeCallsOff("!wa").text, func(e *env) { e.kv.set(settingPrefix+string(owner), "off") }},
+		{"setting unreadable", noticeSettingUnreadable.text, func(e *env) { e.kv.err = errors.New("db down") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t, Config{RingRecipientWorkaround: true})

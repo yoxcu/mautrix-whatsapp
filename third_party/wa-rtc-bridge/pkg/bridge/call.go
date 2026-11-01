@@ -97,7 +97,8 @@ type CallOptions struct {
 	MaxDuration    time.Duration // default MaxCallDuration
 	StatsEvery     time.Duration // default 1 s
 	// Video is the call's VideoMode; the zero value bridges the far side's camera into a
-	// voice call (outgoing calls always: m6-plan D13).
+	// voice call (outgoing calls are never video calls, m6-plan D13; D21's voice gives
+	// VideoNone).
 	Video VideoMode
 	// NoStartNotice skips the start notice (in a portal the ring and the call tile are
 	// the start, m5-plan §1.5).
@@ -365,7 +366,7 @@ func (r *callState) fail(err error) { r.end(Failed, err.Error(), err) }
 // join joins the Matrix call; on failure it decides the result and reports false.
 func (r *callState) join() bool {
 	r.out.Joining = time.Now()
-	r.log.Info().Msg("joining the Matrix call")
+	r.log.Info().Stringer("video_mode", r.o.Video).Msg("joining the Matrix call")
 	call, err := r.room.JoinCall(r.ctx, r.o.Video)
 	if err != nil {
 		r.setupFailed(err)

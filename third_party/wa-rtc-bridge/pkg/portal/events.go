@@ -120,13 +120,14 @@ func (h *Hub) onCallMember(ctx context.Context, evt *event.Event) {
 		log.Debug().Msg("call membership from someone other than the login's user: not calling")
 		return
 	}
-	// ctx, not rctx: that one is cancelled (setting bounds its own read).
+	// ctx, not rctx: that one is cancelled (setting bounds its own read). A failed read
+	// goes to trigger as a refusal like the others: Element's ring is declined and the
+	// owner gets the bot's notice.
 	s, err := h.setting(ctx, room.Owner)
 	if err != nil {
 		log.Warn().Err(err).Msg("reading the call setting failed: not calling")
-		return
 	}
-	h.trigger(ctx, evt, *room, login, s)
+	h.trigger(ctx, evt, *room, login, s, err)
 }
 
 // onNotification fills in a pending decline: the ring notification from the room's

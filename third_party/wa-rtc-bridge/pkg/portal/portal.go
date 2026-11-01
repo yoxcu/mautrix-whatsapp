@@ -79,15 +79,18 @@ var (
 	noticeNotConnected = notice{"not_connected", "WhatsApp is not connected"}
 	noticeSweeping     = notice{"sweeping", "WhatsApp calls are cleaning up after a restart: try again in a few seconds"}
 	noticeCallEnded    = notice{"call_ended", "The WhatsApp call has already ended. To call back, start a new call in a few seconds"}
+	// noticeSettingUnreadable: the owner's call setting could not be read (the bridge DB),
+	// so the call is not dialled; the log has the error.
+	noticeSettingUnreadable = notice{"setting_unreadable", "Reading your WhatsApp call setting failed: try again in a few seconds"}
 )
 
 // noticeCallsOff is the bot's notice for a call started in a portal while the owner's
-// setting is off (m6-plan D21). It names the command with prefix: the bot posts it in the
-// portal, where bridgev2 takes only a prefixed message for a command, and a bare "calls
-// video" would go to the WhatsApp contact.
+// setting is off (m6-plan D21): it turns them on to the default. It names the command with
+// prefix: the bot posts it in the portal, where bridgev2 takes only a prefixed message for
+// a command, and a bare "calls video" would go to the WhatsApp contact.
 func noticeCallsOff(prefix string) notice {
-	return notice{"calls_off", fmt.Sprintf("WhatsApp calls are off for you. To turn them on, send \"%s %s video\".",
-		prefix, CommandName)}
+	return notice{"calls_off", fmt.Sprintf("WhatsApp calls are off for you. To turn them on, send \"%s %s %s\".",
+		prefix, CommandName, defaultSetting)}
 }
 
 // noticeSweepFailed is the bot's notice for a membership the sweep could not clear.

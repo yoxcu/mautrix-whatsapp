@@ -381,7 +381,7 @@ func TestVideoMode(t *testing.T) {
 
 // Each direction joins the Matrix call with the mode its options carry (m6-plan D12).
 func TestJoinCallMode(t *testing.T) {
-	o := options()
+	o, logs := logged()
 	o.RingTimeout = 50 * time.Millisecond
 	o.Video = VideoCall
 	r := newRun().start(o)
@@ -390,8 +390,11 @@ func TestJoinCallMode(t *testing.T) {
 	if got := r.room.joinedWith(); !slices.Equal(got, []VideoMode{VideoCall}) {
 		t.Errorf("inbound joined with %v", got)
 	}
+	if line := logs.line("joining the Matrix call"); line["video_mode"] != "call" {
+		t.Errorf("inbound: joining line %v, want video_mode=call", line)
+	}
 
-	o = options()
+	o, logs = logged()
 	o.Video = VideoNone
 	r = newRun().dialOut(o, nil, nil)
 	r.rang(t)
@@ -399,5 +402,8 @@ func TestJoinCallMode(t *testing.T) {
 	r.wait(t)
 	if got := r.room.joinedWith(); !slices.Equal(got, []VideoMode{VideoNone}) {
 		t.Errorf("outbound joined with %v", got)
+	}
+	if line := logs.line("joining the Matrix call"); line["video_mode"] != "none" {
+		t.Errorf("outbound: joining line %v, want video_mode=none", line)
 	}
 }

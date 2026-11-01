@@ -20,7 +20,7 @@ import (
 type offer struct {
 	callID string
 	peer   types.JID
-	video  bool // a WhatsApp video call: rings as one (m6-plan D12)
+	video  bool // a WhatsApp video call (m6-plan D12: rings as one unless the owner's setting limits it, D21)
 	at     time.Time
 	// newLeg wires the call; it runs once, before anything answers.
 	newLeg func(log zerolog.Logger) bridge.InboundLeg
@@ -62,7 +62,7 @@ func (h *Hub) offer(l *login, o offer) {
 		// Detached during the lookup: Detach removes the generation under h.mu before it
 		// waits for l.wg, so a call admitted here would escape that wait.
 		why = "the login was detached"
-	} else if s == SettingOff {
+	} else if s == settingOff {
 		// Before markBridged: Bridged stays false, so mautrix-whatsapp posts its notice.
 		why = "calls are off for this account"
 	} else if l.sweeping {
@@ -117,11 +117,12 @@ func (h *Hub) answerableUntil(out bridge.Outcome) time.Time {
 
 // trigger starts an outgoing call for a trigger membership (conditions 1-4 hold, see
 // onCallMember) with the owner's call setting s, or refuses it with the bot's notice when
-// it may be a late answer to an incoming call's ring (condition 4), s is off, the login is
-// not connected or its gate is closed. Either way it opens the room's pending decline,
-// before the next event: Element Call sends its ring notification right after the
-// membership.
-func (h *Hub) trigger(ctx context.Context, evt *event.Event, room Room, login LoginKey, s Setting) {
+// it may be a late answer to an incoming call's ring (condition 4), the setting could not
+// be read (settingErr) or is off, the login is not connected or its gate is closed. Either
+// way it opens the room's pending decline, before the next event: Element Call sends its
+// ring notification right after the membership.
+func (h *Hub) trigger(ctx context.Context, evt *event.Event, room Room, login LoginKey, s callSetting,
+	settingErr error) {
 	log := h.log.With().Str("direction", "outbound").Stringer("room_id", room.ID).Stringer("trigger", evt.ID).Logger()
 	h.mu.Lock()
 	rs := h.room(room.ID)
@@ -134,7 +135,9 @@ func (h *Hub) trigger(ctx context.Context, evt *event.Event, room Room, login Lo
 	switch {
 	case time.Now().Before(h.late[room.ID]):
 		refusal = noticeCallEnded
-	case s == SettingOff:
+	case settingErr != nil:
+		refusal = noticeSettingUnreadable
+	case s == settingOff:
 		refusal = noticeCallsOff(h.d.CommandPrefix)
 	case l == nil || !l.sess.Connected():
 		refusal = noticeNotConnected

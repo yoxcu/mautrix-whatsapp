@@ -11,32 +11,32 @@ import (
 )
 
 func TestSettingNames(t *testing.T) {
-	for _, s := range []Setting{SettingOff, SettingVoice, SettingVideo} {
-		if got, ok := ParseSetting(s.String()); !ok || got != s {
-			t.Errorf("ParseSetting(%q) = %v, %v", s, got, ok)
+	for _, s := range []callSetting{settingOff, settingVoice, settingVideo} {
+		if got, ok := parseSetting(s.String()); !ok || got != s {
+			t.Errorf("parseSetting(%q) = %v, %v", s, got, ok)
 		}
 	}
 	for _, bad := range []string{"", "Video", "on", "audio"} {
-		if _, ok := ParseSetting(bad); ok {
-			t.Errorf("ParseSetting(%q) succeeded", bad)
+		if _, ok := parseSetting(bad); ok {
+			t.Errorf("parseSetting(%q) succeeded", bad)
 		}
 	}
-	if DefaultSetting != SettingVideo {
-		t.Errorf("default %v, want video (m6-plan D21)", DefaultSetting)
+	if defaultSetting != settingVideo {
+		t.Errorf("default %v, want video (m6-plan D21)", defaultSetting)
 	}
 }
 
 // limit applies D21 only; D12's mirror is bridge.IncomingVideo's.
 func TestSettingLimit(t *testing.T) {
 	for _, tc := range []struct {
-		s        Setting
+		s        callSetting
 		in, want bridge.VideoMode
 	}{
-		{SettingVideo, bridge.VideoCall, bridge.VideoCall},
-		{SettingVideo, bridge.VideoBridged, bridge.VideoBridged},
-		{SettingVoice, bridge.VideoCall, bridge.VideoNone},
-		{SettingVoice, bridge.VideoBridged, bridge.VideoNone},
-		{SettingOff, bridge.VideoCall, bridge.VideoNone},
+		{settingVideo, bridge.VideoCall, bridge.VideoCall},
+		{settingVideo, bridge.VideoBridged, bridge.VideoBridged},
+		{settingVoice, bridge.VideoCall, bridge.VideoNone},
+		{settingVoice, bridge.VideoBridged, bridge.VideoNone},
+		{settingOff, bridge.VideoCall, bridge.VideoNone},
 	} {
 		if got := tc.s.limit(tc.in); got != tc.want {
 			t.Errorf("%v.limit(%v) = %v, want %v", tc.s, tc.in, got, tc.want)
@@ -49,10 +49,10 @@ func TestSettingLimit(t *testing.T) {
 func TestHubSetting(t *testing.T) {
 	e := newEnv(t, Config{})
 	ctx := context.Background()
-	if s, err := e.h.setting(ctx, owner); s != SettingVideo || err != nil {
+	if s, err := e.h.setting(ctx, owner); s != settingVideo || err != nil {
 		t.Errorf("no key: %v, %v", s, err)
 	}
-	for _, s := range []Setting{SettingOff, SettingVoice, SettingVideo} {
+	for _, s := range []callSetting{settingOff, settingVoice, settingVideo} {
 		if err := e.h.setSetting(ctx, owner, s); err != nil {
 			t.Fatal(err)
 		}
@@ -63,7 +63,7 @@ func TestHubSetting(t *testing.T) {
 	if got := e.kv.m[settingPrefix+string(owner)]; got != "video" {
 		t.Errorf("stored %q for video, want it stored explicitly", got)
 	}
-	if s, err := e.h.setting(ctx, carol); s != DefaultSetting || err != nil {
+	if s, err := e.h.setting(ctx, carol); s != defaultSetting || err != nil {
 		t.Errorf("another user: %v, %v (per Matrix account)", s, err)
 	}
 	e.kv.set(settingPrefix+string(owner), "loud")
@@ -90,25 +90,26 @@ func TestCommand(t *testing.T) {
 		args []string
 		want string
 	}{
-		{nil, "Your WhatsApp calls: **video**. WhatsApp calls ring in Matrix; a video call rings as a video call " +
-			"and shows the contact's camera." + change},
-		{[]string{"voice"}, "Your WhatsApp calls: **voice**, from the next call on. WhatsApp calls ring in Matrix " +
-			"as voice calls, video calls too (without the contact's camera)."},
-		{nil, "Your WhatsApp calls: **voice**. WhatsApp calls ring in Matrix as voice calls, video calls too " +
-			"(without the contact's camera)." + change},
-		{[]string{"OFF"}, "Your WhatsApp calls: **off**, from the next call on. WhatsApp calls are not bridged: " +
-			"they ring only on your phone."},
-		{nil, "Your WhatsApp calls: **off**. WhatsApp calls are not bridged: they ring only on your phone." + change},
+		{nil, "Your WhatsApp calls: **video**. Calls ring in Matrix; a video call rings as one and shows the " +
+			"contact's camera." + change},
+		{[]string{"voice"}, "Your WhatsApp calls: **voice**, from the next call on. Calls ring in Matrix as voice " +
+			"calls, video calls included (you don't see the contact's camera)."},
+		{nil, "Your WhatsApp calls: **voice**. Calls ring in Matrix as voice calls, video calls included (you don't " +
+			"see the contact's camera)." + change},
+		{[]string{"OFF"}, "Your WhatsApp calls: **off**, from the next call on. Calls are not bridged: they ring " +
+			"only on your phone, and you cannot call from Matrix."},
+		{nil, "Your WhatsApp calls: **off**. Calls are not bridged: they ring only on your phone, and you cannot " +
+			"call from Matrix." + change},
 		{[]string{"maybe"}, "Usage: `!wa calls [off/voice/video]`"},
 		{[]string{"video", "now"}, "Usage: `!wa calls [off/voice/video]`"},
-		{[]string{"Video"}, "Your WhatsApp calls: **video**, from the next call on. WhatsApp calls ring in Matrix; " +
-			"a video call rings as a video call and shows the contact's camera."},
+		{[]string{"Video"}, "Your WhatsApp calls: **video**, from the next call on. Calls ring in Matrix; a video " +
+			"call rings as one and shows the contact's camera."},
 	} {
 		if got := e.h.Command(ctx, owner, tc.args); got != tc.want {
 			t.Errorf("calls %q:\n got %q\nwant %q", tc.args, got, tc.want)
 		}
 	}
-	if s, _ := e.h.setting(ctx, owner); s != SettingVideo {
+	if s, _ := e.h.setting(ctx, owner); s != settingVideo {
 		t.Errorf("setting %v after the commands", s)
 	}
 
@@ -138,7 +139,7 @@ func TestCommand(t *testing.T) {
 	if _, ok := changes[3]["was"]; ok {
 		t.Errorf("a change over an unknown value logged was: %v", changes[3])
 	}
-	if logs := e.logs.String(); strings.Contains(logs, "WhatsApp calls ring") || strings.Contains(logs, settingPrefix) {
+	if logs := e.logs.String(); strings.Contains(logs, "Calls ring") || strings.Contains(logs, settingPrefix) {
 		t.Error("a log line holds a reply or the key (m5-plan §10)")
 	}
 	if (*Hub)(nil).Command(ctx, owner, nil) != "" {
@@ -146,10 +147,17 @@ func TestCommand(t *testing.T) {
 	}
 }
 
-// The texts other code shows: the help line's description and the portal's notice.
+// The texts other code shows, built from settingNames and defaultSetting: the help line's
+// arguments and description, the portal's notice, the unknown value's error.
 func TestSettingTexts(t *testing.T) {
+	if CommandArgs != "[off/voice/video]" {
+		t.Errorf("CommandArgs %q", CommandArgs)
+	}
 	if CommandHelp != "Show or change how your WhatsApp calls are bridged: off, voice or video (the default)." {
 		t.Errorf("CommandHelp %q", CommandHelp)
+	}
+	if want := "the stored call setting is none of off, voice or video"; errUnknownSetting.Error() != want {
+		t.Errorf("errUnknownSetting %q", errUnknownSetting)
 	}
 	if n := noticeCallsOff("!wa"); n.kind != "calls_off" ||
 		n.text != `WhatsApp calls are off for you. To turn them on, send "!wa calls video".` {
@@ -182,7 +190,7 @@ func TestInboundSetting(t *testing.T) {
 		}
 		want := tc.setting
 		if want == "" {
-			want = DefaultSetting.String()
+			want = defaultSetting.String()
 		}
 		if line := e.logs.line("incoming call: bridging it into the portal"); line["setting"] != want {
 			t.Errorf("offer line %v, want setting %s", line, want)
@@ -218,7 +226,7 @@ func TestInboundSetting(t *testing.T) {
 	}
 }
 
-// Outgoing: the setting's limit of a voice call; unreadable is not calling.
+// Outgoing: the setting's limit of a voice call (unreadable is a refusal: TestRefusal).
 func TestOutboundSetting(t *testing.T) {
 	for setting, want := range map[string]bridge.VideoMode{"": bridge.VideoBridged, "video": bridge.VideoBridged,
 		"voice": bridge.VideoNone} {
@@ -234,15 +242,6 @@ func TestOutboundSetting(t *testing.T) {
 		e.dialled(t)
 		e.ownerLeaves(roomA)
 		e.waitCallOver(roomA)
-	}
-
-	e := newEnv(t, Config{})
-	e.attach()
-	e.kv.err = errors.New("db down")
-	e.ownerJoins(roomA)
-	e.noDial(t)
-	if !e.idle(roomA) || e.logs.line("reading the call setting failed: not calling") == nil {
-		t.Error("an unreadable setting did not stop the call")
 	}
 }
 

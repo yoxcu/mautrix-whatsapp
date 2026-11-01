@@ -751,6 +751,7 @@ func (e *e2eEnv) testUpgradeVideo(t *testing.T) {
 	if !media.KeyFrame(u.Data) || !media.HasParameterSets(u.Data) {
 		t.Errorf("the first unit has NAL types %v, want SPS, PPS, IDR", media.NALTypes(u.Data))
 	}
+	e.checkIntent(t, rtc.IntentAudio) // D12: the switch keeps the voice call's intent
 	time.Sleep(3 * time.Second)
 	e.rawLeave(t, key)
 	out := c.wait(t, 15*time.Second)
@@ -789,6 +790,7 @@ func (e *e2eEnv) testOutAnswerVideo(t *testing.T) {
 	if !media.KeyFrame(u.Data) || !media.HasParameterSets(u.Data) {
 		t.Errorf("the first unit has NAL types %v, want SPS, PPS, IDR", media.NALTypes(u.Data))
 	}
+	e.checkIntent(t, rtc.IntentAudio) // D12, D13: video from the callee keeps the voice call's intent
 	time.Sleep(3 * time.Second)
 	e.checkPassThrough(t, viewer, c.wa.Source)
 	e.rawLeave(t, key)

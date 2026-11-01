@@ -43,9 +43,13 @@ const (
 	// keyframeRetry spaces the stage's repeated requests while it drops P frames waiting
 	// for a key frame (the camera's rule, D17).
 	keyframeRetry = 500 * time.Millisecond
-	// rotateStall is how long a frame may stay inside ffmpeg, or one write to its stdin
-	// may take, before the process counts as wedged (normal: ~2 ms).
+	// rotateStall is how long ffmpeg may leave a frame unanswered while it gets later
+	// ones, or one write to its stdin may take, before the process counts as wedged
+	// (normal: ~2 ms).
 	rotateStall = 2 * time.Second
+	// stallTick is how often the watchdog looks, and how long the frame that should
+	// have brought the answer may itself be unanswered (see stalled).
+	stallTick = rotateStall / 8
 	// maxChunk bounds one AVI chunk read from ffmpeg: no access unit at our sizes comes
 	// near it, so a bigger size is a broken stream.
 	maxChunk = 4 << 20
@@ -179,13 +183,13 @@ func (s *Stage) write(f media.VideoFrame) (ask bool) {
 	switch want := s.want(f.Orientation); {
 	case want == s.route:
 		s.asked = false
-		if key && want != "" && s.resized(f.AU) {
+		if key && want != "" && s.resized(au) {
 			// ffmpeg would scale the new size to the encoder's first one: restart it
 			// at this key frame instead (m6-plan §14.5).
 			s.bump()
 		}
 	case key:
-		s.switchTo(want, f)
+		s.switchTo(want, f, au)
 	case !s.asked:
 		// Until the next key frame the picture keeps its old turn instead of breaking.
 		s.asked, s.lastRequest, ask = true, now, true
@@ -234,14 +238,16 @@ func (s *Stage) want(orientation int) string {
 	return filters[orientation]
 }
 
-// switchTo changes the route at key frame f. A rotation is logged when its process
-// starts (the worker), so a restart logs too.
-func (s *Stage) switchTo(route string, f media.VideoFrame) {
+// switchTo changes the route at key frame f, au being f's unit with the input's SPS/PPS.
+// A rotation is logged when its process starts (the worker), so a restart logs too.
+func (s *Stage) switchTo(route string, f media.VideoFrame, au []byte) {
 	s.route, s.asked, s.needKey = route, false, false
 	s.bump()
 	s.size = [2]int{}
 	if route != "" {
-		s.resized(f.AU) // records the size the rotation starts with
+		// au, not f.AU: an IDR that answers our request may come without an SPS, and
+		// the size ffmpeg starts with is that of the sets it gets (m6-plan §14.5).
+		s.resized(au) // records the size the rotation starts with
 		return
 	}
 	s.repair = true // this key frame
@@ -249,7 +255,8 @@ func (s *Stage) switchTo(route string, f media.VideoFrame) {
 }
 
 // resized records the size of key frame au's SPS and reports whether it differs from
-// the current rotation's (false while that is unknown, or au has no SPS).
+// the current rotation's (false while that is unknown, or au has no SPS). au is the
+// repaired unit, so a bare IDR has the input's last SPS.
 func (s *Stage) resized(au []byte) bool {
 	w, h, ok := media.VideoSize(au)
 	if !ok {
@@ -306,7 +313,7 @@ func (s *Stage) Close() {
 // write blocks only the worker, and then the queue fills and WriteVideo drops.
 func (s *Stage) work() {
 	defer s.wg.Done()
-	tick := time.NewTicker(rotateStall / 8)
+	tick := time.NewTicker(stallTick)
 	defer tick.Stop()
 	var p *process
 	var buf []byte
@@ -321,7 +328,7 @@ func (s *Stage) work() {
 			return
 		case <-tick.C:
 			if p != nil && s.stalled(p, time.Now()) {
-				s.fail(p, fmt.Errorf("no frame came out of ffmpeg for %s", rotateStall))
+				s.fail(p, fmt.Errorf("ffmpeg answered no frame for %s while frames kept coming", rotateStall))
 			}
 		case it := <-s.queue:
 			if p == nil || p.gen != it.gen {
@@ -430,13 +437,27 @@ func (s *Stage) sent(p *process, f media.VideoFrame) bool {
 	return true
 }
 
-// stalled reports whether p, still current, holds a frame longer than rotateStall: a
-// live but wedged ffmpeg, which would otherwise fill the queue and drop every frame for
-// the rest of the call without a log line.
+// stalled reports whether p, still current, is a live but wedged ffmpeg, which would
+// otherwise fill the queue and drop every frame for the rest of the call without a log
+// line: its oldest unanswered frame has a later one, written more than rotateStall after
+// it, unanswered for a stallTick too (a healthy ffmpeg answers in ~2 ms). Measured
+// between writes, not from the oldest write alone: a frame the decoder drops gets its
+// empty chunk only when the AVI muxer sees the next frame's time, so the last frames
+// before a pause in the video (the camera off, a stall) stay inside ffmpeg for the whole
+// pause, and so does a wedge that begins in it until the video resumes; the write
+// deadline covers an ffmpeg that stops reading.
 func (s *Stage) stalled(p *process, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return p == s.proc && len(p.fifo) > 0 && now.Sub(p.fifo[0].sent) > rotateStall
+	if p != s.proc || len(p.fifo) == 0 {
+		return false
+	}
+	for _, f := range p.fifo[1:] { // oldest first: the first such frame is the one to time
+		if f.sent.Sub(p.fifo[0].sent) > rotateStall {
+			return now.Sub(f.sent) > stallTick
+		}
+	}
+	return false
 }
 
 // read is p's reader: each AVI chunk is the output of p's oldest pending frame. It then
