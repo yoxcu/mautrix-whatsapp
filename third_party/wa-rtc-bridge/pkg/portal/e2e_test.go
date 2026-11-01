@@ -288,11 +288,12 @@ func (x *e2eHub) idle(t *testing.T, room id.RoomID, timeout time.Duration) {
 	})
 }
 
-// offer offers an incoming call on x's login and returns its leg.
-func (x *e2eHub) offer(t *testing.T, callID string, peer types.JID) *e2eLeg {
+// offer offers an incoming call (a video call if video) on x's login and returns its
+// leg.
+func (x *e2eHub) offer(t *testing.T, callID string, peer types.JID, video bool) *e2eLeg {
 	leg := newE2ELeg(x.sess.clip)
 	t.Cleanup(leg.close)
-	x.h.offer(x.l, offer{callID: callID, peer: peer, at: time.Now(),
+	x.h.offer(x.l, offer{callID: callID, peer: peer, video: video, at: time.Now(),
 		newLeg: func(zerolog.Logger) bridge.InboundLeg { return leg }})
 	return leg
 }
@@ -301,7 +302,7 @@ func (e *e2eEnv) testInboundAudio(t *testing.T, x *e2eHub) {
 	room := e.rooms["A"]
 	memberBefore := e.stateEventID(t, room.ID, event.StateMember.Type, string(room.Ghost))
 	start := time.Now()
-	leg := x.offer(t, "E2E-IN-1", room.Peer)
+	leg := x.offer(t, "E2E-IN-1", room.Peer, false)
 	if !x.h.Bridged("E2E-IN-1") {
 		t.Fatal("offer not recorded as bridged")
 	}
@@ -328,7 +329,7 @@ func (e *e2eEnv) testInboundAudio(t *testing.T, x *e2eHub) {
 func (e *e2eEnv) testInboundDecline(t *testing.T, x *e2eHub) {
 	room := e.rooms["A"]
 	start := time.Now()
-	leg := x.offer(t, "E2E-IN-2", room.Peer)
+	leg := x.offer(t, "E2E-IN-2", room.Peer, false)
 	ring := e.waitRing(t, start)
 	e.decline(t, room.ID, ring.ID)
 	x.idle(t, room.ID, 15*time.Second)
@@ -346,7 +347,7 @@ func (e *e2eEnv) testUnmigrated(t *testing.T, x *e2eHub) {
 		t.Fatalf("portal C's call.member level is %d before the call, want state_default 50", l)
 	}
 	start := time.Now()
-	leg := x.offer(t, "E2E-IN-3", room.Peer)
+	leg := x.offer(t, "E2E-IN-3", room.Peer, false)
 	e.waitRing(t, start)
 	leg.end("hung up by the peer")
 	x.idle(t, room.ID, 15*time.Second)
@@ -372,7 +373,7 @@ func (e *e2eEnv) testInboundRingTimeout(t *testing.T, x *e2eHub) {
 	x.h.t.ring = 5 * time.Second // read by the call's goroutine, started after this
 	defer func() { x.h.t.ring = bridge.MaxRingTimeout }()
 	start := time.Now()
-	leg := x.offer(t, "E2E-IN-TIMEOUT", room.Peer)
+	leg := x.offer(t, "E2E-IN-TIMEOUT", room.Peer, false)
 	ring := e.waitRing(t, start)
 	if lt, _ := ring.Content["lifetime"].(float64); lt != 5000 {
 		t.Errorf("ring lifetime %v ms, want the 5 s ring timeout", ring.Content["lifetime"])
@@ -394,7 +395,7 @@ func (e *e2eEnv) testInboundRingTimeout(t *testing.T, x *e2eHub) {
 func (e *e2eEnv) testInboundCallerGone(t *testing.T, x *e2eHub) {
 	room := e.rooms["A"]
 	start := time.Now()
-	leg := x.offer(t, "E2E-IN-GONE", room.Peer)
+	leg := x.offer(t, "E2E-IN-GONE", room.Peer, false)
 	e.waitRing(t, start)
 	leg.end("terminated by the caller")
 	x.idle(t, room.ID, 15*time.Second)
@@ -411,7 +412,7 @@ func (e *e2eEnv) testInboundCallerGone(t *testing.T, x *e2eHub) {
 func (e *e2eEnv) testInboundEveryoneLeft(t *testing.T, x *e2eHub) {
 	room := e.rooms["A"]
 	start := time.Now()
-	leg := x.offer(t, "E2E-IN-LEFT", room.Peer)
+	leg := x.offer(t, "E2E-IN-LEFT", room.Peer, false)
 	e.waitRing(t, start)
 	key, _ := e.rawJoin(t, room.ID)
 	e2eWaitFor(t, "the answer", 10*time.Second, func() bool { return slices.Contains(leg.calls(), "answer") })
@@ -431,7 +432,7 @@ func (e *e2eEnv) testInboundEveryoneLeft(t *testing.T, x *e2eHub) {
 func (e *e2eEnv) testInboundCallerGoneAfterAnswer(t *testing.T, x *e2eHub) {
 	room := e.rooms["A"]
 	start := time.Now()
-	leg := x.offer(t, "E2E-IN-HUNGUP", room.Peer)
+	leg := x.offer(t, "E2E-IN-HUNGUP", room.Peer, false)
 	e.waitRing(t, start)
 	e.rawJoin(t, room.ID)
 	e2eWaitFor(t, "the answer", 10*time.Second, func() bool { return slices.Contains(leg.calls(), "answer") })
@@ -456,7 +457,7 @@ func (e *e2eEnv) testLateAnswerThenPresent(t *testing.T, x *e2eHub) {
 	room := e.rooms["A"]
 	start := time.Now()
 	dials := x.sess.dials.Load()
-	leg := x.offer(t, "E2E-IN-LATE", room.Peer)
+	leg := x.offer(t, "E2E-IN-LATE", room.Peer, false)
 	e.waitRing(t, start)
 	leg.end("terminated by the caller")
 	x.idle(t, room.ID, 15*time.Second)
@@ -472,7 +473,7 @@ func (e *e2eEnv) testLateAnswerThenPresent(t *testing.T, x *e2eHub) {
 	}
 
 	second := time.Now()
-	leg2 := x.offer(t, "E2E-IN-PRESENT", room.Peer)
+	leg2 := x.offer(t, "E2E-IN-PRESENT", room.Peer, false)
 	e2eWaitFor(t, "the answer", 15*time.Second, func() bool { return slices.Contains(leg2.calls(), "answer") })
 	e.rawLeave(t, room.ID, key)
 	x.idle(t, room.ID, 15*time.Second)
@@ -500,7 +501,7 @@ func (e *e2eEnv) testLateAnswerThenPresent(t *testing.T, x *e2eHub) {
 func (e *e2eEnv) testInboundInterrupted(t *testing.T, x *e2eHub) {
 	room := e.rooms["A"]
 	start := time.Now()
-	leg := x.offer(t, "E2E-IN-DETACH", room.Peer)
+	leg := x.offer(t, "E2E-IN-DETACH", room.Peer, false)
 	e.waitRing(t, start)
 	detached := strings.Count(e.logs.String(), "calls detached")
 	x.h.Detach(x.l.key)
@@ -534,7 +535,7 @@ func (e *e2eEnv) testInboundSuperseded(t *testing.T, x *e2eHub) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	leg := x.offer(t, "E2E-IN-SUPERSEDED", room.Peer)
+	leg := x.offer(t, "E2E-IN-SUPERSEDED", room.Peer, false)
 	e.waitRing(t, start)
 	lkt := e.lkTestAs(t, dir, 5*time.Second, "-session", session)
 	var notices []string
@@ -567,11 +568,14 @@ func (e *e2eEnv) testInboundSuperseded(t *testing.T, x *e2eHub) {
 func (e *e2eEnv) testInboundVideo(t *testing.T, x *e2eHub) {
 	room := e.rooms["A"]
 	start := time.Now()
-	leg := x.offer(t, "E2E-IN-VIDEO", room.Peer)
+	leg := x.offer(t, "E2E-IN-VIDEO", room.Peer, true)
 	e.waitRing(t, start)
 	key, _ := e.rawJoin(t, room.ID)
 	viewer := e.subscribe(t, room.ID, "E2EVIEWER")
 	e2eWaitFor(t, "the answer", 10*time.Second, func() bool { return slices.Contains(leg.calls(), "answer") })
+	if line := e.lastLine(t, "incoming call: bridging it into the portal"); line["video"] != true {
+		t.Errorf("the offer's log line has video %v, want true", line["video"])
+	}
 	started := time.Now()
 	leg.Start(false) // a video call: the picture from the answer on
 	e2evideo.Wait(t, "the ghost's camera at the viewer", 3*time.Second, func() bool { return len(viewer.Units()) > 0 })
@@ -584,13 +588,13 @@ func (e *e2eEnv) testInboundVideo(t *testing.T, x *e2eHub) {
 		t.Errorf("camera codec %s %q, want H.264 packetization-mode=1 profile-level-id=42e01f", codec.MimeType, codec.SDPFmtpLine)
 	}
 	u := viewer.Units()[0]
-	if !media.KeyFrame(u.Data) || !e2evideo.HasParameterSets(u.Data) {
+	if !media.KeyFrame(u.Data) || !media.HasParameterSets(u.Data) {
 		t.Errorf("the first unit has NAL types %v, want SPS, PPS, IDR", media.NALTypes(u.Data))
 	}
 	time.Sleep(3 * time.Second)
 	units := viewer.Units()
 	for i, u := range units {
-		if leg.WrittenAt(u.Data, u.At).IsZero() {
+		if _, ok := leg.WriteOf(u.Data, u.At); !ok {
 			t.Fatalf("access unit %d (%d bytes) is none the fake leg wrote", i, len(u.Data))
 		}
 	}
@@ -810,7 +814,7 @@ func (e *e2eEnv) testKillRestart(t *testing.T, x *e2eHub) {
 		return cli
 	}, dead, deadKV{killed: &killed, kv: e.kv})
 	start := time.Now()
-	leg := h1.offer(t, "E2E-IN-KILL", room.Peer)
+	leg := h1.offer(t, "E2E-IN-KILL", room.Peer, false)
 	e.waitRing(t, start)
 	if c := e.stateContent(t, room.ID, rtc.CallMemberType, rtc.StateKey(room.Ghost, GhostDevice, "10")); len(c) == 0 {
 		t.Fatal("the ghost is not in the call")

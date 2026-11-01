@@ -17,6 +17,9 @@ const (
 	nalAUD   = 9 // access unit delimiter
 )
 
+// VideoClockRate is H.264's RTP clock (RFC 6184): VideoFrame.RTPTime counts in it.
+const VideoClockRate = 90000
+
 var startCode = []byte{0, 0, 1}
 
 // nalUnits returns the NAL units of an Annex-B stream, without their start codes and
@@ -62,6 +65,13 @@ func NALTypes(au []byte) []byte {
 // KeyFrame reports whether an Annex-B access unit contains an IDR slice: a decoder can
 // start there (given the SPS and PPS, see ParameterSets).
 func KeyFrame(au []byte) bool { return bytes.IndexByte(NALTypes(au), nalIDR) >= 0 }
+
+// HasParameterSets reports whether an Annex-B access unit carries both an SPS and a PPS.
+func HasParameterSets(au []byte) bool { return hasParameterSets(NALTypes(au)) }
+
+func hasParameterSets(types []byte) bool {
+	return bytes.IndexByte(types, nalSPS) >= 0 && bytes.IndexByte(types, nalPPS) >= 0
+}
 
 // SplitAccessUnits cuts a raw Annex-B H.264 stream (an encoder's output, ffmpeg -f h264)
 // into access units, each with 4-byte start codes. A new one starts at an AUD, SEI, SPS or
@@ -111,18 +121,16 @@ type ParameterSets struct {
 // never written.
 func (p *ParameterSets) Repair(au []byte) (out []byte, inserted bool) {
 	nals := nalUnits(au)
-	var hasSPS, hasPPS, key bool
-	for _, n := range nals {
-		switch nalType(n) {
+	types := make([]byte, len(nals))
+	for i, n := range nals {
+		switch types[i] = nalType(n); types[i] {
 		case nalSPS:
-			hasSPS, p.sps = true, bytes.Clone(n)
+			p.sps = bytes.Clone(n)
 		case nalPPS:
-			hasPPS, p.pps = true, bytes.Clone(n)
-		case nalIDR:
-			key = true
+			p.pps = bytes.Clone(n)
 		}
 	}
-	if !key || (hasSPS && hasPPS) || p.sps == nil || p.pps == nil {
+	if bytes.IndexByte(types, nalIDR) < 0 || hasParameterSets(types) || p.sps == nil || p.pps == nil {
 		return au, false
 	}
 	// The ones au has were just recorded, so inserting both never puts an older SPS or

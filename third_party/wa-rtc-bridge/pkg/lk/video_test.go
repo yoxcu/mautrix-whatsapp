@@ -261,11 +261,15 @@ func TestCameraNeedKey(t *testing.T) {
 		t.Fatalf("idle: %+v", st)
 	}
 	f.pause(3 * time.Second)
+	written := len(f.written())
 	for _, au := range clip[1:6] { // 333 ms
 		f.send(au)
 	}
 	if n := f.requests(); n != 1 {
 		t.Fatalf("P frames after an idle mute: %d requests, want 1", n)
+	}
+	if st := f.stats(); !st.Muted || len(f.written()) != written { // only a written key frame unmutes (D17)
+		t.Fatalf("P frames after an idle mute: muted %v, %d written", st.Muted, len(f.written())-written)
 	}
 	f.send(clip[60])
 	if st := f.stats(); st.Muted || !strings.Contains(f.log.String(), `"why":"idle"`) {
@@ -497,9 +501,10 @@ func TestPublishVideo(t *testing.T) {
 		t.Fatal("microphone subscription not counted")
 	}
 
-	// Close does not wait for a frame the writer is on (a slow write), and every
-	// later write and publication is ignored without a keyframe request.
-	w := &fakeWriter{delay: 50 * time.Millisecond}
+	// Close waits for at most the frame being written (a slow write) and drops the
+	// queue; every later write and publication is ignored without a keyframe request.
+	const delay = 80 * time.Millisecond
+	w := &fakeWriter{delay: delay}
 	cam := r.camera
 	cam.w = w
 	cam.onBind()
@@ -507,10 +512,16 @@ func TestPublishVideo(t *testing.T) {
 	sink.WriteVideo(media.VideoFrame{AU: clip[0], RTPTime: 1, At: time.Now()})
 	waitFor(t, func() bool { return len(w.samples()) > 0 })
 	start := time.Now()
-	sink.WriteVideo(media.VideoFrame{AU: clip[1], RTPTime: 6001, At: time.Now()})
+	for i := 1; i <= 4; i++ { // one being written, three queued behind it
+		sink.WriteVideo(media.VideoFrame{AU: clip[i], RTPTime: uint32(1 + 6000*i), At: time.Now()})
+	}
+	time.Sleep(10 * time.Millisecond) // the writer is on clip[1]
 	r.Close()
-	if d := time.Since(start); d > 100*time.Millisecond {
-		t.Errorf("Close took %v", d)
+	if d := time.Since(start); d > 2*delay {
+		t.Errorf("Close took %v with a %v write in flight", d, delay)
+	}
+	if n := len(w.samples()); n != 2 {
+		t.Errorf("%d frames written, want 2 (the first, and the one in flight at Close)", n)
 	}
 	reqs.Store(0)
 	queued := len(cam.frames)

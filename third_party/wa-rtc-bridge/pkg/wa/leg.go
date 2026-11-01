@@ -45,12 +45,11 @@ type Leg struct {
 	reason      string
 
 	// Video (video.go).
-	video      media.VideoSwitch // the peer's frames, to SendVideoTo's sink
-	offerVideo bool              // a video call from the start (IsVideo when wired)
-	stanzas    stanzaQueue       // our video stanzas, sent in order (D18)
-	vmu        sync.Mutex
-	camera     Camera
-	vrx        media.VideoRxStats // since the previous VideoStats
+	video   media.VideoSwitch // the peer's frames, to SendVideoTo's sink
+	stanzas stanzaQueue       // our video stanzas, sent in order (D18)
+	vmu     sync.Mutex
+	camera  Camera
+	vrx     media.VideoRxStats // since the previous VideoStats; VideoCall is IsVideo when wired
 }
 
 // control is what the Leg does to a wired *meowcaller.Call (an interface so the
@@ -95,19 +94,20 @@ func NewLeg(call *meowcaller.Call, rx RingConfig, log zerolog.Logger) *Leg {
 
 func newLeg(call control, rx RingConfig, log zerolog.Logger) *Leg {
 	l := &Leg{
-		call:       call,
-		log:        log,
-		rx:         rx.new(),
-		ready:      make(chan struct{}),
-		accepted:   make(chan struct{}),
-		done:       make(chan struct{}),
-		offerVideo: call.IsVideo(),
-		camera:     DefaultCamera,
-		vrx:        media.VideoRxStats{RTPOrientation: -1, StanzaOrientation: -1, LastRaw: -1, Orientation: -1},
+		call:     call,
+		log:      log,
+		rx:       rx.new(),
+		ready:    make(chan struct{}),
+		accepted: make(chan struct{}),
+		done:     make(chan struct{}),
+		camera:   DefaultCamera,
+		// IsVideo is "either direction has video now": read once, here, so a later
+		// switch cannot make a voice call look like a video call.
+		vrx: media.VideoRxStats{VideoCall: call.IsVideo(), RTPOrientation: -1, StanzaOrientation: -1, LastRaw: -1,
+			Orientation: -1},
 	}
 	l.src = &sourceAdapter{src: &l.tx}
-	l.stanzas.wake = make(chan struct{}, 1)
-	go l.stanzas.run(l.done)
+	l.stanzas.done = l.done
 	return l
 }
 
@@ -117,7 +117,10 @@ func (l *Leg) mediaReady(now time.Time) {
 	l.once.Do(func() {
 		l.log.Info().Msg("whatsapp media flowing (first inbound packet decoded)")
 		close(l.ready)
-		if l.offerVideo {
+		l.vmu.Lock()
+		video := l.vrx.VideoCall
+		l.vmu.Unlock()
+		if video {
 			l.videoOn(now, false)
 		}
 	})

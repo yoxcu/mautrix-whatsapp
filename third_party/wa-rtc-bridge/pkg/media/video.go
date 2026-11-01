@@ -66,7 +66,7 @@ func (s *VideoSwitch) SetVideoActive(on bool) {
 }
 
 // VideoRxStats are a video source's counters since the previous take; the times, the
-// raw last values and Upgrades are kept across takes.
+// last values, VideoCall and Upgrades are kept across takes (Kept).
 type VideoRxStats struct {
 	Frames, Bytes, KeyFrames int
 	MaxGap                   time.Duration // longest pause between two frames, ending in this interval
@@ -74,6 +74,7 @@ type VideoRxStats struct {
 	// VideoOn is when the peer's video could start: the media start of a video call,
 	// or the first accepted switch to video. The verdict's start check counts from it.
 	VideoOn           time.Time
+	VideoCall         bool // a video call from its offer; else VideoOn, if set, is the first accepted switch
 	Upgrades          int  // accepted switches to video
 	Orientation       int  // the last frame's VideoFrame.Orientation (the leg's best value), -1 no frame yet
 	RTPOrientation    int  // the last per-packet value, -1 none seen (raw, for the verdict)
@@ -82,4 +83,12 @@ type VideoRxStats struct {
 	LastRaw           int  // the last stanza's raw state, -1 none yet
 	CameraOff         bool // a camera-off stanza (raw 0 or 6) came in this interval
 	KeyframeRequests  int  // RequestKeyframe calls passed on to the far side
+}
+
+// Kept is what a source's next take starts from: the fields kept across takes, with
+// every counter zero.
+func (s VideoRxStats) Kept() VideoRxStats {
+	return VideoRxStats{First: s.First, FirstKey: s.FirstKey, Last: s.Last, VideoOn: s.VideoOn, VideoCall: s.VideoCall,
+		Upgrades: s.Upgrades, Orientation: s.Orientation, RTPOrientation: s.RTPOrientation,
+		StanzaOrientation: s.StanzaOrientation, LastRaw: s.LastRaw}
 }

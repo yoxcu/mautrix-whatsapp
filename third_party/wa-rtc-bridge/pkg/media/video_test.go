@@ -3,6 +3,7 @@ package media
 import (
 	"sync"
 	"testing"
+	"time"
 )
 
 // videoRecorder is a VideoSink that keeps what it was given.
@@ -56,5 +57,18 @@ func TestVideoSwitchConcurrentSet(t *testing.T) {
 	s.WriteVideo(VideoFrame{})
 	if len(old.frames) != 0 {
 		t.Error("replaced sink was written")
+	}
+}
+
+// Kept keeps the times, the last values, VideoCall and Upgrades, and zeroes the counters.
+func TestVideoRxStatsKept(t *testing.T) {
+	at := time.Unix(1000, 0)
+	s := VideoRxStats{Frames: 3, Bytes: 9, KeyFrames: 1, MaxGap: time.Second, First: at, FirstKey: at.Add(1),
+		Last: at.Add(2), VideoOn: at.Add(3), VideoCall: true, Upgrades: 2, Orientation: 1, RTPOrientation: 1,
+		StanzaOrientation: 3, States: 4, LastRaw: 6, CameraOff: true, KeyframeRequests: 5}
+	want := VideoRxStats{First: at, FirstKey: at.Add(1), Last: at.Add(2), VideoOn: at.Add(3), VideoCall: true,
+		Upgrades: 2, Orientation: 1, RTPOrientation: 1, StanzaOrientation: 3, LastRaw: 6}
+	if got := s.Kept(); got != want {
+		t.Errorf("Kept() = %+v, want %+v", got, want)
 	}
 }

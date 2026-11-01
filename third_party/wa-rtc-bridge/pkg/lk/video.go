@@ -56,19 +56,19 @@ const (
 	// sampleDuration is every sample's Duration: only a floor, since PacketTimestamp
 	// sets the delta (Duration alone drifts, 0 freezes the SDK's clock; m6-plan D16).
 	sampleDuration = time.Millisecond
-	videoClockRate = 90000
 )
 
 // minTicks is the SDK's own floor for one sample, computed the way it does
 // (lksdk localtrack.go WriteSample): the writer applies it itself, so its counter stays
 // equal to the SDK's.
-var minTicks = uint32(sampleDuration.Seconds() * videoClockRate)
+var minTicks = uint32(sampleDuration.Seconds() * media.VideoClockRate)
 
 // VideoStats are the camera track's counters since the previous Take; Published, Bound
-// and Subscribed are cumulative, Muted is the current state.
+// and Subscribed are cumulative, Muted is the current state. Every frame the sink was
+// given is either written (Frames) or dropped (Dropped).
 type VideoStats struct {
 	Published, Bound bool
-	Frames, Bytes    int // written to the bound track
+	Frames           int // written to the bound track
 	// DroppedKey frames came while the writer waited for a key frame: before the bind,
 	// after it, after an overflow, an idle mute or a cleared camera-off.
 	DroppedKey       int
@@ -81,6 +81,10 @@ type VideoStats struct {
 	Muted            bool
 	Subscribed       bool // someone subscribed to the camera track
 }
+
+// Dropped is every frame the sink was given and did not write: the one definition of
+// "dropped" for the logs and the verdict.
+func (s VideoStats) Dropped() int { return s.DroppedKey + s.DroppedOverflow + s.DroppedOff + s.Errors }
 
 // cameraPublication is the part of *lksdk.LocalTrackPublication the writer uses.
 type cameraPublication interface {
@@ -292,7 +296,8 @@ func (c *camera) take() VideoStats {
 }
 
 // run is the writer, until ctx ends (Close). It never calls PublishTrack, so Close
-// waits for nothing that waits on the SFU.
+// waits for nothing that waits on the SFU: at most for the frame being written, since
+// the queue is dropped once ctx ends (select picks among ready cases at random).
 func (c *camera) run(ctx context.Context) {
 	defer close(c.done)
 	t := c.clk.NewTicker(cameraTick)
@@ -303,6 +308,9 @@ func (c *camera) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case f := <-c.frames:
+			if ctx.Err() != nil {
+				return
+			}
 			c.frame(f, c.clk.Now())
 		case <-c.wake:
 			c.apply(c.clk.Now())
@@ -419,7 +427,6 @@ func (c *camera) write(f media.VideoFrame, now time.Time) {
 		return
 	}
 	c.st.Frames++
-	c.st.Bytes += len(au)
 	if inserted {
 		c.st.SPSInserted++
 	}
@@ -450,13 +457,15 @@ func (c *camera) rtpTime(f media.VideoFrame) uint32 {
 	return c.ts
 }
 
-func ticksDuration(t uint32) time.Duration { return time.Duration(t) * time.Second / videoClockRate }
+func ticksDuration(t uint32) time.Duration {
+	return time.Duration(t) * time.Second / media.VideoClockRate
+}
 
 func durationTicks(d time.Duration) uint32 {
 	if d <= 0 {
 		return 0
 	}
-	return uint32((d*videoClockRate + time.Second/2) / time.Second)
+	return uint32((d*media.VideoClockRate + time.Second/2) / time.Second)
 }
 
 func (c *camera) enterNeedKey(now time.Time) {

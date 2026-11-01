@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -171,6 +172,25 @@ func TestLegPeerCameraState(t *testing.T) {
 	}
 }
 
+// A stanza without device_orientation (meowcaller reports -1) keeps the last real
+// value: a camera-off stanza must not turn an upright phone's 1 into 0, "no turn".
+func TestLegStanzaOrientationKept(t *testing.T) {
+	l, _ := newFakeLeg()
+	sink := &videoSink{}
+	l.SendVideoTo(sink)
+	aus := mainClip(t)
+	l.videoState(meowcaller.VideoState{Active: true, Orientation: 1, Raw: 1})
+	l.videoState(meowcaller.VideoState{Orientation: -1, Raw: 0})
+	l.videoState(meowcaller.VideoState{Active: true, Orientation: -1, Raw: 1})
+	l.videoFrame(time.Now(), meowcaller.ParticipantVideoFrame{AccessUnit: aus[0], Orientation: -1})
+	if s := l.VideoStats(); s.StanzaOrientation != 1 || s.Orientation != 1 {
+		t.Errorf("stanza orientation %d, best %d, want 1 and 1", s.StanzaOrientation, s.Orientation)
+	}
+	if o := sink.frames[0].Orientation; o != 1 {
+		t.Errorf("frame orientation %d, want 1", o)
+	}
+}
+
 // waitCalls waits until f has recorded n calls and returns them.
 func waitCalls(t *testing.T, f *fakeCall, n int) []string {
 	t.Helper()
@@ -212,8 +232,12 @@ func TestLegCamera(t *testing.T) {
 				t.Errorf("%s, video call %v: %v, want %v", c.mode, video, got, want)
 			}
 			s := l.VideoStats()
-			if s.Upgrades != 1 || s.VideoOn.IsZero() || (video && !s.VideoOn.Equal(ready)) {
-				t.Errorf("%s, video call %v: upgrades %d, video on %v", c.mode, video, s.Upgrades, s.VideoOn)
+			if s.Upgrades != 1 || s.VideoOn.IsZero() || (video && !s.VideoOn.Equal(ready)) || s.VideoCall != video {
+				t.Errorf("%s, video call %v: upgrades %d, video on %v, VideoCall %v", c.mode, video, s.Upgrades,
+					s.VideoOn, s.VideoCall)
+			}
+			if s := l.VideoStats(); s.VideoCall != video {
+				t.Errorf("%s, video call %v: VideoCall not kept", c.mode, video)
 			}
 			l.finish("test over")
 		}
@@ -249,6 +273,30 @@ func TestLegStanzasStopAtEnd(t *testing.T) {
 	if got := f.got(); len(got) != 0 {
 		t.Errorf("sent after the end: %v", got)
 	}
+}
+
+// The stanza queue runs a goroutine only while it has stanzas to send: a Leg whose call
+// never ends (an unanswered call the bridge left, D7, whose terminate never comes) must
+// not be kept alive by an idle goroutine.
+func TestLegStanzaQueueIdle(t *testing.T) {
+	before := runtime.NumGoroutine()
+	legs := make([]*Leg, 50)
+	for i := range legs {
+		legs[i], _ = newFakeLeg()
+	}
+	if n := runtime.NumGoroutine() - before; n > 5 {
+		t.Errorf("%d goroutines for %d idle legs", n, len(legs))
+	}
+	l, f := newFakeLeg()
+	l.videoState(meowcaller.VideoState{Upgrade: true, Raw: 11})
+	waitCalls(t, f, 2) // accept video, our camera off
+	for deadline := time.Now().Add(time.Second); l.stanzas.busy(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the stanza goroutine is still running with nothing to send")
+		}
+	}
+	l.videoState(meowcaller.VideoState{Upgrade: true, Raw: 11}) // a new one starts
+	waitCalls(t, f, 4)
 }
 
 func TestLegRequestKeyframe(t *testing.T) {

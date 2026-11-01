@@ -37,7 +37,7 @@ const (
 	// FPS and RTPStep are the clip's pace as WhatsApp sends it: 15 frames a second, 6000
 	// ticks of the 90 kHz clock apart.
 	FPS     = 15
-	RTPStep = 90000 / FPS
+	RTPStep = media.VideoClockRate / FPS
 	// clipPath is pkg/media's Main clip as seen from a sibling package's directory (go
 	// test runs in the package's own directory).
 	clipPath = "../media/testdata/wa-main-320x212.h264"
@@ -58,19 +58,13 @@ func MainClip(t testing.TB) [][]byte {
 	return aus
 }
 
-// HasParameterSets reports whether au starts with an SPS and a PPS, as the clip's key
-// frames do (what a subscriber needs to start decoding there).
-func HasParameterSets(au []byte) bool {
-	nals := media.NALTypes(au)
-	return len(nals) >= 2 && nals[0] == 7 && nals[1] == 8
-}
-
 // Write is one access unit Source wrote.
 type Write struct {
-	Index int    // the clip's access unit
-	RTP   uint32 // its RTP time
-	At    time.Time
-	Key   bool
+	Index  int    // the clip's access unit
+	RTP    uint32 // its RTP time
+	At     time.Time
+	Key    bool
+	Answer bool // the IDR that answered a keyframe request (not the clip's periodic one)
 }
 
 // Source is the fake far side's camera: a bridge.VideoSource (embed it in a fake leg).
@@ -93,12 +87,13 @@ type Source struct {
 	rtp      uint32 // the next frame's RTP time
 	writes   []Write
 	requests []time.Time
-	st       media.VideoRxStats // since the previous VideoStats; times, Upgrades kept
+	deaf     time.Time          // requests before it are counted and forgotten (ResumeP's hold)
+	st       media.VideoRxStats // since the previous VideoStats (media.VideoRxStats.Kept)
 }
 
 // NewSource is a Source of clip that writes nothing until Start.
 func NewSource(clip [][]byte) *Source {
-	return &Source{clip: clip, stop: make(chan struct{}), rtp: 90000,
+	return &Source{clip: clip, stop: make(chan struct{}), rtp: media.VideoClockRate,
 		st: media.VideoRxStats{Orientation: -1, RTPOrientation: -1, StanzaOrientation: -1, LastRaw: -1}}
 }
 
@@ -108,10 +103,14 @@ func (s *Source) SendVideoTo(sink media.VideoSink) { s.out.Set(sink) }
 // RequestKeyframe implements bridge.VideoSource: it never blocks.
 func (s *Source) RequestKeyframe() {
 	s.mu.Lock()
-	s.requests = append(s.requests, time.Now())
+	now := time.Now()
+	s.requests = append(s.requests, now)
 	s.st.KeyframeRequests++
+	deaf := now.Before(s.deaf)
 	s.mu.Unlock()
-	s.want.Store(true)
+	if !deaf {
+		s.want.Store(true)
+	}
 }
 
 // VideoStats implements bridge.VideoSource, with what a fake knows: the frames, the
@@ -120,14 +119,13 @@ func (s *Source) VideoStats() media.VideoRxStats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := s.st
-	s.st = media.VideoRxStats{First: st.First, FirstKey: st.FirstKey, Last: st.Last, VideoOn: st.VideoOn,
-		Upgrades: st.Upgrades, Orientation: st.Orientation, RTPOrientation: -1, StanzaOrientation: -1, LastRaw: st.LastRaw}
+	s.st = st.Kept()
 	return st
 }
 
 // Start starts (or resumes) writing from the clip's current position, the first IDR
 // on the first start. upgrade counts it as an accepted switch to video; the first start
-// sets VideoOn either way.
+// sets VideoOn either way, and VideoCall unless it is an upgrade.
 func (s *Source) Start(upgrade bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -135,7 +133,7 @@ func (s *Source) Start(upgrade bool) {
 		return
 	}
 	if s.st.VideoOn.IsZero() {
-		s.st.VideoOn = time.Now()
+		s.st.VideoOn, s.st.VideoCall = time.Now(), !upgrade
 	}
 	if upgrade {
 		s.st.Upgrades++
@@ -156,15 +154,17 @@ func (s *Source) Pause() {
 }
 
 // ResumeP resumes writing with a P frame (the next non-IDR of the clip), as a stream
-// that pauses without a camera-off and comes back mid-GOP; requests from the pause are
-// forgotten.
-func (s *Source) ResumeP() {
+// that pauses without a camera-off and comes back mid-GOP; requests from the pause, and
+// those in the hold after it, are forgotten (a phone slow to answer), so P frames flow
+// for hold before a request can bring the IDR.
+func (s *Source) ResumeP(hold time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if media.KeyFrame(s.clip[s.next]) {
 		s.next = (s.next + 1) % len(s.clip)
 	}
 	s.want.Store(false)
+	s.deaf = time.Now().Add(hold)
 	s.writing = true
 }
 
@@ -217,7 +217,8 @@ func (s *Source) frame(now time.Time) (media.VideoFrame, bool) {
 	if !s.writing {
 		return media.VideoFrame{}, false
 	}
-	if s.want.Swap(false) {
+	answer := s.want.Swap(false)
+	if answer {
 		for !media.KeyFrame(s.clip[s.next]) {
 			s.next = (s.next + 1) % len(s.clip)
 		}
@@ -226,7 +227,7 @@ func (s *Source) frame(now time.Time) (media.VideoFrame, bool) {
 	s.next = (s.next + 1) % len(s.clip)
 	au := s.clip[i]
 	key := media.KeyFrame(au)
-	s.writes = append(s.writes, Write{Index: i, RTP: rtp, At: now, Key: key})
+	s.writes = append(s.writes, Write{Index: i, RTP: rtp, At: now, Key: key, Answer: answer})
 	if !s.st.Last.IsZero() {
 		s.st.MaxGap = max(s.st.MaxGap, now.Sub(s.st.Last))
 	}
@@ -272,17 +273,17 @@ func (s *Source) LastKey() time.Time {
 	return time.Time{}
 }
 
-// WrittenAt is when the clip's access unit au was last written at or before t (zero:
-// never), to time a unit a subscriber got.
-func (s *Source) WrittenAt(au []byte, t time.Time) time.Time {
+// WriteOf is the last write of the clip's access unit au at or before t (false: never),
+// to time a unit a subscriber got and tell an answer from a periodic IDR.
+func (s *Source) WriteOf(au []byte, t time.Time) (Write, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := len(s.writes) - 1; i >= 0; i-- {
 		if w := s.writes[i]; !w.At.After(t) && bytes.Equal(s.clip[w.Index], au) {
-			return w.At
+			return w, true
 		}
 	}
-	return time.Time{}
+	return Write{}, false
 }
 
 // Event is something a Subscriber learnt about a remote track.
@@ -397,7 +398,7 @@ func drain(tr *webrtc.TrackRemote) {
 // read assembles the camera's RTP into Annex-B access units, timed by their marker
 // packet (samplebuilder releases a unit only when the next one starts).
 func (s *Subscriber) read(tr *webrtc.TrackRemote) {
-	sb := samplebuilder.New(256, &codecs.H264Packet{}, 90000)
+	sb := samplebuilder.New(256, &codecs.H264Packet{}, media.VideoClockRate)
 	done := map[uint32]time.Time{} // RTP time → its marker packet's arrival
 	for {
 		p, _, err := tr.ReadRTP()

@@ -44,7 +44,9 @@ const (
 	// callIntent is the m.call.intent of our membership and our ring (m6-plan D12): "audio"
 	// also for a WhatsApp video call, so the answerer's own camera stays off (Element Call
 	// turns it on for any other intent) while the contact's camera still shows. The ring's
-	// icon and text and Element X's audio route (earpiece) follow it too.
+	// icon and text and Element X's audio route (earpiece) follow it too. One value for
+	// every call; D12's alternative ("video" only for WhatsApp video calls) would make it
+	// a per-call value passed to MemberContent and NotificationContent.
 	callIntent = "audio"
 
 	// featureDelayedEvents gates Join: without it the delayed leave cannot be scheduled

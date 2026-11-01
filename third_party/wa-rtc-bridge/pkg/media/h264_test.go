@@ -80,6 +80,10 @@ func TestNALTypes(t *testing.T) {
 	if !KeyFrame(cat(nal(0x09, 0xf0), nal(0x65, 1))) || KeyFrame(cat(nal(0x67, 1), nal(0x41, 1))) {
 		t.Error("KeyFrame disagrees with the NAL types")
 	}
+	if !HasParameterSets(cat(nal(0x67, 1), nal(0x68, 2), nal(0x65, 3))) || HasParameterSets(cat(nal(0x67, 1), nal(0x65, 3))) ||
+		HasParameterSets(cat(nal(0x68, 2), nal(0x65, 3))) {
+		t.Error("HasParameterSets disagrees with the NAL types")
+	}
 }
 
 func TestSplitAccessUnits(t *testing.T) {

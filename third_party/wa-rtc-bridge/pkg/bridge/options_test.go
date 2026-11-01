@@ -49,6 +49,20 @@ func (b *logBuf) line(msg string) map[string]any {
 	return nil
 }
 
+// lines returns the fields of every line with message msg, oldest first.
+func (b *logBuf) lines(msg string) []map[string]any {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []map[string]any
+	for l := range strings.SplitSeq(b.buf.String(), "\n") {
+		var m map[string]any
+		if json.Unmarshal([]byte(l), &m) == nil && m["message"] == msg {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
 func (b *logBuf) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()

@@ -186,16 +186,18 @@ type totals struct {
 	video           videoTotals
 }
 
-// videoTotals are the video part of totals (m6-plan §7): WhatsApp's frames and our
-// LiveKit camera track.
+// videoTotals are the video part of totals (m6-plan §7), the fields call over logs:
+// WhatsApp's frames and our LiveKit camera track.
 type videoTotals struct {
 	frames, keyFrames int
 	maxGap            time.Duration
 	orientation       int // the last frame's
 	states, upgrades  int // the peer's video state stanzas; accepted switches to video
 	requests          int // keyframe requests passed on to WhatsApp
-	lk                lk.VideoStats
-	lkDropped         int // all of lk's drops
+
+	lkPublished, lkBound, lkSubscribed bool
+	lkFrames, lkDropped, lkSPSInserted int
+	lkRequests                         int // keyframe requests from LiveKit
 }
 
 // add counts one interval's video stats.
@@ -206,13 +208,13 @@ func (t *videoTotals) add(v media.VideoRxStats, l lk.VideoStats) {
 	t.states += v.States
 	t.requests += v.KeyframeRequests
 	t.orientation, t.upgrades = v.Orientation, v.Upgrades // kept across takes by the source
-	t.lk.Published = t.lk.Published || l.Published
-	t.lk.Bound = t.lk.Bound || l.Bound
-	t.lk.Subscribed = t.lk.Subscribed || l.Subscribed
-	t.lk.Frames += l.Frames
-	t.lk.SPSInserted += l.SPSInserted
-	t.lk.KeyframeRequests += l.KeyframeRequests
-	t.lkDropped += l.DroppedKey + l.DroppedOverflow + l.DroppedOff
+	t.lkPublished = t.lkPublished || l.Published
+	t.lkBound = t.lkBound || l.Bound
+	t.lkSubscribed = t.lkSubscribed || l.Subscribed
+	t.lkFrames += l.Frames
+	t.lkDropped += l.Dropped()
+	t.lkSPSInserted += l.SPSInserted
+	t.lkRequests += l.KeyframeRequests
 }
 
 func newCallState(ctx context.Context, room MatrixRoom, o CallOptions, dir direction) *callState {
@@ -272,14 +274,14 @@ func (r *callState) over() {
 	e.Int("lk_packets", t.lkPackets).Int("lk_lost", t.lkLost).Int("keepalive_errors", t.keepAliveErrors).
 		Int("rejoins", t.rejoins)
 	v := t.video
-	e.Bool("lk_camera_published", v.lk.Published).Bool("lk_camera_bound", v.lk.Bound)
+	e.Bool("lk_camera_published", v.lkPublished).Bool("lk_camera_bound", v.lkBound)
 	if v.frames > 0 {
 		e.Int("video_frames", v.frames).Int("video_key_frames", v.keyFrames).
 			Float64("video_max_gap_s", v.maxGap.Seconds()).Int("orientation", v.orientation).
 			Int("video_states", v.states).Int("video_upgrades", v.upgrades).
-			Int("lk_video_frames", v.lk.Frames).Int("lk_video_dropped", v.lkDropped).
-			Int("lk_sps_inserted", v.lk.SPSInserted).Int("lk_keyframe_requests", v.lk.KeyframeRequests).
-			Int("video_keyframe_requests", v.requests).Bool("lk_camera_subscribed", v.lk.Subscribed)
+			Int("lk_video_frames", v.lkFrames).Int("lk_video_dropped", v.lkDropped).
+			Int("lk_sps_inserted", v.lkSPSInserted).Int("lk_keyframe_requests", v.lkRequests).
+			Int("video_keyframe_requests", v.requests).Bool("lk_camera_subscribed", v.lkSubscribed)
 	}
 	e.Msg("call over")
 }

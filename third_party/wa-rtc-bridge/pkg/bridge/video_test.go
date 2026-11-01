@@ -159,7 +159,7 @@ func TestInboundVideo(t *testing.T) {
 		w.stats = media.VideoRxStats{Frames: 30, KeyFrames: 2, MaxGap: 300 * time.Millisecond, Orientation: 1,
 			States: 1, Upgrades: 1, KeyframeRequests: 4}
 		r.call.stats.LK.Video = lk.VideoStats{Published: true, Bound: true, Frames: 28, DroppedKey: 1, DroppedOff: 1,
-			SPSInserted: 1, KeyframeRequests: 3, Subscribed: true}
+			DroppedOverflow: 1, Errors: 1, SPSInserted: 1, KeyframeRequests: 3, Subscribed: true}
 		r.start(o)
 		r.rang(t)
 		r.events <- joined(alice, key1)
@@ -176,7 +176,7 @@ func TestInboundVideo(t *testing.T) {
 		line := logs.line("call over")
 		for key, want := range map[string]any{"lk_camera_published": true, "lk_camera_bound": true,
 			"video_frames": 30.0, "video_key_frames": 2.0, "video_max_gap_s": 0.3, "orientation": 1.0,
-			"video_states": 1.0, "video_upgrades": 1.0, "lk_video_frames": 28.0, "lk_video_dropped": 2.0,
+			"video_states": 1.0, "video_upgrades": 1.0, "lk_video_frames": 28.0, "lk_video_dropped": 4.0,
 			"lk_sps_inserted": 1.0, "lk_keyframe_requests": 3.0, "video_keyframe_requests": 4.0,
 			"lk_camera_subscribed": true} {
 			if line[key] != want {

@@ -69,14 +69,12 @@ func (l *Leg) RequestKeyframe() {
 }
 
 // VideoStats returns the video counters since the previous call; the times, the last
-// raw values and Upgrades are kept (media.VideoRxStats). One taker per Leg.
+// values, VideoCall and Upgrades are kept (media.VideoRxStats.Kept). One taker per Leg.
 func (l *Leg) VideoStats() media.VideoRxStats {
 	l.vmu.Lock()
 	defer l.vmu.Unlock()
 	s := l.vrx
-	l.vrx = media.VideoRxStats{First: s.First, FirstKey: s.FirstKey, Last: s.Last, VideoOn: s.VideoOn, Upgrades: s.Upgrades,
-		RTPOrientation: s.RTPOrientation, StanzaOrientation: s.StanzaOrientation, LastRaw: s.LastRaw,
-		Orientation: s.Orientation}
+	l.vrx = s.Kept()
 	return s
 }
 
@@ -139,7 +137,9 @@ func (l *Leg) videoState(s meowcaller.VideoState) {
 	l.vmu.Lock()
 	l.vrx.States++
 	l.vrx.LastRaw = s.Raw
-	l.vrx.StanzaOrientation = s.Orientation
+	if s.Orientation >= 0 { // -1: this stanza carries none; keep the last real value
+		l.vrx.StanzaOrientation = s.Orientation
+	}
 	if known && !on {
 		l.vrx.CameraOff = true
 	}
@@ -229,47 +229,53 @@ func (l *Leg) applyCamera(upgrade bool) {
 }
 
 // stanzaQueue runs the Leg's video stanzas (AcceptVideo, SetVideoEnabled, StopVideo) in
-// order on one goroutine, until the call is done (D18): meowcaller sends them
-// synchronously, and the callbacks that ask for them must not block or race each other.
-// add never blocks.
+// order, until the call is done (D18): meowcaller sends them synchronously, and the
+// callbacks that ask for them must not block or race each other. add never blocks. A
+// goroutine runs only while stanzas are queued, so a Leg whose call never reports its
+// end (an unanswered call the bridge left, whose terminate never comes) keeps none.
 type stanzaQueue struct {
-	mu   sync.Mutex
-	todo []func()
-	wake chan struct{} // capacity 1
+	done <-chan struct{} // the call's end: nothing left to announce
+
+	mu      sync.Mutex
+	todo    []func()
+	running bool // a drain goroutine owns todo's head
 }
 
 func (q *stanzaQueue) add(f func()) {
 	q.mu.Lock()
+	defer q.mu.Unlock()
 	q.todo = append(q.todo, f)
-	q.mu.Unlock()
-	select {
-	case q.wake <- struct{}{}:
-	default:
+	if !q.running {
+		q.running = true
+		go q.drain()
 	}
 }
 
-func (q *stanzaQueue) run(done <-chan struct{}) {
+// drain sends the queued stanzas one after the other and ends when none is left; one
+// drain runs at a time, so the order holds.
+func (q *stanzaQueue) drain() {
 	for {
+		q.mu.Lock()
 		select {
-		case <-done:
-			return
-		case <-q.wake:
+		case <-q.done:
+			q.todo = nil
+		default:
 		}
-		for {
-			q.mu.Lock()
-			if len(q.todo) == 0 {
-				q.mu.Unlock()
-				break
-			}
-			f := q.todo[0]
-			q.todo = q.todo[1:]
+		if len(q.todo) == 0 {
+			q.running = false
 			q.mu.Unlock()
-			select {
-			case <-done:
-				return // the call is over: nothing left to announce
-			default:
-			}
-			f()
+			return
 		}
+		f := q.todo[0]
+		q.todo = q.todo[1:]
+		q.mu.Unlock()
+		f()
 	}
+}
+
+// busy reports whether a drain goroutine runs (tests).
+func (q *stanzaQueue) busy() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.running
 }

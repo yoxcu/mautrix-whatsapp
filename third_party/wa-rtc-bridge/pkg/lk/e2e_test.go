@@ -132,7 +132,7 @@ func TestE2ECamera(t *testing.T) {
 
 	units := sub.Units()
 	first := slices.IndexFunc(clip, func(au []byte) bool { return bytes.Equal(au, units[0].Data) })
-	if first < 0 || !media.KeyFrame(units[0].Data) || !e2evideo.HasParameterSets(units[0].Data) {
+	if first < 0 || !media.KeyFrame(units[0].Data) || !media.HasParameterSets(units[0].Data) {
 		t.Fatalf("(b) the first access unit (NAL types %v) is not one of the clip's key frames with SPS+PPS",
 			media.NALTypes(units[0].Data))
 	}
