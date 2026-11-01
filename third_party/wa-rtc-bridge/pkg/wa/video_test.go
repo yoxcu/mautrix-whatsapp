@@ -117,13 +117,13 @@ func TestLegVideoFrames(t *testing.T) {
 			t.Errorf("sink frame %d: RTP time %d, or not the clip's access unit %d", i, f.RTPTime, i+1)
 		}
 	}
-	if want := []int{-1, 1, 2, 2}; !slices.Equal(orientations, want) {
+	if want := []int{-1, 3, 2, 2}; !slices.Equal(orientations, want) {
 		t.Errorf("orientations %v, want %v", orientations, want)
 	}
 	if n := strings.Count(logs.String(), "whatsapp video started"); n != 1 {
 		t.Errorf("%d start lines", n)
 	}
-	if n := strings.Count(logs.String(), "whatsapp video orientation"); n != 2 { // -1 → 1 → 2
+	if n := strings.Count(logs.String(), "whatsapp video orientation"); n != 2 { // -1 → 3 → 2
 		t.Errorf("%d orientation lines:\n%s", n, logs.String())
 	}
 
@@ -183,11 +183,11 @@ func TestLegStanzaOrientationKept(t *testing.T) {
 	l.videoState(meowcaller.VideoState{Orientation: -1, Raw: 0})
 	l.videoState(meowcaller.VideoState{Active: true, Orientation: -1, Raw: 1})
 	l.videoFrame(time.Now(), meowcaller.ParticipantVideoFrame{AccessUnit: aus[0], Orientation: -1})
-	if s := l.VideoStats(); s.StanzaOrientation != 1 || s.Orientation != 1 {
-		t.Errorf("stanza orientation %d, best %d, want 1 and 1", s.StanzaOrientation, s.Orientation)
+	if s := l.VideoStats(); s.StanzaOrientation != 1 || s.Orientation != 3 {
+		t.Errorf("stanza orientation %d, best %d, want 1 and 3", s.StanzaOrientation, s.Orientation)
 	}
-	if o := sink.frames[0].Orientation; o != 1 {
-		t.Errorf("frame orientation %d, want 1", o)
+	if o := sink.frames[0].Orientation; o != 3 {
+		t.Errorf("frame orientation %d, want 3", o)
 	}
 }
 
@@ -242,8 +242,8 @@ func TestLegCamera(t *testing.T) {
 			l.finish("test over")
 		}
 	}
-	if DefaultCamera != CameraMute {
-		t.Errorf("the default camera is %s", DefaultCamera) // m6-plan D18 until S0 block 1a says otherwise
+	if DefaultCamera != CameraStop {
+		t.Errorf("the default camera is %s", DefaultCamera) // m6-plan D18, as S0 block 1a picked it
 	}
 }
 
@@ -313,11 +313,12 @@ func TestLegRequestKeyframe(t *testing.T) {
 	}
 }
 
-// orientation: the RTP value first, then the stanza's, through turns; anything outside
-// 0-3 is unknown.
+// orientation: the RTP value first, then the stanza's converted to the RTP scale, through
+// turns (block 1b's values); an RTP value outside 0-3 or an unmeasured stanza value is unknown.
 func TestOrientation(t *testing.T) {
 	for _, tc := range []struct{ rtp, stanza, want int }{
-		{-1, -1, -1}, {0, 3, 0}, {1, -1, 1}, {2, 1, 2}, {3, 0, 3}, {-1, 1, 1}, {-1, 3, 3}, {4, 1, -1}, {-1, 7, -1},
+		{-1, -1, -1}, {0, 4, 0}, {1, -1, 3}, {2, 1, 2}, {3, 2, 1}, {4, 1, -1},
+		{-1, 1, 3}, {-1, 2, 0}, {-1, 4, 2}, {-1, 0, -1}, {-1, 3, -1}, {-1, 8, -1},
 	} {
 		if got := orientation(tc.rtp, tc.stanza); got != tc.want {
 			t.Errorf("orientation(%d, %d) = %d, want %d", tc.rtp, tc.stanza, got, tc.want)

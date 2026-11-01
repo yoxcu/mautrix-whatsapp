@@ -26,9 +26,10 @@ const (
 	CameraOn                 // wa-test with a clip: SetVideoEnabled(true) after an accepted switch
 )
 
-// DefaultCamera is every Leg's mode until SetCamera. S0 block 1a (m6-plan §10) picks it
-// among mute, stop and none.
-const DefaultCamera = CameraMute
+// DefaultCamera is every Leg's mode until SetCamera. S0 block 1a (m6-plan §10) picked it:
+// after mute the phone switches the call to voice; after stop and none it keeps the video,
+// and stop shows our avatar.
+const DefaultCamera = CameraStop
 
 func (c Camera) String() string {
 	switch c {
@@ -116,24 +117,31 @@ func (l *Leg) videoFrame(now time.Time, f meowcaller.ParticipantVideoFrame) {
 	l.video.WriteVideo(media.VideoFrame{AU: f.AccessUnit, RTPTime: f.RTPTimestamp, At: now, Orientation: o})
 }
 
-// turns maps WhatsApp's orientation value (0-3) to media.VideoFrame.Orientation's
-// clockwise quarter turns: the identity, as meowcaller documents both the RTP and the
-// stanza value (mc/video.go). The one knob for docs/m6.md block 1b (m6-plan §14.2): if
-// an upright phone's frames need a counter-clockwise turn for 1, it becomes
-// {0, 3, 2, 1}; pkg/rotate's filters follow from the meaning and never change.
-var turns = [4]int{0, 1, 2, 3}
+// turns maps WhatsApp's per-packet orientation value (0-3) to media.VideoFrame.Orientation's
+// clockwise quarter turns. docs/m6.md block 1b (m6-plan §14.2) measured it: an upright
+// phone sends 1 and its frames need a counter-clockwise turn, landscape left sends 0 and
+// needs none, landscape right sends 2 and needs a half turn; 3 (upside down) follows.
+// pkg/rotate's filters follow from the meaning and never change.
+var turns = [4]int{0, 3, 2, 1}
+
+// stanzaRTP converts the stanza's device_orientation to the per-packet scale, as block 1b
+// measured it: upright 1, landscape left 2, landscape right 4. Unmeasured values are
+// missing, and orientation reads them as unknown.
+var stanzaRTP = map[int]int{1: 1, 2: 0, 4: 2}
 
 // orientation is the Leg's best value for a frame (m6-plan F22), in quarter turns: the
 // per-packet RTP value when the phone sends one, else the last stanza's
-// device_orientation, else -1 (also for a value outside 0-3). The one place that
-// converts WhatsApp's values (V2): if block 1b shows the RTP and the stanza value count
-// in opposite directions, the one that differs is converted here.
+// device_orientation, else -1 (also for a value outside 0-3 or a stanza value block 1b
+// did not see). The one place that converts WhatsApp's values (V2).
 func orientation(rtp, stanza int) int {
-	v := stanza
-	if rtp >= 0 {
-		v = rtp
+	v := rtp
+	if v < 0 {
+		var ok bool
+		if v, ok = stanzaRTP[stanza]; !ok {
+			return -1
+		}
 	}
-	if v < 0 || v >= len(turns) {
+	if v >= len(turns) {
 		return -1
 	}
 	return turns[v]
