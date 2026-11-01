@@ -116,15 +116,27 @@ func (l *Leg) videoFrame(now time.Time, f meowcaller.ParticipantVideoFrame) {
 	l.video.WriteVideo(media.VideoFrame{AU: f.AccessUnit, RTPTime: f.RTPTimestamp, At: now, Orientation: o})
 }
 
-// orientation is the Leg's best value for a frame (m6-plan F22): the per-packet RTP
-// value when the phone sends one, else the last stanza's device_orientation, else -1.
-// If S0 block 1b shows the two count in opposite directions, this is where one is
-// converted.
+// turns maps WhatsApp's orientation value (0-3) to media.VideoFrame.Orientation's
+// clockwise quarter turns: the identity, as meowcaller documents both the RTP and the
+// stanza value (mc/video.go). The one knob for docs/m6.md block 1b (m6-plan §14.2): if
+// an upright phone's frames need a counter-clockwise turn for 1, it becomes
+// {0, 3, 2, 1}; pkg/rotate's filters follow from the meaning and never change.
+var turns = [4]int{0, 1, 2, 3}
+
+// orientation is the Leg's best value for a frame (m6-plan F22), in quarter turns: the
+// per-packet RTP value when the phone sends one, else the last stanza's
+// device_orientation, else -1 (also for a value outside 0-3). The one place that
+// converts WhatsApp's values (V2): if block 1b shows the RTP and the stanza value count
+// in opposite directions, the one that differs is converted here.
 func orientation(rtp, stanza int) int {
+	v := stanza
 	if rtp >= 0 {
-		return rtp
+		v = rtp
 	}
-	return stanza
+	if v < 0 || v >= len(turns) {
+		return -1
+	}
+	return turns[v]
 }
 
 // videoState is meowcaller's OnVideoState, on whatsmeow's event goroutine, for each

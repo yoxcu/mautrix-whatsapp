@@ -12,6 +12,7 @@ package e2evideo
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -88,6 +89,7 @@ type Source struct {
 	writes   []Write
 	requests []time.Time
 	deaf     time.Time          // requests before it are counted and forgotten (ResumeP's hold)
+	turns    int                // the frames' Orientation (SetOrientation)
 	st       media.VideoRxStats // since the previous VideoStats (media.VideoRxStats.Kept)
 }
 
@@ -168,6 +170,14 @@ func (s *Source) ResumeP(hold time.Duration) {
 	s.writing = true
 }
 
+// SetOrientation sets the Orientation of the frames from the next one on (the clockwise
+// quarter turns that show them upright, as wa.Leg reports a phone's): 0 by default.
+func (s *Source) SetOrientation(turns int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.turns = turns
+}
+
 // SetActive passes a camera state stanza on (wa.Leg's SetVideoActive).
 func (s *Source) SetActive(on bool) {
 	s.mu.Lock()
@@ -243,8 +253,8 @@ func (s *Source) frame(now time.Time) (media.VideoFrame, bool) {
 	if key {
 		s.st.KeyFrames++
 	}
-	s.st.Orientation = 0
-	return media.VideoFrame{AU: au, RTPTime: rtp, At: now, Orientation: 0}, true
+	s.st.Orientation = s.turns
+	return media.VideoFrame{AU: au, RTPTime: rtp, At: now, Orientation: s.turns}, true
 }
 
 // Writes are the frames written so far, oldest first.
@@ -523,6 +533,34 @@ func Decode(t testing.TB, units []Unit, path string) (frames int, errs string) {
 		errs = err.Error()
 	}
 	return frames, errs
+}
+
+// Probe writes units as a raw H.264 stream to path and returns its first video
+// stream's profile and size, as ffprobe reads them.
+func Probe(t testing.TB, units []Unit, path string) (profile string, width, height int) {
+	t.Helper()
+	var raw []byte
+	for _, u := range units {
+		raw = append(raw, u.Data...)
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+		"stream=profile,width,height", "-of", "json", path).Output()
+	if err != nil {
+		t.Fatalf("ffprobe %s: %v", path, err)
+	}
+	var probe struct {
+		Streams []struct {
+			Profile       string
+			Width, Height int
+		}
+	}
+	if err := json.Unmarshal(out, &probe); err != nil || len(probe.Streams) == 0 {
+		t.Fatalf("ffprobe %s: %s (%v)", path, out, err)
+	}
+	return probe.Streams[0].Profile, probe.Streams[0].Width, probe.Streams[0].Height
 }
 
 // Wait polls cond every 20 ms until it holds, failing the test after timeout.

@@ -312,3 +312,15 @@ func TestLegRequestKeyframe(t *testing.T) {
 		t.Errorf("%d requests counted, want 2", s.KeyframeRequests)
 	}
 }
+
+// orientation: the RTP value first, then the stanza's, through turns; anything outside
+// 0-3 is unknown.
+func TestOrientation(t *testing.T) {
+	for _, tc := range []struct{ rtp, stanza, want int }{
+		{-1, -1, -1}, {0, 3, 0}, {1, -1, 1}, {2, 1, 2}, {3, 0, 3}, {-1, 1, 1}, {-1, 3, 3}, {4, 1, -1}, {-1, 7, -1},
+	} {
+		if got := orientation(tc.rtp, tc.stanza); got != tc.want {
+			t.Errorf("orientation(%d, %d) = %d, want %d", tc.rtp, tc.stanza, got, tc.want)
+		}
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"wa-rtc-bridge/pkg/lk"
 	"wa-rtc-bridge/pkg/matrix/rtc"
 	"wa-rtc-bridge/pkg/media"
+	"wa-rtc-bridge/pkg/rotate"
 )
 
 // videoWA is a fakeWA that is a VideoSource.
@@ -162,6 +163,7 @@ func TestInboundVideo(t *testing.T) {
 			States: 1, Upgrades: 1, KeyframeRequests: 4}
 		r.call.stats.LK.Video = lk.VideoStats{Published: true, Bound: true, Frames: 28, DroppedKey: 1, DroppedOff: 1,
 			DroppedOverflow: 1, Errors: 1, SPSInserted: 1, KeyframeRequests: 3, Subscribed: true}
+		r.call.stats.Rotate = rotate.Stats{Frames: 25, Starts: 1, Dropped: 2}
 		r.start(o)
 		r.rang(t)
 		r.events <- joined(alice, key1)
@@ -180,10 +182,48 @@ func TestInboundVideo(t *testing.T) {
 			"video_frames": 30.0, "video_key_frames": 2.0, "video_max_gap_s": 0.3, "orientation": 1.0,
 			"video_states": 1.0, "video_upgrades": 1.0, "lk_video_frames": 28.0, "lk_video_dropped": 4.0,
 			"lk_sps_inserted": 1.0, "lk_keyframe_requests": 3.0, "video_keyframe_requests": 4.0,
-			"lk_camera_subscribed": true} {
+			"lk_camera_subscribed": true, "rotate_frames": 25.0, "rotate_starts": 1.0, "rotate_dropped": 2.0} {
 			if line[key] != want {
 				t.Errorf("call over %s = %v, want %v", key, line[key], want)
 			}
+		}
+		if _, ok := line["rotate_failed"]; ok {
+			t.Errorf("rotate_failed without a failure: %v", line)
+		}
+	})
+	t.Run("upright", func(t *testing.T) { // frames, none turned: no rotate fields
+		o, logs := logged()
+		r := newRun()
+		w, _ := r.withVideo()
+		w.stats = media.VideoRxStats{Frames: 30, KeyFrames: 2}
+		r.start(o)
+		r.rang(t)
+		r.events <- joined(alice, key1)
+		waitFor(t, "answer", func() bool { return strings.Contains(strings.Join(r.wa.calls(), " "), "answer") })
+		r.wa.end("hung up by the peer")
+		r.wait(t)
+		line := logs.line("call over")
+		for _, key := range []string{"rotate_frames", "rotate_starts", "rotate_dropped", "rotate_failed"} {
+			if _, ok := line[key]; ok {
+				t.Errorf("%s on a call that needed no turn: %v", key, line)
+			}
+		}
+	})
+	t.Run("rotate failed", func(t *testing.T) { // ffmpeg missing: no start, the failure shows
+		o, logs := logged()
+		r := newRun()
+		w, _ := r.withVideo()
+		w.stats = media.VideoRxStats{Frames: 30, KeyFrames: 2}
+		r.call.stats.Rotate = rotate.Stats{Dropped: 1, Failed: true}
+		r.start(o)
+		r.rang(t)
+		r.events <- joined(alice, key1)
+		waitFor(t, "answer", func() bool { return strings.Contains(strings.Join(r.wa.calls(), " "), "answer") })
+		r.wa.end("hung up by the peer")
+		r.wait(t)
+		line := logs.line("call over")
+		if line["rotate_failed"] != true || line["rotate_starts"] != 0.0 || line["rotate_dropped"] != 1.0 {
+			t.Errorf("call over: %v", line)
 		}
 	})
 }
@@ -270,6 +310,9 @@ func TestMatrixPublishCamera(t *testing.T) {
 	if p.camera.count() != 1 || len(p.camera.active) != 1 {
 		t.Errorf("camera got %d frames, %v", p.camera.count(), p.camera.active)
 	}
+	if c.rot == nil {
+		t.Error("no rotate stage in front of the camera")
+	}
 	p.requester()
 	if requests != 1 {
 		t.Errorf("%d keyframe requests reached the WhatsApp side", requests)
@@ -284,8 +327,8 @@ func TestMatrixPublishCamera(t *testing.T) {
 		t.Fatalf("a failed camera failed the call: %v", err)
 	}
 	c.VideoIn(func() {}).WriteVideo(media.VideoFrame{}) // dropped, no panic
-	if logs.line("camera track not published") == nil {
-		t.Errorf("no error line:\n%s", logs.String())
+	if logs.line("camera track not published") == nil || c.rot != nil {
+		t.Errorf("no error line, or a rotate stage (%v) without a camera:\n%s", c.rot, logs.String())
 	}
 
 	c, _, _ = newTestCall(t, nil, nil)
@@ -307,7 +350,7 @@ func TestMatrixPublishCamera(t *testing.T) {
 	}
 	c.VideoIn(func() {}).WriteVideo(media.VideoFrame{})
 	if p.camera.count() != 0 || logs.line("no camera track: this call bridges no video") == nil ||
-		logs.line("camera track not published") != nil {
+		logs.line("camera track not published") != nil || c.rot != nil {
 		t.Errorf("VideoNone: %d frames reached a camera; logs:\n%s", p.camera.count(), logs.String())
 	}
 }

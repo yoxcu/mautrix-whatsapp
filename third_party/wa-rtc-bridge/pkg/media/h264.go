@@ -145,3 +145,171 @@ func (p *ParameterSets) Repair(au []byte) (out []byte, inserted bool) {
 	}
 	return out, inserted
 }
+
+// VideoSize returns the picture size that the first SPS of an Annex-B access unit
+// declares, cropping applied (H.264 7.3.2.1.1, 7.4.2.1.1); ok is false without an SPS or
+// for one it cannot read. The rotate stage restarts its encoder when a key frame's size
+// changes (m6-plan §14.5).
+func VideoSize(au []byte) (width, height int, ok bool) {
+	for _, n := range nalUnits(au) {
+		if nalType(n) == nalSPS {
+			return spsSize(n)
+		}
+	}
+	return 0, 0, false
+}
+
+// spsSize reads an SPS NAL unit (its header byte included) up to the cropping window.
+func spsSize(n []byte) (width, height int, ok bool) {
+	r := bitReader{data: unescape(n[1:])}
+	profile := r.bits(8)
+	r.bits(16) // constraint flags, level_idc
+	r.ue()     // seq_parameter_set_id
+	chroma := 1
+	switch profile {
+	case 100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135: // the profiles with chroma_format_idc
+		if chroma = r.ue(); chroma == 3 && r.bit() == 1 { // separate_colour_plane_flag: three monochrome planes
+			chroma = 0
+		}
+		r.ue()            // bit_depth_luma_minus8
+		r.ue()            // bit_depth_chroma_minus8
+		r.bit()           // qpprime_y_zero_transform_bypass_flag
+		if r.bit() == 1 { // seq_scaling_matrix_present_flag
+			lists := 8
+			if chroma == 3 {
+				lists = 12
+			}
+			for i := range lists {
+				if r.bit() == 1 { // seq_scaling_list_present_flag: 4x4 lists first, then 8x8
+					size := 16
+					if i >= 6 {
+						size = 64
+					}
+					r.scalingList(size)
+				}
+			}
+		}
+	}
+	r.ue()          // log2_max_frame_num_minus4
+	switch r.ue() { // pic_order_cnt_type
+	case 0:
+		r.ue() // log2_max_pic_order_cnt_lsb_minus4
+	case 1:
+		r.bit()         // delta_pic_order_always_zero_flag
+		r.se()          // offset_for_non_ref_pic
+		r.se()          // offset_for_top_to_bottom_field
+		cycle := r.ue() // num_ref_frames_in_pic_order_cnt_cycle, at most 255
+		if cycle > 255 {
+			return 0, 0, false
+		}
+		for range cycle {
+			r.se()
+		}
+	}
+	r.ue()  // max_num_ref_frames
+	r.bit() // gaps_in_frame_num_value_allowed_flag
+	widthMBs, heightUnits := r.ue()+1, r.ue()+1
+	frameMBsOnly := r.bit()
+	if frameMBsOnly == 0 {
+		r.bit() // mb_adaptive_frame_field_flag
+	}
+	r.bit() // direct_8x8_inference_flag
+	width, height = widthMBs*16, (2-frameMBsOnly)*heightUnits*16
+	if r.bit() == 1 { // frame_cropping_flag
+		// Crop units (table 6-1): 4:2:0 counts chroma samples both ways, 4:2:2 across.
+		cropX, cropY := 1, 2-frameMBsOnly
+		switch chroma {
+		case 1:
+			cropX, cropY = 2, 2*cropY
+		case 2:
+			cropX = 2
+		}
+		left, right, top, bottom := r.ue(), r.ue(), r.ue(), r.ue()
+		width -= cropX * (left + right)
+		height -= cropY * (top + bottom)
+	}
+	if r.bad || width <= 0 || height <= 0 {
+		return 0, 0, false
+	}
+	return width, height, true
+}
+
+// unescape removes the emulation prevention bytes of a NAL unit's payload (the 3 in
+// every 00 00 03).
+func unescape(b []byte) []byte {
+	out := make([]byte, 0, len(b))
+	zeros := 0
+	for _, c := range b {
+		if zeros >= 2 && c == 3 {
+			zeros = 0
+			continue
+		}
+		if c == 0 {
+			zeros++
+		} else {
+			zeros = 0
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+// bitReader reads an RBSP bit by bit; past its end it reads zeros and sets bad.
+type bitReader struct {
+	data []byte
+	pos  int // in bits
+	bad  bool
+}
+
+func (r *bitReader) bit() int {
+	if r.pos >= 8*len(r.data) {
+		r.bad = true
+		return 0
+	}
+	b := int(r.data[r.pos/8]>>(7-r.pos%8)) & 1
+	r.pos++
+	return b
+}
+
+func (r *bitReader) bits(n int) int {
+	v := 0
+	for range n {
+		v = v<<1 | r.bit()
+	}
+	return v
+}
+
+// ue is an unsigned Exp-Golomb code (9.1); more than 31 leading zeros is no valid SPS.
+func (r *bitReader) ue() int {
+	zeros := 0
+	for r.bit() == 0 {
+		if zeros++; zeros > 31 || r.bad {
+			r.bad = true
+			return 0
+		}
+	}
+	return 1<<zeros - 1 + r.bits(zeros)
+}
+
+// se is a signed Exp-Golomb code (9.1.1).
+func (r *bitReader) se() int {
+	k := r.ue()
+	if k%2 == 1 {
+		return (k + 1) / 2
+	}
+	return -k / 2
+}
+
+// scalingList skips one scaling_list() of size entries (7.3.2.1.1.1): only its length
+// matters here.
+func (r *bitReader) scalingList(size int) {
+	last, next := 8, 8
+	for range size {
+		if next != 0 {
+			next = (last + r.se() + 256) % 256
+		}
+		if next != 0 {
+			last = next
+		}
+	}
+}

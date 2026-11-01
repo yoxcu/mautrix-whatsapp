@@ -139,6 +139,7 @@ func TestE2E(t *testing.T) {
 	t.Run("video: switch to video after the answer", e.testUpgradeVideo)
 	t.Run("video: outbound, video from the accept", e.testOutAnswerVideo)
 	t.Run("video: a call that bridges no video (VideoNone)", e.testNoVideo)
+	t.Run("video: a turned picture rotated, then passed through again", e.testRotateVideo)
 }
 
 // testAnswerAudio: the human joins with lk-test (660 Hz) after the ring, WhatsApp is
@@ -827,6 +828,194 @@ func (e *e2eEnv) testNoVideo(t *testing.T) {
 	}
 	if e.matrixLogs.line("no camera track: this call bridges no video") == nil {
 		t.Error("no \"no camera track\" line")
+	}
+}
+
+// testRotateVideo (m6-plan §14.8, M6b): the fake phone reports its frames turned
+// (orientation 1). The viewer gets them upright, re-encoded by the rotate stage as
+// Constrained Baseline 212x320 at the clip's pace (RTP deltas 6000), still labelled
+// 42e01f; a viewer's PLI 1.3 s into a GOP reaches the fake leg and comes back as its
+// IDR, turned into ours (-force_key_frames source); back at orientation 0 the stage asks
+// for a key frame and passes the clip's bytes through again from the fake's answer
+// (320x212). The whole recording, across both size changes, decodes cleanly; lk-test's
+// tones are checked both ways meanwhile (V3).
+func (e *e2eEnv) testRotateVideo(t *testing.T) {
+	c := e.startVideo(t, 60*time.Second, VideoCall)
+	e.waitRing(t, c.start)
+	dir := filepath.Join(e.workdir, "rotate-video")
+	os.RemoveAll(dir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	viewer := e.subscribe(t, "E2EVIEWER")
+	lkt := e.lkTest(t, dir, 60*time.Second, "-session", filepath.Join(e.workdir, "human-session.json"),
+		"-hs", e.hs, "-user", string(e.human.UserID), "-device", "LKHUMAN")
+	e2eWaitFor(t, "the answer", 20*time.Second, func() bool { return slices.Contains(c.wa.calls(), "answer") })
+	c.wa.SetOrientation(1)
+	started := time.Now()
+	c.wa.Start(false)
+	e2evideo.Wait(t, "the camera at the viewer", 3*time.Second, func() bool { return len(viewer.Units()) > 0 })
+	tr, _, subscribed := viewer.Camera()
+	if codec := tr.Codec(); !strings.Contains(codec.SDPFmtpLine, "profile-level-id=42e01f") {
+		t.Errorf("camera codec %s %q, want 42e01f", codec.MimeType, codec.SDPFmtpLine)
+	}
+	u0 := viewer.Units()[0]
+	t.Logf("rotated: first unit %v after the first write, %v after the subscription",
+		u0.At.Sub(started).Round(time.Millisecond), u0.At.Sub(subscribed).Round(time.Millisecond))
+	if w, h, ok := media.VideoSize(u0.Data); !media.KeyFrame(u0.Data) || !ok || w != 212 || h != 320 {
+		t.Errorf("the first unit: NAL types %v, size %dx%d; want SPS, PPS, IDR at 212x320", media.NALTypes(u0.Data), w, h)
+	}
+	time.Sleep(5 * time.Second)
+
+	// A viewer's PLI, 1.3 s into the fake's GOP: the answer comes back through the encoder.
+	e2eIntoGOP(t, c.wa.Source)
+	pli := time.Now()
+	viewer.PLI(t)
+	e2evideo.Wait(t, "the PLI at the fake leg", time.Second, func() bool { return len(c.wa.RequestsSince(pli)) > 0 })
+	var pliKey e2evideo.Unit
+	e2evideo.Wait(t, "an IDR after the PLI", time.Second, func() bool {
+		i := slices.IndexFunc(viewer.UnitsSince(pli), func(u e2evideo.Unit) bool { return media.KeyFrame(u.Data) })
+		if i >= 0 {
+			pliKey = viewer.UnitsSince(pli)[i]
+		}
+		return i >= 0
+	})
+	if d := pliKey.At.Sub(pli); d > 500*time.Millisecond || !media.HasParameterSets(pliKey.Data) {
+		t.Errorf("the IDR after the PLI: %v after it, NAL types %v; want ≤ 500 ms with SPS+PPS",
+			d.Round(time.Millisecond), media.NALTypes(pliKey.Data))
+	}
+	time.Sleep(2 * time.Second)
+
+	// Upright again: the stage asks for a key frame and passes the fake's answer on.
+	upright := time.Now()
+	c.wa.SetOrientation(0)
+	var back e2evideo.Unit
+	e2evideo.Wait(t, "the clip's bytes at the viewer again", 1500*time.Millisecond, func() bool {
+		i := slices.IndexFunc(viewer.UnitsSince(upright), func(u e2evideo.Unit) bool {
+			_, ok := c.wa.WriteOf(u.Data, u.At)
+			return ok
+		})
+		if i >= 0 {
+			back = viewer.UnitsSince(upright)[i]
+		}
+		return i >= 0
+	})
+	wBack, _ := c.wa.WriteOf(back.Data, back.At)
+	t.Logf("upright: passed through again %v after the change", back.At.Sub(upright).Round(time.Millisecond))
+	if w, h, ok := media.VideoSize(back.Data); !wBack.Answer || !media.HasParameterSets(back.Data) || !ok || w != 320 ||
+		h != 212 {
+		t.Errorf("the first unit passed through: answer %v, NAL types %v, %dx%d; want the fake's answering IDR with "+
+			"SPS+PPS at 320x212", wBack.Answer, media.NALTypes(back.Data), w, h)
+	}
+	time.Sleep(3 * time.Second)
+	// The recording ends here: when the bot's track goes, the SFU sends the viewer blank
+	// frames of its own.
+	units := viewer.Units()
+
+	lkt.leave(t)
+	out := c.wait(t, 15*time.Second)
+	lkt.wait(t)
+	e2eCheck(t, out, Answered, "everyone left the Matrix call")
+	e.checkLeft(t)
+	e2eTone(t, "fake WhatsApp leg (what the caller hears)", e2eTrim(c.wa.recorded(), 3*time.Second, time.Second),
+		e2eHumanHz, e2eCallerHz)
+	files, _ := filepath.Glob(filepath.Join(dir, "rx-*.wav"))
+	if len(files) != 1 {
+		t.Fatalf("lk-test recordings %q, want one (the bot's microphone)", files)
+	}
+	rec, err := media.ReadWAVFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2eTone(t, "lk-test recording (what the human hears)", e2eTrim(rec, 2*time.Second, time.Second), e2eCallerHz, e2eHumanHz)
+
+	// The recording: rotated units up to back, the clip's bytes from it on.
+	split := slices.IndexFunc(units, func(u e2evideo.Unit) bool { return u.At.Equal(back.At) && u.RTP == back.RTP })
+	rotated, passed := units[:split], units[split:]
+	for i := 1; i < len(units); i++ {
+		if d := units[i].RTP - units[i-1].RTP; d != e2evideo.RTPStep {
+			t.Errorf("RTP delta %d between units %d and %d (switch back at %d), want %d", d, i-1, i, split, e2evideo.RTPStep)
+			break
+		}
+	}
+	if n := len(rotated); n < 13*int(upright.Sub(u0.At).Seconds()) {
+		t.Errorf("%d rotated units over %v, want ≥ 13 fps", n, upright.Sub(u0.At).Round(time.Millisecond))
+	}
+	// The viewer's RTP time is the fake's plus one offset (the camera follows the sender's
+	// deltas, D16, and the SFU adds its own): the pass-through units give it, and it times
+	// each rotated unit by its write.
+	offset := back.RTP - wBack.RTP
+	writes := map[uint32]e2evideo.Write{}
+	for _, w := range c.wa.Writes() {
+		writes[w.RTP] = w
+	}
+	var rotDelays, passDelays []time.Duration
+	for _, u := range rotated {
+		if _, ok := c.wa.WriteOf(u.Data, u.At); ok {
+			t.Errorf("a unit before the switch back is the clip's own (not re-encoded): NAL types %v", media.NALTypes(u.Data))
+			break
+		}
+		if w, ok := writes[u.RTP-offset]; ok {
+			rotDelays = append(rotDelays, u.At.Sub(w.At))
+		}
+	}
+	for _, u := range passed {
+		w, ok := c.wa.WriteOf(u.Data, u.At)
+		if !ok {
+			t.Errorf("a unit after the switch back is none the fake leg wrote: NAL types %v", media.NALTypes(u.Data))
+			break
+		}
+		passDelays = append(passDelays, u.At.Sub(w.At))
+	}
+	if w, ok := writes[pliKey.RTP-offset]; !ok || !w.Answer {
+		t.Errorf("the IDR after the PLI is not the fake's answer (write %+v, found %v)", w, ok)
+	}
+	median := func(d []time.Duration) time.Duration {
+		if len(d) == 0 {
+			return -1
+		}
+		d = slices.Clone(d)
+		slices.Sort(d)
+		return d[len(d)/2]
+	}
+	rotMed, passMed := median(rotDelays), median(passDelays)
+	t.Logf("recording: %d rotated units (%d timed), %d passed through; write → viewer median %v rotated, %v passed "+
+		"through", len(rotated), len(rotDelays), len(passed), rotMed.Round(time.Millisecond), passMed.Round(time.Millisecond))
+	if len(rotDelays) < len(rotated)*9/10 || rotMed > 300*time.Millisecond || rotMed-passMed > 20*time.Millisecond {
+		t.Errorf("write → viewer: rotated median %v over %d of %d units, passed through %v; want ≤ 300 ms and at most "+
+			"20 ms more than passed through", rotMed, len(rotDelays), len(rotated), passMed)
+	}
+	if p, w, h := e2evideo.Probe(t, rotated, filepath.Join(dir, "rotated.h264")); p != "Constrained Baseline" || w != 212 || h != 320 {
+		t.Errorf("rotated: %s %dx%d, want Constrained Baseline 212x320", p, w, h)
+	}
+	if p, w, h := e2evideo.Probe(t, passed, filepath.Join(dir, "passed.h264")); p != "Main" || w != 320 || h != 212 {
+		t.Errorf("passed through: %s %dx%d, want Main 320x212", p, w, h)
+	}
+	frames, errs := e2evideo.Decode(t, units, filepath.Join(dir, "all.h264"))
+	t.Logf("the whole recording: %d units decode to %d frames (%s)", len(units), frames, filepath.Join(dir, "all.h264"))
+	if errs != "" || frames != len(units) {
+		t.Errorf("ffmpeg decoded %d frames of %d units; errors: %s", frames, len(units), errs)
+	}
+
+	line := c.callOver()
+	t.Logf("call over: %v", line)
+	if line["rotate_starts"] != 1.0 || !(line["rotate_frames"].(float64) > 0) || line["rotate_failed"] != nil {
+		t.Errorf("call over: rotate_starts %v, rotate_frames %v, rotate_failed %v; want 1, > 0, none",
+			line["rotate_starts"], line["rotate_frames"], line["rotate_failed"])
+	}
+	since := func(msg string) (n int, last map[string]any) {
+		for _, l := range e.matrixLogs.lines(msg) {
+			if at, err := time.Parse(time.RFC3339Nano, fmt.Sprint(l["time"])); err == nil && !at.Before(c.start) {
+				n, last = n+1, l
+			}
+		}
+		return n, last
+	}
+	if n, l := since("rotating video"); n != 1 || l["filter"] != "transpose=clock" || l["orientation"] != 1.0 {
+		t.Errorf("%d \"rotating video\" lines, the last %v", n, l)
+	}
+	if n, _ := since("video passed through again"); n != 1 {
+		t.Errorf("%d \"video passed through again\" lines", n)
 	}
 }
 

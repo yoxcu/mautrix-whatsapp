@@ -17,6 +17,7 @@ import (
 	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/matrix/rtc"
 	"wa-rtc-bridge/pkg/media"
+	"wa-rtc-bridge/pkg/rotate"
 )
 
 const (
@@ -67,6 +68,7 @@ type MatrixStats struct {
 	LK         lk.Stats
 	Membership rtc.MembershipStats
 	Rings      map[lk.RemoteTrack]media.RingStats // per-participant mixer input rings
+	Rotate     rotate.Stats                       // the camera's rotate stage (m6-plan §14); zero without a camera
 }
 
 // Matrix is the MatrixRoom of one client in one unencrypted room (D4); the client's
@@ -173,8 +175,9 @@ type publisher interface {
 }
 
 // publish publishes the microphone and then, for every call that bridges video, the
-// camera, muted until the far side's first key frame (m6-plan D15). Without the camera the
-// call goes on audio-only: video is optional (V1).
+// camera, muted until the far side's first key frame (m6-plan D15), behind its rotate
+// stage (§14: frames that need a turn are re-encoded upright, the others pass through).
+// Without the camera the call goes on audio-only: video is optional (V1).
 func (c *matrixCall) publish(ctx context.Context, room publisher) error {
 	// Detached from ctx: the pacer runs until Hangup closes the room.
 	if err := room.Publish(context.WithoutCancel(ctx), "wa-rtc-bridge", &c.tx, media.RealClock{}); err != nil {
@@ -190,17 +193,28 @@ func (c *matrixCall) publish(ctx context.Context, room publisher) error {
 		c.log.Error().Err(err).Msg("camera track not published") // the call goes on audio-only
 		return nil
 	}
-	c.video.Set(cam)
+	// Its requester is the camera's too: the stage asks only for its own needs, and
+	// LiveKit's requests reach WhatsApp the same way on both routes.
+	c.rot = rotate.New(cam, c.requestKeyframe, c.log.With().Str("mod", "rotate").Logger())
+	c.video.Set(c.rot)
 	return nil
 }
 
-// membership is the part of *rtc.Membership a call uses, and lkRoom the part of
-// *lk.Room (interfaces so the teardown is testable offline).
+// membership is the part of *rtc.Membership a call uses, stage the part of
+// *rotate.Stage and lkRoom the part of *lk.Room (interfaces so the teardown is testable
+// offline).
 type membership interface {
 	EventID() id.EventID
 	Leave(ctx context.Context) error
 	Abandon(ctx context.Context) error
 	Take() rtc.MembershipStats
+}
+
+// stage is the part of *rotate.Stage a call uses.
+type stage interface {
+	media.VideoSink
+	Take() rotate.Stats
+	Close()
 }
 
 type lkRoom interface {
@@ -224,6 +238,7 @@ type matrixCall struct {
 	svc     string
 	mode    VideoMode // JoinCall's: the ring's intent (the membership's is in mem) and the camera
 	lk      lkRoom    // nil until ConnectMedia joined LiveKit; set before any concurrent use
+	rot     stage     // the camera's rotate stage; nil without a camera; set like lk
 	log     zerolog.Logger
 	mix     *media.Mixer
 	tx      media.Switch      // what our track publishes
@@ -365,6 +380,11 @@ func (c *matrixCall) Hangup(reason string) {
 			c.log.Error().Err(err).Float64("delayed_leave_s", rtc.DelayedLeave.Seconds()).
 				Msg("leaving the MatrixRTC call failed; the delayed leave removes us within delayed_leave_s")
 		}
+		// The stage before the room: its ffmpeg is killed, and it never writes into a
+		// closed camera (which would only drop).
+		if c.rot != nil {
+			c.rot.Close()
+		}
 		if c.lk != nil {
 			c.lk.Close()
 		}
@@ -408,6 +428,9 @@ func (c *matrixCall) Stats() MatrixStats {
 	s := MatrixStats{Membership: c.mem.Take(), Rings: map[lk.RemoteTrack]media.RingStats{}}
 	if c.lk != nil { // a failed ConnectMedia
 		s.LK = c.lk.Take()
+	}
+	if c.rot != nil {
+		s.Rotate = c.rot.Take()
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()

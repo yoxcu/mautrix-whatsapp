@@ -2,6 +2,7 @@ package media
 
 import (
 	"bytes"
+	"encoding/hex"
 	"os"
 	"slices"
 	"testing"
@@ -177,6 +178,48 @@ func TestParameterSetsRepairClip(t *testing.T) {
 		got, inserted := ps.Repair(au)
 		if inserted != (i == 60) || !bytes.Equal(got, aus[i]) {
 			t.Fatalf("access unit %d: inserted %v, restored %v", i, inserted, bytes.Equal(got, aus[i]))
+		}
+	}
+}
+
+// VideoSize on SPSs x264 wrote (ffmpeg 8.0.1, one frame of testsrc2 at each size, `-f
+// h264`, the SPS cut out; 99x67 scaled from 128x96): the Main clip's own, Constrained Baseline, High with its
+// chroma_format_idc, 4:2:2 and 4:4:4 cropping units, and an interlaced (field) stream,
+// whose height counts in field pairs; and what it cannot read.
+func TestVideoSize(t *testing.T) {
+	data, err := os.ReadFile(testClips[0].path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aus := SplitAccessUnits(data)
+	if w, h, ok := VideoSize(aus[0]); !ok || w != 320 || h != 212 {
+		t.Errorf("the Main clip's IDR: %dx%d %v, want 320x212", w, h, ok)
+	}
+	if _, _, ok := VideoSize(aus[1]); ok {
+		t.Error("a P frame has a size")
+	}
+	for _, tc := range []struct {
+		name, sps string
+		w, h      int
+	}{
+		{"main 480x320", "674d4015eca0f05360220000030002000003003c1e2c5b2c", 480, 320},
+		{"constrained baseline 212x320", "6742c00cd903829e7f0110000003001000000301e0f142a480", 212, 320},
+		{"high 1280x720", "6764001facd9405005bb0110000003001000000301e0f1831960", 1280, 720},
+		{"high 4:2:2 642x362", "677a0016bcd940a42fe227c044000003000400000300783c58b658", 642, 362},
+		{"high 4:4:4 99x67", "67f4000a919b28e5f1d1dff80860094880000003008000000f078912cb", 99, 67},
+		{"interlaced 320x212", "674d4015eca0a1df930110000003001000000301e1f1429960", 320, 212},
+	} {
+		sps, err := hex.DecodeString(tc.sps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w, h, ok := VideoSize(au4(sps, []byte{0x68, 0xce, 0x3c, 0x80}, []byte{0x65, 0x88})); !ok || w != tc.w || h != tc.h {
+			t.Errorf("%s: %dx%d %v, want %dx%d", tc.name, w, h, ok, tc.w, tc.h)
+		}
+	}
+	for _, au := range [][]byte{nil, au4([]byte{0x67}), au4([]byte{0x67, 0x4d, 0x40, 0x15}), au4([]byte{0x67, 0x4d, 0x40, 0x15, 0, 0, 0, 0})} {
+		if w, h, ok := VideoSize(au); ok {
+			t.Errorf("% x: %dx%d, want not ok", au, w, h)
 		}
 	}
 }

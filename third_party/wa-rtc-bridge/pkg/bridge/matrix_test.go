@@ -20,6 +20,7 @@ import (
 	"wa-rtc-bridge/pkg/lk"
 	"wa-rtc-bridge/pkg/matrix/rtc"
 	"wa-rtc-bridge/pkg/media"
+	"wa-rtc-bridge/pkg/rotate"
 )
 
 // order records the teardown steps of fakeMembership and fakeLK in sequence.
@@ -88,6 +89,15 @@ func (l *fakeLK) Close() {
 	}
 }
 
+// fakeStage is the camera's rotate stage: it records its Close.
+type fakeStage struct {
+	frames
+	o *order
+}
+
+func (s *fakeStage) Take() rotate.Stats { return rotate.Stats{Frames: 3, Starts: 1} }
+func (s *fakeStage) Close()             { s.o.add("rotate close") }
+
 func newTestCall(t *testing.T, cli *mautrix.Client, members []id.UserID) (*matrixCall, *fakeLK, *order) {
 	t.Helper()
 	if cli == nil {
@@ -111,14 +121,18 @@ func waitDone(t *testing.T, c *matrixCall) {
 }
 
 // Leave like a real client: the membership first (Element stops showing and ringing),
-// then LiveKit; once only.
+// then the camera's rotate stage, then LiveKit; once only.
 func TestMatrixHangupOrder(t *testing.T) {
 	c, _, o := newTestCall(t, nil, nil)
+	c.rot = &fakeStage{o: o}
+	if s := c.Stats(); s.Rotate != (rotate.Stats{Frames: 3, Starts: 1}) {
+		t.Errorf("Stats.Rotate = %+v", s.Rotate)
+	}
 	c.Hangup("missed")
 	c.Hangup("again")
 	waitDone(t, c)
-	if got := o.get(); !slices.Equal(got, []string{"leave", "close"}) {
-		t.Errorf("teardown = %q, want leave, close", got)
+	if got := o.get(); !slices.Equal(got, []string{"leave", "rotate close", "close"}) {
+		t.Errorf("teardown = %q, want leave, rotate close, close", got)
 	}
 	if c.EndReason() != "missed" {
 		t.Errorf("EndReason = %q", c.EndReason())

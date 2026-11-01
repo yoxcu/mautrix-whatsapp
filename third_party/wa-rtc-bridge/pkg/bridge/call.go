@@ -14,6 +14,7 @@ import (
 	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/matrix/rtc"
 	"wa-rtc-bridge/pkg/media"
+	"wa-rtc-bridge/pkg/rotate"
 )
 
 const (
@@ -247,10 +248,13 @@ type videoTotals struct {
 	lkPublished, lkBound, lkSubscribed bool
 	lkFrames, lkDropped, lkSPSInserted int
 	lkRequests                         int // keyframe requests from LiveKit
+
+	rotFrames, rotStarts, rotDropped int // the rotate stage's (m6-plan §14.6)
+	rotFailed                        bool
 }
 
 // add counts one interval's video stats.
-func (t *videoTotals) add(v media.VideoRxStats, l lk.VideoStats) {
+func (t *videoTotals) add(v media.VideoRxStats, l lk.VideoStats, rot rotate.Stats) {
 	t.frames += v.Frames
 	t.keyFrames += v.KeyFrames
 	t.maxGap = max(t.maxGap, v.MaxGap)
@@ -264,6 +268,10 @@ func (t *videoTotals) add(v media.VideoRxStats, l lk.VideoStats) {
 	t.lkDropped += l.Dropped()
 	t.lkSPSInserted += l.SPSInserted
 	t.lkRequests += l.KeyframeRequests
+	t.rotFrames += rot.Frames
+	t.rotStarts += rot.Starts
+	t.rotDropped += rot.Dropped
+	t.rotFailed = t.rotFailed || rot.Failed
 }
 
 func newCallState(ctx context.Context, room MatrixRoom, o CallOptions, dir direction) *callState {
@@ -300,7 +308,8 @@ func (r *callState) run(start string, events <-chan *event.Event, setup func() b
 
 // over logs the call over line, the call log (m5-plan §10): the result, the latencies
 // of the steps that happened and the run's totals; the video fields only for a call
-// with video frames (m6-plan §7).
+// with video frames (m6-plan §7), the rotate stage's only for one that needed a turn
+// (§14.6).
 func (r *callState) over() {
 	o, t := r.out, r.totals
 	e := r.log.Info().Str("result", string(o.Result)).Str("reason", o.Reason)
@@ -331,6 +340,12 @@ func (r *callState) over() {
 			Int("lk_video_frames", v.lkFrames).Int("lk_video_dropped", v.lkDropped).
 			Int("lk_sps_inserted", v.lkSPSInserted).Int("lk_keyframe_requests", v.lkRequests).
 			Int("video_keyframe_requests", v.requests).Bool("lk_camera_subscribed", v.lkSubscribed)
+	}
+	if v.rotStarts > 0 || v.rotFailed { // a call that needed a turn
+		e.Int("rotate_frames", v.rotFrames).Int("rotate_starts", v.rotStarts).Int("rotate_dropped", v.rotDropped)
+		if v.rotFailed {
+			e.Bool("rotate_failed", true)
+		}
 	}
 	e.Msg("call over")
 }
@@ -664,7 +679,7 @@ func (r *callState) stats(now time.Time) Stats {
 	}
 	r.totals.keepAliveErrors += s.Matrix.Membership.RestartErrors
 	r.totals.rejoins += s.Matrix.Membership.Rejoins
-	r.totals.video.add(s.WAVideo, s.Matrix.LK.Video)
+	r.totals.video.add(s.WAVideo, s.Matrix.LK.Video, s.Matrix.Rotate)
 	if r.o.OnStats != nil {
 		r.o.OnStats(now, s)
 	}
