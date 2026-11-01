@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -38,12 +39,16 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"gopkg.in/yaml.v3"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
+	"maunium.net/go/mautrix/bridgev2/commands"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/matrix"
 	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/format"
+	"maunium.net/go/mautrix/id"
 
 	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/logid"
@@ -178,11 +183,11 @@ func testConnector(t *testing.T, cfg portal.Config, async bool) (*WhatsAppConnec
 		Config: &bridgeconfig.Config{}, EventProcessor: appservice.NewEventProcessor(as)}
 	mc.Config.AppService.AsyncTransactions = async
 	mc.EventProcessor.ExecMode = appservice.Sync
-	wa := &WhatsAppConnector{
-		Bridge: &bridgev2.Bridge{Log: log, Matrix: mc, DB: bdb, Config: &bridgeconfig.BridgeConfig{},
-			BackgroundCtx: ctx},
-		DeviceStore: devices,
-	}
+	br := &bridgev2.Bridge{Log: log, Matrix: mc, DB: bdb, Config: &bridgeconfig.BridgeConfig{CommandPrefix: "!wa"},
+		BackgroundCtx: ctx}
+	br.Commands = commands.NewProcessor(br) // as bridgev2 sets it before Init
+	wa := &WhatsAppConnector{Bridge: br, DeviceStore: devices}
+	br.Network = wa
 	wa.Config.Calls = cfg
 	wa.Config.HistorySync.MediaRequests.MaxAsyncHandle = 1
 	wa.initCalls()
@@ -227,6 +232,66 @@ func TestInitCalls(t *testing.T) {
 			t.Error("a hub without the appservice connector")
 		}
 	})
+}
+
+// fakeBot is the bridge bot as commands.Event.Reply uses it: it records the replies.
+type fakeBot struct {
+	bridgev2.MatrixAPI
+	replies []string
+}
+
+func (b *fakeBot) SendMessage(_ context.Context, _ id.RoomID, _ event.Type, content *event.Content,
+	_ *bridgev2.MatrixSendExtra) (*mautrix.RespSendEvent, error) {
+	b.replies = append(b.replies, content.Parsed.(*event.MessageEventContent).Body)
+	return &mautrix.RespSendEvent{EventID: "$reply"}, nil
+}
+
+// TestCallsCommand: the calls command is registered with calls enabled only (its help
+// line in the bridge's style), and its replies are the hub's, with the value stored in the
+// real bridge DB through kvAdapter.
+func TestCallsCommand(t *testing.T) {
+	ctx := context.Background()
+	user := func(wa *WhatsAppConnector) *bridgev2.User {
+		return &bridgev2.User{User: &database.User{MXID: "@bob:example.com", ManagementRoom: "!mgmt:example.com"},
+			Bridge: wa.Bridge}
+	}
+	const helpLine = "**calls** [off/voice/video] - Show or change how your WhatsApp calls are bridged: off, voice or " +
+		"video (the default).\n"
+	for _, enabled := range []bool{false, true} {
+		wa, _, _ := testConnector(t, portal.Config{Enabled: enabled}, false)
+		u := user(wa)
+		help := commands.FormatHelp(&commands.Event{Bridge: wa.Bridge, Processor: wa.Bridge.Commands.(*commands.Processor),
+			User: u, RoomID: u.ManagementRoom})
+		if got := strings.Contains(help, "#### Calls\n"+helpLine); got != enabled {
+			t.Errorf("calls enabled %v: the help has the calls line: %v\n%s", enabled, got, help)
+		}
+	}
+
+	wa, _, _ := testConnector(t, portal.Config{Enabled: true}, false)
+	bot := &fakeBot{}
+	log := zerolog.Nop()
+	u := user(wa)
+	ce := &commands.Event{Bot: bot, Bridge: wa.Bridge, User: u, Ctx: ctx, RoomID: u.ManagementRoom,
+		OrigRoomID: u.ManagementRoom, Command: "calls", Log: &log}
+	cmdCalls.Run(ce) // bob has no login
+	ce.Args = []string{"voice"}
+	cmdCalls.Func(ce)
+	ce.Args = nil
+	cmdCalls.Func(ce)
+	want := []string{"That command requires you to be logged in.",
+		"Your WhatsApp calls: **voice**, from the next call on. WhatsApp calls ring in Matrix as voice calls, video " +
+			"calls too (without the contact's camera).",
+		"Your WhatsApp calls: **voice**. WhatsApp calls ring in Matrix as voice calls, video calls too (without the " +
+			"contact's camera). Change it with `!wa calls off`, `!wa calls voice` or `!wa calls video`."}
+	for i := range want {
+		want[i] = format.RenderMarkdown(want[i], true, false).Body
+	}
+	if !slices.Equal(bot.replies, want) {
+		t.Errorf("replies\n%q\nwant\n%q", bot.replies, want)
+	}
+	if v, err := wa.Bridge.DB.KV.GetWithError(ctx, "wa_rtc_calls_setting:@bob:example.com"); v != "voice" || err != nil {
+		t.Errorf("stored %q, %v", v, err)
+	}
 }
 
 // oldTrigger is a call.member from bob as the appservice delivers it, sent a minute ago:

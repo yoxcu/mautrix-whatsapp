@@ -32,6 +32,7 @@ import (
 	up "go.mau.fi/util/configupgrade"
 	"go.mau.fi/whatsmeow/types"
 	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/commands"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/matrix"
 	"maunium.net/go/mautrix/bridgev2/networkid"
@@ -62,8 +63,9 @@ func upgradeCallsConfig(h up.Helper) {
 
 // initCalls makes the call hub at the end of Init, after Matrix.Init and before Start:
 // the Matrix event handlers must be registered before the appservice starts (the
-// EventProcessor's handler map has no lock). Bridge.Background is not known yet here
-// (RunOnce sets it after Init), so attachCalls and onCallEvent check it.
+// EventProcessor's handler map has no lock), and so must the calls command (the command
+// processor's map has none either). Bridge.Background is not known yet here (RunOnce sets
+// it after Init), so attachCalls and onCallEvent check it.
 func (wa *WhatsAppConnector) initCalls() {
 	if !wa.Config.Calls.Enabled {
 		wa.Bridge.Log.Info().Msg("calls disabled (config)")
@@ -87,11 +89,34 @@ func (wa *WhatsAppConnector) initCalls() {
 		Resolver:  callResolver{wa: wa, mc: mc},
 		KV:        kvAdapter{wa.Bridge.DB.KV},
 		HTTP:      &http.Client{},
+		// The bot's texts name the calls command with it: in a portal only a prefixed
+		// message is a command.
+		CommandPrefix: wa.Bridge.Config.CommandPrefix,
 	}, wa.Bridge.Log.With().Str("component", "calls").Logger())
 	for _, t := range wa.calls.EventTypes() {
 		mc.EventProcessor.On(t, wa.onCallEvent)
 	}
+	// Only with calls enabled: off is upstream, which has no such command.
+	wa.Bridge.Commands.(*commands.Processor).AddHandlers(cmdCalls)
 	wa.Bridge.Log.Info().Msg("calls enabled")
+}
+
+// HelpSectionCalls is the calls command's help section, after upstream's "Group invites".
+var HelpSectionCalls = commands.HelpSection{Name: "Calls", Order: 26}
+
+// cmdCalls shows or changes the sender's call setting (m6-plan D21: off, voice or video,
+// per Matrix account, from the next call on); the hub has the texts and the store.
+var cmdCalls = &commands.FullHandler{
+	Func: func(ce *commands.Event) {
+		ce.Reply(ce.Bridge.Network.(*WhatsAppConnector).calls.Command(ce.Ctx, ce.User.MXID, ce.Args))
+	},
+	Name: portal.CommandName,
+	Help: commands.HelpMeta{
+		Section:     HelpSectionCalls,
+		Description: portal.CommandHelp,
+		Args:        portal.CommandArgs,
+	},
+	RequiresLogin: true,
 }
 
 // onCallEvent is the hub's Matrix event handler; inert in push-only runs (RunOnce).
