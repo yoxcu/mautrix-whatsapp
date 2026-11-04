@@ -165,19 +165,14 @@ func resolved(number string, resp []types.IsOnWhatsAppResponse) (types.JID, erro
 	return resp[0].JID, nil
 }
 
-// Dial places a 1:1 voice call to jid (a LID or a phone-number JID, as from Resolve)
-// and wires it as a Leg; it returns once the offer is sent. Leg.Accepted is closed when
-// the callee accepts, Done when the call ends unanswered (rejected, the callee's
-// terminate, refused by the server). meowcaller starts media at the offer ack, while it
-// still rings: the leg's source is pulled (silence until Play) from then on. Dial fails
-// if any one of the callee's devices cannot be keyed.
-func (s *Session) Dial(ctx context.Context, jid types.JID, log zerolog.Logger) (*Leg, error) {
-	return s.DialWith(ctx, jid, meowcaller.CallOptions{}, log)
-}
-
-// DialWith is Dial with meowcaller's call options: wa-test -video places a video call.
-func (s *Session) DialWith(ctx context.Context, jid types.JID, opts meowcaller.CallOptions, log zerolog.Logger) (*Leg, error) {
-	call, err := s.Calls.CallWithOptions(ctx, jid.String(), opts)
+// Dial places a 1:1 call to jid (a LID or a phone-number JID, as from Resolve), a video
+// call if video, and wires it as a Leg; it returns once the offer is sent. Leg.Accepted
+// is closed when the callee accepts, Done when the call ends unanswered (rejected, the
+// callee's terminate, refused by the server). meowcaller starts media at the offer ack,
+// while it still rings: the leg's source is pulled (silence until Play) from then on.
+// Dial fails if any one of the callee's devices cannot be keyed.
+func (s *Session) Dial(ctx context.Context, jid types.JID, video bool, log zerolog.Logger) (*Leg, error) {
+	call, err := s.Calls.CallWithOptions(ctx, jid.String(), meowcaller.CallOptions{Video: video})
 	if err != nil {
 		return nil, fmt.Errorf("place call: %w", err)
 	}

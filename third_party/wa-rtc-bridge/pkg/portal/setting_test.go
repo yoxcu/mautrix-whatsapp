@@ -86,24 +86,27 @@ func TestCommand(t *testing.T) {
 	e := newEnv(t, Config{})
 	ctx := context.Background()
 	const change = " Change it with `!wa calls off`, `!wa calls voice` or `!wa calls video`."
+	// The fork's glue test asserts the voice text too (m7-plan D33, S11).
+	const (
+		video = "Calls ring in Matrix; a video call rings as one, shows the contact's camera, and the contact sees " +
+			"yours while it is on."
+		voice = "Calls ring in Matrix as voice calls, video calls included (you don't see the contact's camera, and " +
+			"they don't see yours)."
+	)
 	for _, tc := range []struct {
 		args []string
 		want string
 	}{
-		{nil, "Your WhatsApp calls: **video**. Calls ring in Matrix; a video call rings as one and shows the " +
-			"contact's camera." + change},
-		{[]string{"voice"}, "Your WhatsApp calls: **voice**, from the next call on. Calls ring in Matrix as voice " +
-			"calls, video calls included (you don't see the contact's camera)."},
-		{nil, "Your WhatsApp calls: **voice**. Calls ring in Matrix as voice calls, video calls included (you don't " +
-			"see the contact's camera)." + change},
+		{nil, "Your WhatsApp calls: **video**. " + video + change},
+		{[]string{"voice"}, "Your WhatsApp calls: **voice**, from the next call on. " + voice},
+		{nil, "Your WhatsApp calls: **voice**. " + voice + change},
 		{[]string{"OFF"}, "Your WhatsApp calls: **off**, from the next call on. Calls are not bridged: they ring " +
 			"only on your phone, and you cannot call from Matrix."},
 		{nil, "Your WhatsApp calls: **off**. Calls are not bridged: they ring only on your phone, and you cannot " +
 			"call from Matrix." + change},
 		{[]string{"maybe"}, "Usage: `!wa calls [off/voice/video]`"},
 		{[]string{"video", "now"}, "Usage: `!wa calls [off/voice/video]`"},
-		{[]string{"Video"}, "Your WhatsApp calls: **video**, from the next call on. Calls ring in Matrix; a video " +
-			"call rings as one and shows the contact's camera."},
+		{[]string{"Video"}, "Your WhatsApp calls: **video**, from the next call on. " + video},
 	} {
 		if got := e.h.Command(ctx, owner, tc.args); got != tc.want {
 			t.Errorf("calls %q:\n got %q\nwant %q", tc.args, got, tc.want)

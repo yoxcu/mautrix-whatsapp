@@ -405,12 +405,13 @@ func newFakeSession() *fakeSession { return &fakeSession{legs: make(chan *fakeLe
 
 func (s *fakeSession) Connected() bool { return !s.disconnected.Load() }
 
-func (s *fakeSession) Dial(context.Context, types.JID, zerolog.Logger) (bridge.OutboundLeg, error) {
+func (s *fakeSession) Dial(_ context.Context, _ types.JID, video bool, _ zerolog.Logger) (bridge.OutboundLeg, error) {
 	s.dials.Add(1)
 	if s.dialErr != nil {
 		return nil, s.dialErr
 	}
 	leg := newFakeLeg()
+	leg.video = video
 	s.legs <- leg
 	return leg, nil
 }
@@ -423,6 +424,7 @@ func (s *fakeSession) LID(_ context.Context, peer types.JID) types.JID { return 
 type fakeLeg struct {
 	ready, accepted, done chan struct{}
 	out                   media.Source
+	video                 bool // outbound: dialled as a WhatsApp video call
 
 	mu       sync.Mutex
 	log      []string // "answer", "reject", "hangup <reason>"
@@ -785,9 +787,17 @@ func notification(room id.RoomID, sender id.UserID, member id.EventID) *event.Ev
 			"m.relates_to": map[string]any{"rel_type": "m.reference", "event_id": string(member)}}}}
 }
 
-// owner joins (the trigger) as the owner's device DEV.
-func (e *env) ownerJoins(room id.RoomID) *event.Event {
+// owner joins (the trigger) as the owner's device DEV, with the "audio" intent.
+func (e *env) ownerJoins(room id.RoomID) *event.Event { return e.ownerCalls(room, rtc.IntentAudio) }
+
+// ownerCalls is ownerJoins with intent as the membership's m.call.intent ("" = none).
+func (e *env) ownerCalls(room id.RoomID, intent rtc.Intent) *event.Event {
 	evt := member(room, owner, "DEV", true, 0)
+	if intent == "" {
+		delete(evt.Content.Raw, "m.call.intent")
+	} else {
+		evt.Content.Raw["m.call.intent"] = string(intent)
+	}
 	e.hs.mu.Lock()
 	e.hs.setState(room, rtc.CallMemberType, *evt.StateKey, owner, evt.Content.Raw)
 	e.hs.mu.Unlock()

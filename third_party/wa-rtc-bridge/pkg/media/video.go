@@ -1,6 +1,7 @@
 package media
 
 import (
+	"encoding/binary"
 	"sync"
 	"time"
 )
@@ -20,6 +21,46 @@ type VideoFrame struct {
 	// Orientation is the clockwise quarter turns (0-3) that show the frame upright, -1
 	// unknown: the leg's best value (pkg/wa decides it).
 	Orientation int
+}
+
+// VP8Frame is one VP8 frame of a Matrix camera, whole, as pkg/lk assembles it from RTP:
+// the hop from pkg/lk to the VP8 stage (pkg/transcode), which transcodes it to the
+// VideoFrames WhatsApp gets (m7-plan D36).
+type VP8Frame struct {
+	Data    []byte    // owned by the receiver
+	RTPTime uint32    // the sender's 90 kHz RTP timestamp
+	At      time.Time // arrival
+	Key     bool      // a VP8 key frame
+	// W, H are a key frame's size, parsed once by pkg/lk, which hands no key frame under
+	// 16×16 (the SFU's 8×8 blanks before an unpublish carry no picture); else 0.
+	W, H int
+}
+
+// IVF is the file format VP8 frames take to ffmpeg's ivf demuxer: a file header, then
+// each frame after its size and pts. The VP8 stage feeds ffmpeg with it, lk-test records
+// a camera in it and scripts/ivfpar writes the stage's test clips: one writer for all.
+
+// IVFFrameCount is the offset of the header's frame count (uint32, little endian).
+const IVFFrameCount = 24
+
+// IVFHeader is the file header for VP8 frames of w×h in the time base 1/timeBase, with
+// the frame count 0: a stream has no end yet (a file may set it at IVFFrameCount).
+func IVFHeader(w, h, timeBase int) []byte {
+	hdr := make([]byte, 32)
+	copy(hdr, "DKIF")
+	binary.LittleEndian.PutUint16(hdr[6:], 32)
+	copy(hdr[8:], "VP80")
+	binary.LittleEndian.PutUint16(hdr[12:], uint16(w))
+	binary.LittleEndian.PutUint16(hdr[14:], uint16(h))
+	binary.LittleEndian.PutUint32(hdr[16:], uint32(timeBase))
+	binary.LittleEndian.PutUint32(hdr[20:], 1)
+	return hdr
+}
+
+// AppendIVF appends one IVF frame, data at pts, to dst.
+func AppendIVF(dst []byte, pts uint64, data []byte) []byte {
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(data)))
+	return append(binary.LittleEndian.AppendUint64(dst, pts), data...)
 }
 
 // VideoSink is pushed encoded video. Its methods never block.
@@ -83,6 +124,48 @@ type VideoRxStats struct {
 	LastRaw           int  // the last stanza's raw state, -1 none yet
 	CameraOff         bool // a camera-off stanza (raw 0 or 6) came in this interval
 	KeyframeRequests  int  // RequestKeyframe calls passed on to the far side
+}
+
+// VideoTxStats are a video target's counters for what it sends to its far side, since
+// the previous take (m7-plan §5). Every frame written to it is taken, failed, dropped
+// for one reason, or still queued.
+type VideoTxStats struct {
+	Frames int // written to the target
+	Taken  int // handed to the far side's sender and taken: what it packetizes
+	Errors int // handed and refused (the call's media had ended)
+	// Dropped by the target itself, so that a handed frame is a packetized one (D30).
+	DroppedBeforeAnswer int // before the answer
+	DroppedOff          int // while the source says our camera is off
+	DroppedGated        int // while our camera-on announcement is on its way
+	DroppedVoice        int // in a voice call
+	DroppedWaitIDR      int // while the far side waits for an IDR
+	DroppedQueue        int // the queue was full
+	IDRs                int // of Taken
+	KeyframeRequests    int // the far side's, passed on to the source
+	OwnRequests         int // the target's own, to the source: after a turn-on, while it waits for an IDR
+	// MaxKeyframeWait is the longest time from the first request of a wait to the IDR
+	// that ended it.
+	MaxKeyframeWait     time.Duration
+	CameraOn, CameraOff int // our camera announced on, off
+}
+
+// Add sums b into s; MaxKeyframeWait is the longer of the two.
+func (s *VideoTxStats) Add(b VideoTxStats) {
+	s.Frames += b.Frames
+	s.Taken += b.Taken
+	s.Errors += b.Errors
+	s.DroppedBeforeAnswer += b.DroppedBeforeAnswer
+	s.DroppedOff += b.DroppedOff
+	s.DroppedGated += b.DroppedGated
+	s.DroppedVoice += b.DroppedVoice
+	s.DroppedWaitIDR += b.DroppedWaitIDR
+	s.DroppedQueue += b.DroppedQueue
+	s.IDRs += b.IDRs
+	s.KeyframeRequests += b.KeyframeRequests
+	s.OwnRequests += b.OwnRequests
+	s.MaxKeyframeWait = max(s.MaxKeyframeWait, b.MaxKeyframeWait)
+	s.CameraOn += b.CameraOn
+	s.CameraOff += b.CameraOff
 }
 
 // Kept is what a source's next take starts from: the fields kept across takes, with

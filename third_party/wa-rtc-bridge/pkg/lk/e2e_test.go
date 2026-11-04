@@ -9,12 +9,8 @@ package lk
 // D15's two SFU facts: (a) a bound camera track without RTP is shown to no one, (b) once
 // frames flow it appears, unmuted at the first written key frame, labelled 42e01f
 // packetization-mode 1, and carries the clip's access units unchanged. No Matrix: the
-// test makes its own room and tokens with the server's key. The harness script
-// /home/vscode/.cache/m0-local/tests/m6/lk-camera.sh sets
-//
-//	WA_RTC_E2E_LK_URL     the SFU's signalling URL (ws://127.0.0.1:7880)
-//	WA_RTC_E2E_LK_KEY     LIVEKIT_KEY of the harness
-//	WA_RTC_E2E_LK_SECRET  LIVEKIT_SECRET of the harness
+// test makes its own room and tokens with the server's key (harnessSFU). The harness
+// script /home/vscode/.cache/m0-local/tests/m6/lk-camera.sh runs it.
 
 import (
 	"bytes"
@@ -38,28 +34,44 @@ import (
 	"wa-rtc-bridge/pkg/media"
 )
 
-func TestE2ECamera(t *testing.T) {
+// e2eSFU is the harness's livekit-server, as its scripts pass it:
+//
+//	WA_RTC_E2E_LK_URL     the SFU's signalling URL (ws://127.0.0.1:7880)
+//	WA_RTC_E2E_LK_KEY     LIVEKIT_KEY of the harness
+//	WA_RTC_E2E_LK_SECRET  LIVEKIT_SECRET of the harness
+type e2eSFU struct {
+	url, key, secret string
+	rs               *lksdk.RoomServiceClient
+	log              zerolog.Logger
+}
+
+// harnessSFU reads the environment, or skips the test with the name of the script that
+// sets it.
+func harnessSFU(t *testing.T, script string) e2eSFU {
 	get := func(k string) string {
 		v := os.Getenv(k)
 		if v == "" {
-			t.Skipf("%s not set: run /home/vscode/.cache/m0-local/tests/m6/lk-camera.sh", k)
+			t.Skipf("%s not set: run /home/vscode/.cache/m0-local/tests/%s", k, script)
 		}
 		return v
 	}
-	url, key, secret := get("WA_RTC_E2E_LK_URL"), get("WA_RTC_E2E_LK_KEY"), get("WA_RTC_E2E_LK_SECRET")
-	clip := mainClip(t)
-	log := zerolog.New(zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: "15:04:05.000"}).With().Timestamp().Logger()
-	SetSDKLogger(log.Level(zerolog.WarnLevel))
-	ctx := t.Context()
+	s := e2eSFU{url: get("WA_RTC_E2E_LK_URL"), key: get("WA_RTC_E2E_LK_KEY"), secret: get("WA_RTC_E2E_LK_SECRET")}
+	s.rs = lksdk.NewRoomServiceClient(strings.Replace(s.url, "ws", "http", 1), s.key, s.secret)
+	s.log = zerolog.New(zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: "15:04:05.000"}).With().Timestamp().Logger()
+	SetSDKLogger(s.log.Level(zerolog.WarnLevel))
+	return s
+}
 
-	name := fmt.Sprintf("wa-rtc-e2e-camera-%d", time.Now().UnixNano())
-	rs := lksdk.NewRoomServiceClient(strings.Replace(url, "ws", "http", 1), key, secret)
-	if _, err := rs.CreateRoom(ctx, &livekit.CreateRoomRequest{Name: name, EmptyTimeout: 30}); err != nil {
-		t.Fatalf("create room: %v", err) // the harness has auto_create off
+// room creates a LiveKit room for one test (the harness has auto_create off), deleted at
+// its end, and returns its name and a token maker for it.
+func (s e2eSFU) room(t *testing.T, prefix string) (name string, token func(identity string) string) {
+	name = fmt.Sprintf("wa-rtc-e2e-%s-%d", prefix, time.Now().UnixNano())
+	if _, err := s.rs.CreateRoom(t.Context(), &livekit.CreateRoomRequest{Name: name, EmptyTimeout: 30}); err != nil {
+		t.Fatalf("create room: %v", err)
 	}
-	defer rs.DeleteRoom(context.Background(), &livekit.DeleteRoomRequest{Room: name})
-	token := func(identity string) string {
-		at := auth.NewAccessToken(key, secret)
+	t.Cleanup(func() { s.rs.DeleteRoom(context.Background(), &livekit.DeleteRoomRequest{Room: name}) })
+	return name, func(identity string) string {
+		at := auth.NewAccessToken(s.key, s.secret)
 		at.SetVideoGrant(&auth.VideoGrant{RoomJoin: true, Room: name}).SetIdentity(identity).SetValidFor(time.Hour)
 		jwt, err := at.ToJWT()
 		if err != nil {
@@ -67,6 +79,14 @@ func TestE2ECamera(t *testing.T) {
 		}
 		return jwt
 	}
+}
+
+func TestE2ECamera(t *testing.T) {
+	sfu := harnessSFU(t, "m6/lk-camera.sh")
+	url, rs, log := sfu.url, sfu.rs, sfu.log
+	clip := mainClip(t)
+	ctx := t.Context()
+	name, token := sfu.room(t, "camera")
 
 	bot, err := Join(ctx, Options{URL: url, Token: token("bot"), Log: log.With().Str("leg", "bot").Logger()})
 	if err != nil {
@@ -87,7 +107,7 @@ func TestE2ECamera(t *testing.T) {
 	// (a) Bound, muted, no RTP: invisible for 10 s.
 	var bound bool
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
-		bound = bound || bot.Take().Video.Bound
+		bound = bound || bot.Take().OurCamera.Bound
 	}
 	if !bound {
 		t.Fatal("(a) camera track not bound within 10 s")
@@ -144,7 +164,7 @@ func TestE2ECamera(t *testing.T) {
 			t.Fatalf("(b) RTP delta %d at unit %d, want 6000", u.RTP-units[i-1].RTP, i)
 		}
 	}
-	st := bot.Take().Video
+	st := bot.Take().OurCamera
 	if st.Muted || !st.Subscribed || st.Errors != 0 {
 		t.Fatalf("(b) bot camera stats %+v", st)
 	}

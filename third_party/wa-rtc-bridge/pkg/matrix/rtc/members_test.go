@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
 
@@ -106,5 +107,28 @@ func TestCallMembers(t *testing.T) {
 	f.reply("GET /_matrix/client/v3/rooms/!room:hs/state", 403, errBody("M_FORBIDDEN"))
 	if _, err := CallMembers(context.Background(), f.client(), room, time.Now()); err == nil {
 		t.Fatal("no error")
+	}
+}
+
+// MemberIntent reads m.call.intent of a call.member, whatever it says; none is "".
+func TestMemberIntent(t *testing.T) {
+	key := "_@bob:hs_DEV_m.call"
+	evt := func(typ event.Type, content map[string]any) *event.Event {
+		return &event.Event{Type: typ, StateKey: &key, Content: event.Content{Raw: content}}
+	}
+	for _, tc := range []struct {
+		evt  *event.Event
+		want Intent
+	}{
+		{evt(CallMemberEventType, MemberContent("@bob:hs", "DEV", "https://lk", "!r:hs", IntentVideo)), IntentVideo},
+		{evt(CallMemberEventType, MemberContent("@bob:hs", "DEV", "https://lk", "!r:hs", IntentAudio)), IntentAudio},
+		{evt(CallMemberEventType, map[string]any{"application": "m.call"}), ""},
+		{evt(CallMemberEventType, map[string]any{}), ""}, // a leave
+		{evt(CallMemberEventType, map[string]any{"m.call.intent": 7}), ""},
+		{evt(event.StateMember, map[string]any{"m.call.intent": "video"}), ""},
+	} {
+		if got := MemberIntent(tc.evt); got != tc.want {
+			t.Errorf("%v: %q, want %q", tc.evt.Content.Raw, got, tc.want)
+		}
 	}
 }

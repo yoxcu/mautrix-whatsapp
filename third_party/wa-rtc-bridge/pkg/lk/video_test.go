@@ -492,8 +492,8 @@ func TestPublishVideo(t *testing.T) {
 	cb := r.callbacks()
 	cb.OnLocalTrackSubscribed(lksdk.NewLocalTrackPublication(lksdk.TrackKindVideo, p.publishedCam.(*lksdk.LocalTrack),
 		lksdk.TrackPublicationOptions{}, nil, nil), nil)
-	if st := r.Take(); !st.Video.Subscribed || st.RemoteSubscribedToUs || !st.Video.Published || !st.Video.Muted {
-		t.Fatalf("camera subscribed: %+v", st.Video)
+	if st := r.Take(); !st.OurCamera.Subscribed || st.RemoteSubscribedToUs || !st.OurCamera.Published || !st.OurCamera.Muted {
+		t.Fatalf("camera subscribed: %+v", st.OurCamera)
 	}
 	cb.OnLocalTrackSubscribed(lksdk.NewLocalTrackPublication(lksdk.TrackKindAudio, micTrack,
 		lksdk.TrackPublicationOptions{}, nil, nil), nil)
@@ -508,7 +508,7 @@ func TestPublishVideo(t *testing.T) {
 	cam := r.camera
 	cam.w = w
 	cam.onBind()
-	waitFor(t, func() bool { return r.Take().Video.Bound })
+	waitFor(t, func() bool { return r.Take().OurCamera.Bound })
 	sink.WriteVideo(media.VideoFrame{AU: clip[0], RTPTime: 1, At: time.Now()})
 	waitFor(t, func() bool { return len(w.samples()) > 0 })
 	start := time.Now()
@@ -543,7 +543,7 @@ func TestPublishVideoFails(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("err = %v", err)
 	}
-	if r.camera != nil || clk.Tickers() != 0 || r.Take().Video.Published {
+	if r.camera != nil || clk.Tickers() != 0 || r.Take().OurCamera.Published {
 		t.Fatal("a failed publish left the camera registered or its writer running")
 	}
 	start := time.Now()

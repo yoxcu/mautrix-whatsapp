@@ -5,7 +5,9 @@
 // camera that loops pkg/media's Main test clip and answers keyframe requests the way a
 // phone that honours PLI would, and Subscriber, an in-process LiveKit participant in
 // Element Call's single-PeerConnection mode that watches a camera track and assembles
-// its access units. Decode checks a recording with the container's ffmpeg. Every file
+// its access units, and (M7) Publisher, a Matrix user's VP8 simulcast camera, and
+// Capture, the fake WhatsApp leg's video target, which records what the bridge sends
+// toward the phone. Decode checks a recording with the container's ffmpeg. Every file
 // carries the e2e build tag, so the package exists only for those tests (and is skipped
 // by the offline build, also in the fork).
 package e2evideo
@@ -68,7 +70,8 @@ type Write struct {
 	Answer bool // the IDR that answered a keyframe request (not the clip's periodic one)
 }
 
-// Source is the fake far side's camera: a bridge.VideoSource (embed it in a fake leg).
+// Source is the fake far side's camera: a bridge.VideoSource with the WhatsApp leg's
+// video extras (embed it in a fake leg).
 // Once started it writes the clip, looped, at 15 fps with RTP time +6000 per frame; its
 // RTP clock runs on while it pauses, as a sender's does. A keyframe request is answered
 // on the next frame by jumping to the clip's next IDR, but only while it writes: one
@@ -103,7 +106,7 @@ func NewSource(clip [][]byte) *Source {
 // SendVideoTo implements bridge.VideoSource.
 func (s *Source) SendVideoTo(sink media.VideoSink) { s.out.Set(sink) }
 
-// RefuseVideo implements bridge.VideoSource: it counts the call (VideoRefusals).
+// RefuseVideo is the WhatsApp leg's: it counts the call (VideoRefusals).
 func (s *Source) RefuseVideo() {
 	s.mu.Lock()
 	s.refused++
@@ -130,14 +133,14 @@ func (s *Source) RequestKeyframe() {
 	}
 }
 
-// VideoStats implements bridge.VideoSource, with what a fake knows: the frames, the
-// requests, the start, the camera-off calls.
-func (s *Source) VideoStats() media.VideoRxStats {
+// VideoStats is the WhatsApp leg's, with what a fake knows: the frames, the requests,
+// the start, the camera-off calls; it sends nothing.
+func (s *Source) VideoStats() (media.VideoRxStats, media.VideoTxStats) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st := s.st
 	s.st = st.Kept()
-	return st
+	return st, media.VideoTxStats{}
 }
 
 // Start starts (or resumes) writing from the clip's current position, the first IDR
@@ -357,6 +360,14 @@ type Subscriber struct {
 // disconnects at the end of the test.
 func Join(t testing.TB, url, token string, log zerolog.Logger) *Subscriber {
 	t.Helper()
+	return JoinWatching(t, url, token, "", log)
+}
+
+// JoinWatching is Join for a viewer that subscribes only to the video of the participant
+// identity ("": anyone's), as a call where the human publishes a camera of their own
+// (m7-plan E7).
+func JoinWatching(t testing.TB, url, token, identity string, log zerolog.Logger) *Subscriber {
+	t.Helper()
 	s := &Subscriber{log: log}
 	note := func(what string, pub lksdk.TrackPublication, rp lksdk.Participant) {
 		e := Event{At: time.Now(), What: what, Identity: rp.Identity(), Kind: pub.Kind(), Source: pub.Source(), Muted: pub.IsMuted()}
@@ -369,7 +380,7 @@ func Join(t testing.TB, url, token string, log zerolog.Logger) *Subscriber {
 	cb := &lksdk.RoomCallback{ParticipantCallback: lksdk.ParticipantCallback{
 		OnTrackPublished: func(pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
 			note("published", pub, rp)
-			if pub.Kind() == lksdk.TrackKindVideo {
+			if pub.Kind() == lksdk.TrackKindVideo && (identity == "" || rp.Identity() == identity) {
 				if err := pub.SetSubscribed(true); err != nil {
 					log.Error().Err(err).Msg("subscriber: subscribe to the video track failed")
 				}
@@ -392,11 +403,12 @@ func Join(t testing.TB, url, token string, log zerolog.Logger) *Subscriber {
 			}
 		},
 	}}
-	// One retry: now and then lksdk's single-PeerConnection client fails to apply an
+	// Two retries: now and then lksdk's single-PeerConnection client fails to apply an
 	// answer ("could not set remote description: … stable->SetRemote(answer)->stable") and
-	// its connect times out; a new room then connects (once in about 25 joins here).
+	// its connect times out; a new room then connects (once in about 25 joins here, and
+	// once twice in a row: m7-plan row S10).
 	var err error
-	for try := range 2 {
+	for try := range 3 {
 		s.room = lksdk.NewRoom(cb)
 		if err = s.room.JoinWithToken(url, token, lksdk.WithSinglePeerConnection(), lksdk.WithAutoSubscribe(false)); err == nil {
 			break

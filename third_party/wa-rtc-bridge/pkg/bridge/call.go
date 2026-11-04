@@ -14,7 +14,7 @@ import (
 	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/matrix/rtc"
 	"wa-rtc-bridge/pkg/media"
-	"wa-rtc-bridge/pkg/rotate"
+	"wa-rtc-bridge/pkg/transcode"
 )
 
 const (
@@ -50,12 +50,14 @@ const (
 	// VideoBridged (the zero value): a voice call whose far-side camera is bridged, through
 	// a camera track published at the join.
 	VideoBridged VideoMode = iota
-	// VideoCall is VideoBridged, ringing and joining as a video call: a WhatsApp video call
-	// (D12's mirror). Element Call then turns the answerer's own camera on.
+	// VideoCall is VideoBridged, ringing and joining as a video call: a WhatsApp video call,
+	// incoming (D12's mirror) or dialled (m7-plan D32). Element Call then turns the
+	// answerer's own camera on.
 	VideoCall
-	// VideoNone bridges no video: no camera track, the far side's frames are dropped, and
-	// the far side is told (VideoSource.RefuseVideo) (D21 "voice", and the bot's
-	// ring-recipient pulse, which has no WhatsApp leg).
+	// VideoNone bridges no video: no camera track, the far side's frames are dropped, the
+	// far side is told (WAVideo.RefuseVideo), and no Matrix camera is subscribed for it
+	// (D21 "voice", m7-plan D33; and the bot's ring-recipient pulse, which has no
+	// WhatsApp leg).
 	VideoNone
 )
 
@@ -88,6 +90,16 @@ func IncomingVideo(offerVideo bool) VideoMode {
 	return VideoBridged
 }
 
+// OutgoingVideo is the mode of a call started in Matrix with intent, its trigger's
+// m.call.intent (m7-plan D32): "video" dials a WhatsApp video call, anything else a voice
+// call that bridges the contact's camera. The inverse of the mode's own intent.
+func OutgoingVideo(intent rtc.Intent) VideoMode {
+	if intent == rtc.IntentVideo {
+		return VideoCall
+	}
+	return VideoBridged
+}
+
 // CallOptions configure RunInbound and RunOutbound; zero durations take the defaults.
 type CallOptions struct {
 	Peer           string        // the WhatsApp side for the notices, e.g. "Alice (+49…)"
@@ -98,8 +110,8 @@ type CallOptions struct {
 	MaxDuration    time.Duration // default MaxCallDuration
 	StatsEvery     time.Duration // default 1 s
 	// Video is the call's VideoMode; the zero value bridges the far side's camera into a
-	// voice call (outgoing calls are never video calls, m6-plan D13; D21's voice gives
-	// VideoNone).
+	// voice call (D21's voice gives VideoNone). An outgoing call is dialled as a WhatsApp
+	// video call exactly when it is VideoCall (m7-plan D32: OutgoingVideo of its trigger).
 	Video VideoMode
 	// NoStartNotice skips the start notice (in a portal the ring and the call tile are
 	// the start, m5-plan §1.5).
@@ -139,7 +151,8 @@ func (o *CallOptions) defaults() {
 // Stats are one interval's counters of both legs.
 type Stats struct {
 	WARx, WATx media.RingStats    // zero before an outgoing call is dialled
-	WAVideo    media.VideoRxStats // zero unless the WhatsApp leg is a VideoSource
+	WAVideo    media.VideoRxStats // zero unless the WhatsApp leg is a WAVideo
+	WAVideoTx  media.VideoTxStats // likewise
 	Matrix     MatrixStats        // zero before the Matrix call is joined
 }
 
@@ -214,7 +227,7 @@ type callState struct {
 	dir  direction
 
 	wa       WALeg           // nil until attached (outbound: until dialled)
-	waVideo  VideoSource     // wa, if it receives video
+	waVideo  WAVideo         // wa's video extras, if it has them
 	waDone   <-chan struct{} // wa's Done; nil while there is no leg
 	ready    <-chan struct{} // wa's Ready; nil while there is no leg and once seen
 	accepted <-chan struct{} // outbound's accept; nil inbound and once seen
@@ -238,8 +251,9 @@ type totals struct {
 	video           videoTotals
 }
 
-// videoTotals are the video part of totals (m6-plan §7), the fields call over logs:
-// WhatsApp's frames and our LiveKit camera track.
+// videoTotals are the video part of totals (m6-plan §7, m7-plan §5), the fields call
+// over logs: WhatsApp's frames and our LiveKit camera track; the Matrix camera, the VP8
+// stage and what the WhatsApp leg sent of it.
 type videoTotals struct {
 	frames, keyFrames int
 	maxGap            time.Duration
@@ -253,10 +267,16 @@ type videoTotals struct {
 
 	rotFrames, rotStarts, rotDropped int // the rotate stage's (m6-plan §14.6)
 	rotFailed                        bool
+
+	mx       lk.CameraStats     // the Matrix camera received, summed; its size the newest
+	switches int                // of the forwarded Matrix camera
+	vp8      transcode.Stats    // the VP8 stage's, summed
+	tx       media.VideoTxStats // what the WhatsApp leg sent, summed
 }
 
 // add counts one interval's video stats.
-func (t *videoTotals) add(v media.VideoRxStats, l lk.VideoStats, rot rotate.Stats) {
+func (t *videoTotals) add(s Stats) {
+	v, l, rot := s.WAVideo, s.Matrix.LK.OurCamera, s.Matrix.Rotate
 	t.frames += v.Frames
 	t.keyFrames += v.KeyFrames
 	t.maxGap = max(t.maxGap, v.MaxGap)
@@ -274,6 +294,10 @@ func (t *videoTotals) add(v media.VideoRxStats, l lk.VideoStats, rot rotate.Stat
 	t.rotStarts += rot.Starts
 	t.rotDropped += rot.Dropped
 	t.rotFailed = t.rotFailed || rot.Failed
+	t.mx.Add(s.Matrix.LK.RemoteCameras)
+	t.switches += s.Matrix.CameraSwitches
+	t.vp8.Add(s.Matrix.Transcode)
+	t.tx.Add(s.WAVideoTx)
 }
 
 func newCallState(ctx context.Context, room MatrixRoom, o CallOptions, dir direction) *callState {
@@ -281,11 +305,22 @@ func newCallState(ctx context.Context, room MatrixRoom, o CallOptions, dir direc
 	return &callState{ctx: ctx, room: room, o: o, log: o.Log, dir: dir, members: map[string]rtc.CallMember{}}
 }
 
+// WAVideo is the WhatsApp leg's own video extras (wa.Leg), next to its VideoSource and
+// VideoTarget halves: no other leg has them (m7-plan D37). attach asserts it.
+type WAVideo interface {
+	// VideoStats are the counters since the previous call, received and sent; one taker
+	// per leg (the state machine, or wa-test).
+	VideoStats() (rx media.VideoRxStats, tx media.VideoTxStats)
+	// RefuseVideo tells the far side that this call takes no video (VideoNone), before
+	// its media starts: for WhatsApp the phone then turns the call to voice.
+	RefuseVideo()
+}
+
 // attach makes leg the call's WhatsApp side; accepted is the callee's accept
 // (outbound) or nil.
 func (r *callState) attach(leg WALeg, accepted <-chan struct{}) {
 	r.wa, r.waDone, r.ready, r.accepted = leg, leg.Done(), leg.Ready(), accepted
-	r.waVideo, _ = leg.(VideoSource)
+	r.waVideo, _ = leg.(WAVideo)
 	if r.waVideo != nil && r.o.Video == VideoNone { // D21's voice: the contact knows (m6-plan B7)
 		r.waVideo.RefuseVideo()
 	}
@@ -314,7 +349,8 @@ func (r *callState) run(start string, events <-chan *event.Event, setup func() b
 // over logs the call over line, the call log (m5-plan §10): the result, the latencies
 // of the steps that happened and the run's totals; the video fields only for a call
 // with video frames (m6-plan §7), the rotate stage's only for one that needed a turn
-// (§14.6).
+// (§14.6), our camera's only for one in which the Matrix camera sent frames (m7-plan
+// §5).
 func (r *callState) over() {
 	o, t := r.out, r.totals
 	e := r.log.Info().Str("result", string(o.Result)).Str("reason", o.Reason)
@@ -350,6 +386,21 @@ func (r *callState) over() {
 		e.Int("rotate_frames", v.rotFrames).Int("rotate_starts", v.rotStarts).Int("rotate_dropped", v.rotDropped)
 		if v.rotFailed {
 			e.Bool("rotate_failed", true)
+		}
+	}
+	if mx, tx, vp8 := v.mx, v.tx, v.vp8; mx.Frames > 0 {
+		e.Int("tx_video_frames", tx.Frames).Int("tx_video_taken", tx.Taken).Int("tx_video_errors", tx.Errors).
+			Int("tx_video_dropped_before_answer", tx.DroppedBeforeAnswer).Int("tx_video_dropped_off", tx.DroppedOff).
+			Int("tx_video_dropped_gated", tx.DroppedGated).Int("tx_video_dropped_voice", tx.DroppedVoice).
+			Int("tx_video_dropped_wait_idr", tx.DroppedWaitIDR).Int("tx_video_dropped_queue", tx.DroppedQueue).
+			Int("tx_keyframe_requests", tx.KeyframeRequests).Int64("tx_keyframe_max_ms", tx.MaxKeyframeWait.Milliseconds()).
+			Int("camera_on", tx.CameraOn).Int("camera_off", tx.CameraOff).
+			Int("mx_camera_frames", mx.Frames).Int("mx_camera_dropped", mx.Dropped).Int("mx_plis", mx.PLIs).
+			Int("mx_camera_switches", v.switches).Str("mx_camera_size", fmt.Sprintf("%dx%d", mx.W, mx.H)).
+			Int("transcode_frames", vp8.Frames).Int("transcode_starts", vp8.Starts).Int("transcode_dropped", vp8.Dropped).
+			Int("transcode_idr_deferred", vp8.IDRDeferred).Int("transcode_idr_late", vp8.IDRLate)
+		if vp8.Failed {
+			e.Bool("transcode_failed", true)
 		}
 	}
 	e.Msg("call over")
@@ -673,7 +724,7 @@ func (r *callState) stats(now time.Time) Stats {
 		s.WARx, s.WATx = r.wa.Stats()
 	}
 	if r.waVideo != nil {
-		s.WAVideo = r.waVideo.VideoStats()
+		s.WAVideo, s.WAVideoTx = r.waVideo.VideoStats()
 	}
 	if r.call != nil {
 		s.Matrix = r.call.Stats()
@@ -684,7 +735,7 @@ func (r *callState) stats(now time.Time) Stats {
 	}
 	r.totals.keepAliveErrors += s.Matrix.Membership.RestartErrors
 	r.totals.rejoins += s.Matrix.Membership.Rejoins
-	r.totals.video.add(s.WAVideo, s.Matrix.LK.Video, s.Matrix.Rotate)
+	r.totals.video.add(s)
 	if r.o.OnStats != nil {
 		r.o.OnStats(now, s)
 	}

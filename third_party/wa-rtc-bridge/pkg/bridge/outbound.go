@@ -22,9 +22,10 @@ type OutboundLeg interface {
 	Refused() bool             // after Done: WhatsApp's server refused the offer
 }
 
-// Dialer places the WhatsApp call and returns once the offer is sent; RunOutbound calls
-// it at most once. It must not return a typed-nil leg.
-type Dialer func(ctx context.Context) (OutboundLeg, error)
+// Dialer places the WhatsApp call, a video call if video, and returns once the offer is
+// sent; RunOutbound calls it at most once, with video = the call's mode is VideoCall
+// (m7-plan D32: the one rule for the dial type). It must not return a typed-nil leg.
+type Dialer func(ctx context.Context, video bool) (OutboundLeg, error)
 
 // RunOutbound runs one outgoing call to its end (m4-plan §1 step 4) and returns how it
 // went: it joins the room's call, plays a ringback tone into it and rings the room
@@ -58,8 +59,9 @@ type outbound struct {
 // returns) and starts the dial timeout.
 func (c *outbound) firstJoin(now time.Time) {
 	c.out.FirstJoin = now
-	c.log.Info().Msg("dialling WhatsApp")
-	leg, err := c.dial(c.ctx)
+	video := c.o.Video == VideoCall
+	c.log.Info().Bool("video", video).Msg("dialling WhatsApp")
+	leg, err := c.dial(c.ctx, video)
 	if err != nil {
 		if c.ctx.Err() != nil {
 			c.end(Interrupted, "interrupted", nil)

@@ -267,9 +267,10 @@ type run struct {
 	out    chan Outcome
 	notice string // the start notice checkNotices expects
 
-	mu    sync.Mutex
-	stats []Stats
-	dials int // Dialer calls (outbound)
+	mu         sync.Mutex
+	stats      []Stats
+	dials      int    // Dialer calls (outbound)
+	videoDials []bool // their video arguments
 }
 
 // options are long enough never to fire unless a test shortens them.
@@ -850,7 +851,8 @@ func TestInterruptedAfterAnswer(t *testing.T) {
 	checkNotices(t, r, "WhatsApp call from Alice (+491) ended after 0:00")
 }
 
-// A Matrix setup failure leaves the WhatsApp call ringing and says so in the room.
+// A Matrix setup failure leaves the WhatsApp call ringing, untouched (nothing was wired),
+// and says so in the room.
 func TestSetupFailure(t *testing.T) {
 	r := newRun()
 	r.room.joinErr = errors.New("lk-jwt: HTTP 502")
@@ -860,7 +862,7 @@ func TestSetupFailure(t *testing.T) {
 	if o.Err == nil || o.Joining.IsZero() {
 		t.Errorf("outcome %+v", o)
 	}
-	checkCalls(t, "wa", r.wa.calls(), "play nil")
+	checkCalls(t, "wa", r.wa.calls())
 	checkNotices(t, r, "WhatsApp call from Alice (+491) failed: joining the Matrix call: lk-jwt: HTTP 502")
 }
 

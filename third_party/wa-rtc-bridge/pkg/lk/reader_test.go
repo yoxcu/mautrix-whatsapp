@@ -134,12 +134,12 @@ func TestReaderPipeline(t *testing.T) {
 	if rs.Peak < 0.2 {
 		t.Fatalf("peak %v: tone lost", rs.Peak)
 	}
-	ss := rd.stream.Take()
+	ss := rd.stream.(*media.OpusStream).Take()
 	if ss.Packets != n-1 || ss.Lost != 1 || ss.ConcealedSamples != media.FrameSamples || ss.Resyncs != 0 || ss.DecodeErrors != 0 {
 		t.Fatalf("stream stats %+v", ss)
 	}
 	ro := rd.reorder.Take()
-	if ro.Dup != 1 || ro.Late != 0 || ro.Resyncs != 0 || ro.MaxHold != reorderLatency {
+	if ro.Dup != 1 || ro.Late != 0 || ro.Resyncs != 0 || ro.MaxHold != audioLatency {
 		t.Fatalf("reorder stats %+v", ro)
 	}
 	if src.timeouts == 0 {
@@ -166,7 +166,7 @@ func TestReaderExpiresWithoutTraffic(t *testing.T) {
 	if in := ring.Take().In; in != 3*media.FrameSamples {
 		t.Fatalf("ring got %d samples", in)
 	}
-	if want := src.t0.Add(40*time.Millisecond + reorderLatency); !src.now.Equal(want) {
+	if want := src.t0.Add(40*time.Millisecond + audioLatency); !src.now.Equal(want) {
 		t.Fatalf("released at %v, want %v", src.now.Sub(src.t0), want.Sub(src.t0))
 	}
 }
@@ -185,7 +185,7 @@ func TestReaderErrors(t *testing.T) {
 	if err := rd.run(); err == nil || err.Error() != "stream gone" {
 		t.Fatalf("run = %v, want stream gone", err)
 	}
-	if st := rd.stream.Take(); st.Packets != 1 {
+	if st := rd.stream.(*media.OpusStream).Take(); st.Packets != 1 {
 		t.Fatalf("stream saw %d packets, want 1", st.Packets)
 	}
 }

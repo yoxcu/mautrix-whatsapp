@@ -14,13 +14,13 @@ import (
 	up "go.mau.fi/util/configupgrade"
 	"go.mau.fi/whatsmeow/types"
 	"gopkg.in/yaml.v3"
+	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
 	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/matrix/rtc"
-	"wa-rtc-bridge/pkg/media"
 )
 
 func TestNilHub(t *testing.T) {
@@ -216,6 +216,42 @@ func TestTriggerFilters(t *testing.T) {
 				t.Errorf("dialled %d times, want %d", n, tc.dials)
 			}
 		})
+	}
+}
+
+// D32: the trigger's intent decides the call (Element's button): "video" dials a
+// WhatsApp video call and joins as one, anything else a voice call; the owner's voice
+// setting limits it as for an incoming call.
+func TestTriggerIntent(t *testing.T) {
+	for _, tc := range []struct {
+		intent  rtc.Intent
+		setting string // "" = the default
+		mode    bridge.VideoMode
+		video   bool
+	}{
+		{rtc.IntentVideo, "", bridge.VideoCall, true},
+		{rtc.IntentAudio, "", bridge.VideoBridged, false},
+		{"", "", bridge.VideoBridged, false},
+		{rtc.IntentVideo, "voice", bridge.VideoNone, false},
+	} {
+		e := newEnv(t, Config{})
+		if tc.setting != "" {
+			e.kv.set(settingPrefix+string(owner), tc.setting)
+		}
+		e.attach()
+		e.ownerCalls(roomA, tc.intent)
+		if c := e.ghostJoined(t); c.mode != tc.mode {
+			t.Errorf("%q, setting %q: joined with %v, want %v", tc.intent, tc.setting, c.mode, tc.mode)
+		}
+		if leg := e.dialled(t); leg.video != tc.video {
+			t.Errorf("%q, setting %q: dialled video=%v", tc.intent, tc.setting, leg.video)
+		}
+		if line := e.logs.line("outbound trigger: calling the contact on WhatsApp"); line["video_mode"] != tc.mode.String() ||
+			line["start"] != "membership" {
+			t.Errorf("%q: trigger line %v", tc.intent, line)
+		}
+		e.ownerLeaves(roomA)
+		e.waitCallOver(roomA)
 	}
 }
 
@@ -909,32 +945,34 @@ func TestDeclineRoutedToCall(t *testing.T) {
 	}
 }
 
-// videoTarget is a MatrixCall that is a bridge.VideoTarget.
-type videoTarget struct {
+// videoCall is a MatrixCall that is a bridge.VideoTarget and a bridge.VideoSource.
+type videoCall struct {
 	bridge.MatrixCall
-	sink      media.VideoSwitch
-	requested bool
+	bridge.VideoTarget
+	bridge.VideoSource
 }
 
-func (c *videoTarget) VideoIn(requestKeyframe func()) media.VideoSink {
-	requestKeyframe()
-	c.requested = true
-	return &c.sink
-}
-
-// markedCall wraps the core's call: bridge.Connect must still find its VideoTarget.
-func TestMarkedCallVideoIn(t *testing.T) {
-	inner := &videoTarget{}
-	var c bridge.MatrixCall = &markedCall{MatrixCall: inner}
-	vt, ok := c.(bridge.VideoTarget)
-	if !ok {
-		t.Fatal("markedCall is not a VideoTarget")
+// joinCall hands the core the join's own call, so bridge.Connect sees its optional
+// interfaces, and keeps the sweep marker until the caller's unmark (m7-plan D37).
+func TestJoinCallUnwrapped(t *testing.T) {
+	e := newEnv(t, Config{})
+	e.attach()
+	inner := &videoCall{}
+	e.h.join = func(context.Context, *mautrix.Client, id.RoomID, bridge.VideoMode, zerolog.Logger) (bridge.MatrixCall, error) {
+		return inner, nil
 	}
-	asked := false
-	if sink := vt.VideoIn(func() { asked = true }); sink != &inner.sink || !asked || !inner.requested {
-		t.Errorf("VideoIn not forwarded: sink %v, requester passed %v", sink, asked)
+	call, unmark, err := e.h.joinCall(t.Context(), e.l, roomA, ghostA, GhostDevice, bridge.VideoBridged, e.h.log)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if sink := (&markedCall{}).VideoIn(func() {}); sink != nil {
-		t.Errorf("a call without video gave sink %v", sink)
+	if call != bridge.MatrixCall(inner) {
+		t.Errorf("joinCall wrapped the call: %T", call)
+	}
+	if ms := e.kv.markers(t); len(ms) != 1 || ms[0].User != ghostA {
+		t.Errorf("markers %+v, want the ghost's", ms)
+	}
+	unmark()
+	if ms := e.kv.markers(t); len(ms) != 0 {
+		t.Errorf("markers after unmark %+v", ms)
 	}
 }

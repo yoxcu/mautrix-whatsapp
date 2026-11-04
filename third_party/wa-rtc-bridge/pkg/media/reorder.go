@@ -10,6 +10,7 @@ import (
 type RTPPacket struct {
 	Seq     uint16
 	TS      uint32
+	Marker  bool // the last packet of a video frame
 	Payload []byte
 }
 
@@ -25,14 +26,17 @@ type ReorderStats struct {
 	Late    int           // dropped: arrived after its slot was declared lost
 	Dup     int           // dropped: already delivered or already held
 	Resyncs int           // sequence jumps too large to be loss or reordering
+	Filled  int           // packets that filled a hole in time (late, or a retransmission)
 	MaxHold time.Duration // longest a packet waited behind a hole
 }
 
 const (
-	reorderWindow = 64 // slots, i.e. 1.28 s of 20 ms packets
+	// maxReorderWindow keeps every in-window distance an int16 either way.
+	maxReorderWindow = 1 << 14
 	// maxLossRun is the longest forward sequence jump still taken as loss (a minute of
-	// 20 ms packets, media-sdk's discontinuity threshold); a longer one is a restarted
-	// sequence and resyncs without counting loss.
+	// 20 ms audio packets, media-sdk's discontinuity threshold; ~16 s of a camera's);
+	// a longer one is a restarted sequence and resyncs without counting loss, so a
+	// stream that must not run on across it checks its own continuity.
 	maxLossRun = 3000
 	// staleResync is how many consecutive packets far behind the window it takes to
 	// accept them as a restarted sequence; one stray old packet must not resync.
@@ -56,8 +60,9 @@ type reorderSlot struct {
 type Reorder struct {
 	mu      sync.Mutex
 	latency time.Duration
-	slots   [reorderWindow]reorderSlot // indexed by seq % reorderWindow
-	next    uint16                     // the next seq to release
+	slots   []reorderSlot // the window, indexed by seq % len(slots)
+	next    uint16        // the next seq to release
+	top     uint16        // the farthest seq held, while held > 0
 	started bool
 	held    int
 	stale   int // consecutive packets far behind next
@@ -65,8 +70,20 @@ type Reorder struct {
 	acc     ReorderStats
 }
 
-// NewReorder returns a Reorder that waits at most latency for a missing packet.
-func NewReorder(latency time.Duration) *Reorder { return &Reorder{latency: latency} }
+// NewReorder returns a Reorder that waits at most latency for a missing packet, over a
+// window of slots: a forward jump of window packets or more gives up every hole before
+// it. window is a power of two up to 16384, so seq % window runs on across the 16-bit
+// wrap. So it has to hold latency's worth of the stream's packets and its bursts (a
+// camera's key frame is tens of packets in a few ms).
+func NewReorder(latency time.Duration, window int) *Reorder {
+	if window <= 0 || window > maxReorderWindow || window&(window-1) != 0 {
+		panic("media: the Reorder window must be a power of two up to 16384")
+	}
+	return &Reorder{latency: latency, slots: make([]reorderSlot, window)}
+}
+
+// slot is seq's slot in the window.
+func (r *Reorder) slot(seq uint16) *reorderSlot { return &r.slots[int(seq)%len(r.slots)] }
 
 // Push adds a packet that arrived at now and returns the packets that are now in
 // order. The returned slice is reused by the next Push or Expire.
@@ -78,11 +95,11 @@ func (r *Reorder) Push(p RTPPacket, now time.Time) []Ordered {
 		r.started = true
 		r.next = p.Seq
 	}
-	d := int16(p.Seq - r.next)
+	d, window := int(int16(p.Seq-r.next)), len(r.slots)
 	switch {
-	case d < 0 && d > -reorderWindow:
+	case d < 0 && d > -window:
 		r.stale = 0
-		if s := &r.slots[p.Seq%reorderWindow]; s.delivered && s.p.Seq == p.Seq {
+		if s := r.slot(p.Seq); s.delivered && s.p.Seq == p.Seq {
 			r.acc.Dup++
 		} else {
 			r.acc.Late++
@@ -95,15 +112,21 @@ func (r *Reorder) Push(p RTPPacket, now time.Time) []Ordered {
 		r.resync(p, now)
 	case d >= maxLossRun:
 		r.resync(p, now)
-	case d >= reorderWindow:
+	case d >= window:
 		// A loss burst longer than the window: everything before p is given up on.
 		r.restart(p, now, true)
 	default:
 		r.stale = 0
-		s := &r.slots[p.Seq%reorderWindow]
+		s := r.slot(p.Seq)
 		if s.held {
 			r.acc.Dup++
 			break
+		}
+		switch {
+		case r.held == 0 || int16(p.Seq-r.top) > 0:
+			r.top = p.Seq
+		default: // a packet after it is held: p fills a hole
+			r.acc.Filled++
 		}
 		*s = reorderSlot{p: p, at: now, held: true}
 		r.held++
@@ -122,8 +145,8 @@ func (r *Reorder) Expire(now time.Time) []Ordered {
 		// The farthest expired packet decides how far to release; anything held
 		// before it goes out with it, as order has to be kept.
 		last := -1
-		for d := 1; d < reorderWindow; d++ {
-			if s := &r.slots[(r.next+uint16(d))%reorderWindow]; s.held && now.Sub(s.at) >= r.latency {
+		for d := 1; d < len(r.slots); d++ {
+			if s := r.slot(r.next + uint16(d)); s.held && now.Sub(s.at) >= r.latency {
 				last = d
 			}
 		}
@@ -167,13 +190,14 @@ func (a *ReorderStats) Add(b ReorderStats) {
 	a.Late += b.Late
 	a.Dup += b.Dup
 	a.Resyncs += b.Resyncs
+	a.Filled += b.Filled
 	a.MaxHold = max(a.MaxHold, b.MaxHold)
 }
 
 // drain releases the held packets that are next in sequence.
 func (r *Reorder) drain(now time.Time) {
 	for {
-		s := &r.slots[r.next%reorderWindow]
+		s := r.slot(r.next)
 		if !s.held || s.p.Seq != r.next {
 			return
 		}
@@ -186,7 +210,7 @@ func (r *Reorder) drain(now time.Time) {
 func (r *Reorder) release(seq uint16, now time.Time) {
 	lost := 0
 	for r.next != seq+1 {
-		s := &r.slots[r.next%reorderWindow]
+		s := r.slot(r.next)
 		if !s.held {
 			lost++
 			s.delivered = false
@@ -219,8 +243,8 @@ func (r *Reorder) resync(p RTPPacket, now time.Time) {
 func (r *Reorder) restart(p RTPPacket, now time.Time, loss bool) {
 	r.stale = 0
 	if r.held > 0 {
-		for d := reorderWindow - 1; d > 0; d-- {
-			if r.slots[(r.next+uint16(d))%reorderWindow].held {
+		for d := len(r.slots) - 1; d > 0; d-- {
+			if r.slot(r.next + uint16(d)).held {
 				r.release(r.next+uint16(d), now)
 				break
 			}
@@ -230,9 +254,9 @@ func (r *Reorder) restart(p RTPPacket, now time.Time, loss bool) {
 	if loss {
 		lost = int(p.Seq - r.next)
 	}
-	r.slots = [reorderWindow]reorderSlot{}
+	clear(r.slots)
 	r.next = p.Seq
-	s := &r.slots[p.Seq%reorderWindow]
+	s := r.slot(p.Seq)
 	*s = reorderSlot{p: p, at: now, held: true}
 	r.held = 1
 	r.emit(s, lost, now)

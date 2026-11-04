@@ -11,52 +11,18 @@ import (
 )
 
 // The Leg's video (m6-plan §4.4): it receives the peer's H.264 access units and passes
-// them on to SendVideoTo's sink with the peer's camera state, and it owns our camera
-// toward WhatsApp (D18). It sends no video: wa-test's sender uses Call() (D19).
+// them on to SendVideoTo's sink with the peer's camera state, and it is the only sender
+// of our camera's stanzas (D18), which follow VideoIn's source (send.go, m7-plan D30).
 
-// Camera is what the Leg does with our camera toward WhatsApp when the peer's video
-// comes on: at the media start of a video call, and after each accepted switch to video
-// (D18). We send no picture, so the phone should not wait for one.
-type Camera int
-
-const (
-	CameraMute Camera = iota // SetVideoEnabled(false) (state 0)
-	CameraStop               // StopVideo() (state 6)
-	CameraNone               // nothing
-	CameraOn                 // wa-test with a clip: SetVideoEnabled(true) after an accepted switch
-)
-
-// DefaultCamera is every Leg's mode until SetCamera. S0 block 1a (m6-plan §10) picked it:
-// after mute the phone switches the call to voice; after stop and none it keeps the video,
-// and stop shows our avatar.
-const DefaultCamera = CameraStop
-
-func (c Camera) String() string {
-	switch c {
-	case CameraMute:
-		return "mute"
-	case CameraStop:
-		return "stop"
-	case CameraNone:
-		return "none"
-	case CameraOn:
-		return "on"
-	}
-	return "unknown"
+// RefuseVideo is the bridge's, before Answer or right after Dial: the call takes no
+// video, so the Leg sends state 0 at a video call's media start and after each switch to
+// video it accepts, after which the phone turns the call to voice (docs/m6.md block 1a),
+// and our camera is never sent.
+func (l *Leg) RefuseVideo() {
+	l.smu.Lock()
+	l.snd.refuse()
+	l.smu.Unlock()
 }
-
-// SetCamera sets the camera mode, before Answer or right after DialWith: a video call's
-// mode is applied when its media starts (meowcaller's OnReady).
-func (l *Leg) SetCamera(c Camera) {
-	l.vmu.Lock()
-	l.camera = c
-	l.vmu.Unlock()
-}
-
-// RefuseVideo is bridge.VideoSource's, before Answer or right after DialWith: the call
-// takes no video, so the camera mode is CameraMute, after which the phone turns the call
-// to voice (docs/m6.md block 1a), also after each switch to video the leg accepts.
-func (l *Leg) RefuseVideo() { l.SetCamera(CameraMute) }
 
 // SendVideoTo makes sink the destination of the peer's video from the next frame on;
 // nil = drop (bridge.VideoSource).
@@ -74,14 +40,18 @@ func (l *Leg) RequestKeyframe() {
 	l.vmu.Unlock()
 }
 
-// VideoStats returns the video counters since the previous call; the times, the last
-// values, VideoCall and Upgrades are kept (media.VideoRxStats.Kept). One taker per Leg.
-func (l *Leg) VideoStats() media.VideoRxStats {
+// VideoStats returns the video counters since the previous call, received and sent; of
+// rx the times, the last values, VideoCall and Upgrades are kept (media.VideoRxStats.Kept).
+// One taker per Leg.
+func (l *Leg) VideoStats() (rx media.VideoRxStats, tx media.VideoTxStats) {
 	l.vmu.Lock()
-	defer l.vmu.Unlock()
-	s := l.vrx
-	l.vrx = s.Kept()
-	return s
+	rx = l.vrx
+	l.vrx = rx.Kept()
+	l.vmu.Unlock()
+	l.smu.Lock()
+	tx = l.snd.take()
+	l.smu.Unlock()
+	return rx, tx
 }
 
 // videoFrame is meowcaller's OnParticipantVideoFrame, on its media loop, for each of
@@ -153,8 +123,9 @@ func orientation(rtp, stanza int) int {
 }
 
 // videoState is meowcaller's OnVideoState, on whatsmeow's event goroutine, for each
-// <video> state stanza of the peer: it counts, passes the camera state on and queues
-// the acceptance of a switch to video. It sends nothing itself.
+// <video> state stanza of the peer: it counts, passes the camera state on, queues the
+// acceptance of a switch to video and hands the state to our camera's sender (D30's 4
+// and 0 rows). It sends nothing itself.
 func (l *Leg) videoState(s meowcaller.VideoState) {
 	l.log.Info().Bool("active", s.Active).Bool("upgrade", s.Upgrade).Int("orientation", s.Orientation).
 		Int("raw", s.Raw).Msg("whatsapp peer video state")
@@ -175,8 +146,10 @@ func (l *Leg) videoState(s meowcaller.VideoState) {
 		l.video.SetVideoActive(on)
 	}
 	if s.Upgrade {
-		l.stanzas.add(func() { l.acceptUpgrade(time.Now()) })
+		l.stanzas.add(func() { l.acceptUpgrade(l.clk.Now()) })
 	}
+	now := l.clk.Now()
+	l.sendEvent(func(sn *sender) step { return sn.peerState(now, s.Raw) })
 }
 
 // peerCameraOn is what a state stanza from the peer says about its camera (D17): off for
@@ -195,7 +168,7 @@ func peerCameraOn(raw int) (on, known bool) {
 }
 
 // acceptUpgrade takes the peer's switch from voice to video (at now, on the stanza
-// goroutine), then applies the camera mode.
+// goroutine); then our camera follows its source (D30).
 func (l *Leg) acceptUpgrade(now time.Time) {
 	if err := l.call.AcceptVideo(); err != nil {
 		l.log.Error().Err(err).Msg("accepting the peer's switch to video failed")
@@ -204,69 +177,36 @@ func (l *Leg) acceptUpgrade(now time.Time) {
 	l.vmu.Lock()
 	l.vrx.Upgrades++
 	l.vmu.Unlock()
+	l.markVideoOn(now)
 	l.log.Info().Msg("accepted the peer's switch to video")
-	l.videoOn(now, true)
+	l.sendEvent(func(s *sender) step { return s.accepted(now) })
 }
 
-// videoOn marks the peer's video as able to start at now (the verdict's start) and
-// applies the camera mode: right away after an accepted switch (upgrade, already on the
-// stanza goroutine), else queued (OnReady runs on meowcaller's goroutine).
-func (l *Leg) videoOn(now time.Time, upgrade bool) {
+// markVideoOn marks the peer's video as able to start at now (the verdict's start), once.
+func (l *Leg) markVideoOn(now time.Time) {
 	l.vmu.Lock()
 	if l.vrx.VideoOn.IsZero() {
 		l.vrx.VideoOn = now
 	}
 	l.vmu.Unlock()
-	if upgrade {
-		l.applyCamera(true)
-	} else {
-		l.stanzas.add(func() { l.applyCamera(false) })
-	}
 }
 
-// applyCamera sends the camera mode's stanza, on the stanza goroutine; upgrade = after
-// an accepted switch.
-func (l *Leg) applyCamera(upgrade bool) {
-	l.vmu.Lock()
-	c := l.camera
-	l.vmu.Unlock()
-	var err error
-	switch c {
-	case CameraMute:
-		err = l.call.SetVideoEnabled(false)
-	case CameraStop:
-		err = l.call.StopVideo()
-	case CameraOn:
-		if !upgrade {
-			return // the call's own offer or accept already says our video is on
-		}
-		if err = l.call.SetVideoEnabled(true); err == nil {
-			l.log.Info().Msg("turned our video on")
-		}
-	default:
-		return
-	}
-	if err != nil {
-		l.log.Error().Err(err).Stringer("camera", c).Msg("announcing our camera failed")
-	} else if c != CameraOn {
-		l.log.Info().Stringer("camera", c).Msg("announced our camera off")
-	}
-}
-
-// stanzaQueue runs the Leg's video stanzas (AcceptVideo, SetVideoEnabled, StopVideo) in
-// order, until the call is done (D18): meowcaller sends them synchronously, and the
-// callbacks that ask for them must not block or race each other. add never blocks. A
-// goroutine runs only while stanzas are queued, so a Leg whose call never reports its
-// end (an unanswered call the bridge left, whose terminate never comes) keeps none.
-type stanzaQueue struct {
-	done <-chan struct{} // the call's end: nothing left to announce
+// queue runs the Leg's work in order until the call is done: our video stanzas
+// (AcceptVideo, SetVideoEnabled, StopVideo; D18), which meowcaller sends synchronously
+// while the callbacks that ask for them must not block or race each other, and our
+// frames (SendVideoWithDuration), which the source's goroutine must not wait for. add
+// never blocks. A goroutine runs only while work is queued, so a Leg whose call never
+// reports its end (an unanswered call the bridge left, whose terminate never comes)
+// keeps none.
+type queue struct {
+	done <-chan struct{} // the call's end: nothing left to send
 
 	mu      sync.Mutex
 	todo    []func()
 	running bool // a drain goroutine owns todo's head
 }
 
-func (q *stanzaQueue) add(f func()) {
+func (q *queue) add(f func()) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.todo = append(q.todo, f)
@@ -276,9 +216,16 @@ func (q *stanzaQueue) add(f func()) {
 	}
 }
 
-// drain sends the queued stanzas one after the other and ends when none is left; one
-// drain runs at a time, so the order holds.
-func (q *stanzaQueue) drain() {
+// len is how much work waits, not counting the one running.
+func (q *queue) len() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.todo)
+}
+
+// drain runs the queued work one after the other and ends when none is left; one drain
+// runs at a time, so the order holds.
+func (q *queue) drain() {
 	for {
 		q.mu.Lock()
 		select {
@@ -299,7 +246,7 @@ func (q *stanzaQueue) drain() {
 }
 
 // busy reports whether a drain goroutine runs (tests).
-func (q *stanzaQueue) busy() bool {
+func (q *queue) busy() bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.running

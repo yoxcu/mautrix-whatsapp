@@ -280,9 +280,10 @@ func TestCallsCommand(t *testing.T) {
 	cmdCalls.Func(ce)
 	want := []string{"That command requires you to be logged in.",
 		"Your WhatsApp calls: **voice**, from the next call on. Calls ring in Matrix as voice calls, video calls " +
-			"included (you don't see the contact's camera).",
+			"included (you don't see the contact's camera, and they don't see yours).",
 		"Your WhatsApp calls: **voice**. Calls ring in Matrix as voice calls, video calls included (you don't see the " +
-			"contact's camera). Change it with `!wa calls off`, `!wa calls voice` or `!wa calls video`."}
+			"contact's camera, and they don't see yours). Change it with `!wa calls off`, `!wa calls voice` or " +
+			"`!wa calls video`."}
 	for i := range want {
 		want[i] = format.RenderMarkdown(want[i], true, false).Body
 	}

@@ -16,9 +16,10 @@ import (
 func (r *run) dialOut(o CallOptions, dialErr error, onDial func()) *run {
 	ctx := r.prepare(&o)
 	r.notice = "Calling Alice (+491) on WhatsApp: join the call"
-	dial := func(context.Context) (OutboundLeg, error) {
+	dial := func(_ context.Context, video bool) (OutboundLeg, error) {
 		r.mu.Lock()
 		r.dials++
+		r.videoDials = append(r.videoDials, video)
 		r.mu.Unlock()
 		if onDial != nil {
 			onDial()
@@ -395,4 +396,29 @@ func TestOutboundMediaFailure(t *testing.T) {
 	}
 	checkCalls(t, "matrix setup", r.call.setup(), "connect")
 	checkCalls(t, "matrix", r.call.hungUp(), o.Reason)
+}
+
+// D32's one rule for the dial type: the Dialer gets video for VideoCall only, and the
+// dialling line says which.
+func TestOutboundDialRule(t *testing.T) {
+	for _, mode := range []VideoMode{VideoBridged, VideoCall, VideoNone} {
+		o, logs := logged()
+		o.Video = mode
+		r := newRun().dialOut(o, nil, nil)
+		r.rang(t)
+		r.events <- joined(alice, key1)
+		waitFor(t, "dial", func() bool { return r.dialled() == 1 })
+		r.cancel()
+		r.wait(t)
+		want := mode == VideoCall
+		r.mu.Lock()
+		got := slices.Clone(r.videoDials)
+		r.mu.Unlock()
+		if !slices.Equal(got, []bool{want}) {
+			t.Errorf("%s: Dialer got video %v, want [%v]", mode, got, want)
+		}
+		if line := logs.line("dialling WhatsApp"); line["video"] != want {
+			t.Errorf("%s: dialling line %v", mode, line)
+		}
+	}
 }

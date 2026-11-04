@@ -26,7 +26,8 @@ func (c RingConfig) new() *media.Ring {
 // Leg is a WhatsApp 1:1 call as a bridge.Leg. meowcaller pushes received audio into
 // the rx ring (from its relay goroutine) and pulls outbound audio from a Switch set by
 // Play (on its 60 ms ticker); both sides stay non-blocking. It is also the call's
-// bridge.VideoSource and the only sender of its video stanzas (video.go).
+// bridge.VideoSource (video.go) and bridge.VideoTarget (send.go), and the only sender of
+// its video stanzas.
 type Leg struct {
 	call     control
 	mc       *meowcaller.Call // the wired call; nil in tests
@@ -46,10 +47,17 @@ type Leg struct {
 
 	// Video (video.go).
 	video   media.VideoSwitch // the peer's frames, to SendVideoTo's sink
-	stanzas stanzaQueue       // our video stanzas, sent in order (D18)
+	stanzas queue             // our video stanzas, sent in order (D18)
 	vmu     sync.Mutex
-	camera  Camera
 	vrx     media.VideoRxStats // since the previous VideoStats; VideoCall is IsVideo when wired
+
+	// Our video (send.go).
+	clk     media.Clock // the send half's time; tests run it in virtual time
+	out     queue       // our frames to meowcaller, in order
+	smu     sync.Mutex
+	snd     sender
+	request func()      // VideoIn's requestKeyframe; nil before VideoIn
+	idle    *time.Timer // the sender's idle timer (D29); nil until first armed
 }
 
 // control is what the Leg does to a wired *meowcaller.Call (an interface so the
@@ -63,18 +71,22 @@ type control interface {
 	SetVideoEnabled(enabled bool) error
 	StopVideo() error
 	RequestPeerKeyframe() error
+	SendVideoWithDuration(accessUnit []byte, duration time.Duration) error
 }
 
 var (
 	_ bridge.InboundLeg  = (*Leg)(nil)
 	_ bridge.OutboundLeg = (*Leg)(nil)
 	_ bridge.VideoSource = (*Leg)(nil)
+	_ bridge.VideoTarget = (*Leg)(nil)
+	_ bridge.WAVideo     = (*Leg)(nil)
 )
 
 // NewLeg wires a call's audio, video and lifecycle, for both directions. Do it before
 // Answer so nothing is missed; an outgoing call can only be wired after meowcaller placed
 // it (see Session.Dial). Until Play is called the call sends silence; until SendVideoTo
-// the peer's video is dropped.
+// the peer's video is dropped; until VideoIn we send no video (and a video call
+// announces our camera off sendIdle after the answer, D40).
 func NewLeg(call *meowcaller.Call, rx RingConfig, log zerolog.Logger) *Leg {
 	l := newLeg(call, rx, log)
 	l.mc = call
@@ -84,6 +96,7 @@ func NewLeg(call *meowcaller.Call, rx RingConfig, log zerolog.Logger) *Leg {
 	call.OnReady(func() { l.mediaReady(time.Now()) })
 	call.OnParticipantVideoFrame(func(f meowcaller.ParticipantVideoFrame) { l.videoFrame(time.Now(), f) })
 	call.OnVideoState(l.videoState)
+	call.OnVideoKeyframeRequest(func() { l.peerKeyframe(l.clk.Now()) })
 	call.OnStateChange(func(p meowcaller.CallPhase) { log.Info().Str("phase", phaseName(p)).Msg("whatsapp call phase") })
 	call.OnMuteState(func(muted bool) { log.Info().Bool("muted", muted).Msg("whatsapp peer mute state") })
 	call.OnEnd(func(reason string) { l.finish(remoteReason(reason)) })
@@ -93,6 +106,9 @@ func NewLeg(call *meowcaller.Call, rx RingConfig, log zerolog.Logger) *Leg {
 }
 
 func newLeg(call control, rx RingConfig, log zerolog.Logger) *Leg {
+	// IsVideo is "either direction has video now": read once, here, so a later switch
+	// cannot make a voice call look like a video call.
+	video := call.IsVideo()
 	l := &Leg{
 		call:     call,
 		log:      log,
@@ -100,19 +116,19 @@ func newLeg(call control, rx RingConfig, log zerolog.Logger) *Leg {
 		ready:    make(chan struct{}),
 		accepted: make(chan struct{}),
 		done:     make(chan struct{}),
-		camera:   DefaultCamera,
-		// IsVideo is "either direction has video now": read once, here, so a later
-		// switch cannot make a voice call look like a video call.
-		vrx: media.VideoRxStats{VideoCall: call.IsVideo(), RTPOrientation: -1, StanzaOrientation: -1, LastRaw: -1,
+		vrx: media.VideoRxStats{VideoCall: video, RTPOrientation: -1, StanzaOrientation: -1, LastRaw: -1,
 			Orientation: -1},
+		clk: media.RealClock{},
+		snd: sender{idle: sendIdle, video: video},
 	}
 	l.src = &sourceAdapter{src: &l.tx}
 	l.stanzas.done = l.done
+	l.out.done = l.done
 	return l
 }
 
-// mediaReady is meowcaller's OnReady (once media flows; at now): Ready closes, and a
-// video call's camera mode is applied (D18).
+// mediaReady is meowcaller's OnReady (once media flows; at now): Ready closes, a video
+// call's peer video can start, and our camera's sender learns it (D29's open).
 func (l *Leg) mediaReady(now time.Time) {
 	l.once.Do(func() {
 		l.log.Info().Msg("whatsapp media flowing (first inbound packet decoded)")
@@ -121,19 +137,27 @@ func (l *Leg) mediaReady(now time.Time) {
 		video := l.vrx.VideoCall
 		l.vmu.Unlock()
 		if video {
-			l.videoOn(now, false)
+			l.markVideoOn(now)
 		}
+		l.sendEvent(func(s *sender) step { return s.mediaReady(video) })
 	})
 }
 
-// Call is the wired meowcaller call, for wa-test's video sender only:
-// SendVideoWithDuration, OnVideoKeyframeRequest, IsSendingVideo and IsReceivingVideo.
-// Every other callback and every video stanza belongs to the Leg (m6-plan D19);
-// meowcaller keeps one slot per callback, so registering one here replaces the Leg's.
+// Call is the wired meowcaller call, for wa-test's -start-video probe only (IsVideo,
+// StartVideo and its StopVideo; m7-plan S9 removes it). Every callback, every frame and
+// every other video stanza belongs to the Leg (m6-plan D19); meowcaller keeps one slot
+// per callback, so registering one here replaces the Leg's.
 func (l *Leg) Call() *meowcaller.Call { return l.mc }
 
-// Answer accepts the (ringing, inbound) call.
-func (l *Leg) Answer() error { return l.call.Answer() }
+// Answer accepts the (ringing, inbound) call; once it returned nil our camera may be
+// sent (D29's open).
+func (l *Leg) Answer() error {
+	if err := l.call.Answer(); err != nil {
+		return err
+	}
+	l.sendEvent(func(s *sender) step { return s.answer() })
+	return nil
+}
 
 // Reject declines the (ringing, inbound) call. Done is closed when it returns, even if
 // sending the reject failed: the call is gone locally either way.
@@ -147,11 +171,13 @@ func (l *Leg) Ready() <-chan struct{} { return l.ready }
 // OnPeerAccept, the only answer signal); never for an incoming one.
 func (l *Leg) Accepted() <-chan struct{} { return l.accepted }
 
-// markAccepted runs on whatsmeow's event goroutine: it only closes the channel.
+// markAccepted runs on whatsmeow's event goroutine: it closes the channel, and our
+// camera may be sent (D29's open).
 func (l *Leg) markAccepted() {
 	l.accept.Do(func() {
 		l.log.Info().Msg("whatsapp peer accepted the call")
 		close(l.accepted)
+		l.sendEvent(func(s *sender) step { return s.answer() })
 	})
 }
 
@@ -231,6 +257,7 @@ func (l *Leg) finish(reason string) {
 	}
 	l.reason = reason
 	close(l.done)
+	l.stopIdle()
 	l.log.Info().Str("reason", reason).Msg("whatsapp call ended")
 }
 

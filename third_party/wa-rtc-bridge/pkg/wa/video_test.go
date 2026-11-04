@@ -102,7 +102,7 @@ func TestLegVideoFrames(t *testing.T) {
 	frame(3, 2, 66*time.Millisecond)
 	frame(4, 2, 66*time.Millisecond)
 
-	s := l.VideoStats()
+	s, _ := l.VideoStats()
 	first := time.Unix(1000, 0)
 	size := len(aus[0]) + len(aus[1]) + len(aus[2]) + len(aus[3]) + len(aus[4])
 	if s.Frames != 5 || s.Bytes != size || s.KeyFrames != 1 || s.MaxGap != 300*time.Millisecond ||
@@ -129,7 +129,7 @@ func TestLegVideoFrames(t *testing.T) {
 
 	// The next take has only what came since; the times and last values are kept.
 	frame(5, 2, time.Second)
-	s = l.VideoStats()
+	s, _ = l.VideoStats()
 	if s.Frames != 1 || s.KeyFrames != 0 || s.MaxGap != time.Second || s.States != 0 || !s.First.Equal(first) ||
 		!s.FirstKey.Equal(first) || !s.Last.Equal(at) || s.LastRaw != 1 || s.Orientation != 2 || s.StanzaOrientation != 1 {
 		t.Errorf("second take %+v", s)
@@ -154,10 +154,10 @@ func TestLegPeerCameraState(t *testing.T) {
 	if got, want := sink.got(), []string{"off", "on", "on", "on", "off", "on"}; !slices.Equal(got, want) {
 		t.Errorf("raw 0 1 3 4 5 6 8 11 → %v, want %v", got, want)
 	}
-	if s := l.VideoStats(); s.States != 8 || !s.CameraOff || s.LastRaw != 11 {
+	if s, _ := l.VideoStats(); s.States != 8 || !s.CameraOff || s.LastRaw != 11 {
 		t.Errorf("stats %+v", s)
 	}
-	if s := l.VideoStats(); s.CameraOff {
+	if s, _ := l.VideoStats(); s.CameraOff {
 		t.Error("CameraOff kept across takes")
 	}
 
@@ -183,7 +183,7 @@ func TestLegStanzaOrientationKept(t *testing.T) {
 	l.videoState(meowcaller.VideoState{Orientation: -1, Raw: 0})
 	l.videoState(meowcaller.VideoState{Active: true, Orientation: -1, Raw: 1})
 	l.videoFrame(time.Now(), meowcaller.ParticipantVideoFrame{AccessUnit: aus[0], Orientation: -1})
-	if s := l.VideoStats(); s.StanzaOrientation != 1 || s.Orientation != 3 {
+	if s, _ := l.VideoStats(); s.StanzaOrientation != 1 || s.Orientation != 3 {
 		t.Errorf("stanza orientation %d, best %d, want 1 and 3", s.StanzaOrientation, s.Orientation)
 	}
 	if o := sink.frames[0].Orientation; o != 3 {
@@ -202,57 +202,48 @@ func waitCalls(t *testing.T, f *fakeCall, n int) []string {
 	return f.got()
 }
 
-// D18 per mode: a video call gets the mode's stanza when its media flows, a voice call
-// none; an accepted switch to video gets AcceptVideo and then the mode's stanza, in
-// order, on the stanza goroutine.
-func TestLegCamera(t *testing.T) {
+// Our camera stanzas without a camera written (D30): the media start of a video call
+// announces nothing (the call itself says our video is on), an accepted switch only
+// AcceptVideo (it sent its own 6 before its 4; M6's second 6 is gone). After RefuseVideo
+// (D21's voice): 0 at a video call's media start, also before the answer, and after
+// the accepted switch, in order on the stanza goroutine.
+func TestLegCameraStanzas(t *testing.T) {
 	for _, c := range []struct {
-		mode             Camera
-		atReady, upgrade []string
+		refuse, video bool
+		want          []string
 	}{
-		{CameraMute, []string{"video enabled false"}, []string{"accept video", "video enabled false"}},
-		{CameraStop, []string{"stop video"}, []string{"accept video", "stop video"}},
-		{CameraNone, nil, []string{"accept video"}},
-		{CameraOn, nil, []string{"accept video", "video enabled true"}},
+		{false, true, []string{"accept video"}},
+		{false, false, []string{"accept video"}},
+		{true, true, []string{"video enabled false", "accept video", "video enabled false"}},
+		{true, false, []string{"accept video", "video enabled false"}},
 	} {
-		for _, video := range []bool{true, false} {
-			l, f := newFakeCallLeg(&fakeCall{video: video}, zerolog.Nop())
-			l.SetCamera(c.mode)
-			ready := time.Unix(1000, 0)
-			l.mediaReady(ready)
-			l.mediaReady(ready.Add(time.Second)) // once only
-			// The switch is queued after the ready stanza, so the two come in this order.
-			l.videoState(meowcaller.VideoState{Upgrade: true, Raw: 11})
-			var want []string
-			if video {
-				want = slices.Clone(c.atReady)
-			}
-			want = append(want, c.upgrade...)
-			if got := waitCalls(t, f, len(want)); !slices.Equal(got, want) {
-				t.Errorf("%s, video call %v: %v, want %v", c.mode, video, got, want)
-			}
-			s := l.VideoStats()
-			if s.Upgrades != 1 || s.VideoOn.IsZero() || (video && !s.VideoOn.Equal(ready)) || s.VideoCall != video {
-				t.Errorf("%s, video call %v: upgrades %d, video on %v, VideoCall %v", c.mode, video, s.Upgrades,
-					s.VideoOn, s.VideoCall)
-			}
-			if s := l.VideoStats(); s.VideoCall != video {
-				t.Errorf("%s, video call %v: VideoCall not kept", c.mode, video)
-			}
-			l.finish("test over")
+		l, f := newFakeCallLeg(&fakeCall{video: c.video}, zerolog.Nop())
+		if c.refuse {
+			l.RefuseVideo()
 		}
-	}
-	if DefaultCamera != CameraStop {
-		t.Errorf("the default camera is %s", DefaultCamera) // m6-plan D18, as S0 block 1a picked it
-	}
-	l, _ := newFakeCallLeg(&fakeCall{video: true}, zerolog.Nop())
-	l.RefuseVideo() // D21's voice: the mute row above
-	if l.camera != CameraMute {
-		t.Errorf("after RefuseVideo the camera is %s", l.camera)
+		ready := time.Unix(1000, 0)
+		l.mediaReady(ready)
+		l.mediaReady(ready.Add(time.Second)) // once only
+		// The switch is queued after the ready stanza, so the two come in this order.
+		l.videoState(meowcaller.VideoState{Upgrade: true, Raw: 11})
+		waitCalls(t, f, len(c.want))
+		time.Sleep(20 * time.Millisecond) // a further stanza would follow at once
+		if got := f.got(); !slices.Equal(got, c.want) {
+			t.Errorf("refused %v, video call %v: %v, want %v", c.refuse, c.video, got, c.want)
+		}
+		s, _ := l.VideoStats()
+		if s.Upgrades != 1 || s.VideoOn.IsZero() || (c.video && !s.VideoOn.Equal(ready)) || s.VideoCall != c.video {
+			t.Errorf("refused %v, video call %v: upgrades %d, video on %v, VideoCall %v", c.refuse, c.video,
+				s.Upgrades, s.VideoOn, s.VideoCall)
+		}
+		if s, _ := l.VideoStats(); s.VideoCall != c.video {
+			t.Errorf("refused %v, video call %v: VideoCall not kept", c.refuse, c.video)
+		}
+		l.finish("test over")
 	}
 }
 
-// A failed AcceptVideo applies no camera mode and counts no switch.
+// A failed AcceptVideo makes no switch: nothing follows, no switch counted.
 func TestLegUpgradeFails(t *testing.T) {
 	l, f := newFakeCallLeg(&fakeCall{acceptErr: errors.New("offline")}, zerolog.Nop())
 	l.videoState(meowcaller.VideoState{Upgrade: true, Raw: 3})
@@ -263,7 +254,7 @@ func TestLegUpgradeFails(t *testing.T) {
 	if got := f.got(); !slices.Equal(got, []string{"accept video", "accept video"}) {
 		t.Errorf("calls %v", got)
 	}
-	if s := l.VideoStats(); s.Upgrades != 0 || !s.VideoOn.IsZero() {
+	if s, _ := l.VideoStats(); s.Upgrades != 0 || !s.VideoOn.IsZero() {
 		t.Errorf("stats %+v", s)
 	}
 }
@@ -294,14 +285,14 @@ func TestLegStanzaQueueIdle(t *testing.T) {
 	}
 	l, f := newFakeLeg()
 	l.videoState(meowcaller.VideoState{Upgrade: true, Raw: 11})
-	waitCalls(t, f, 2) // accept video, our camera off
+	waitCalls(t, f, 1) // accept video
 	for deadline := time.Now().Add(time.Second); l.stanzas.busy(); time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("the stanza goroutine is still running with nothing to send")
 		}
 	}
 	l.videoState(meowcaller.VideoState{Upgrade: true, Raw: 11}) // a new one starts
-	waitCalls(t, f, 4)
+	waitCalls(t, f, 2)
 }
 
 func TestLegRequestKeyframe(t *testing.T) {
@@ -313,7 +304,7 @@ func TestLegRequestKeyframe(t *testing.T) {
 	if got := f.got(); len(got) != 3 || got[0] != "keyframe" {
 		t.Errorf("calls %v", got)
 	}
-	if s := l.VideoStats(); s.KeyframeRequests != 2 {
+	if s, _ := l.VideoStats(); s.KeyframeRequests != 2 {
 		t.Errorf("%d requests counted, want 2", s.KeyframeRequests)
 	}
 }

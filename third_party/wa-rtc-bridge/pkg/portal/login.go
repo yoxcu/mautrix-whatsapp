@@ -19,7 +19,7 @@ import (
 // waSession; tests fake it).
 type session interface {
 	Connected() bool
-	Dial(ctx context.Context, peer types.JID, log zerolog.Logger) (bridge.OutboundLeg, error)
+	Dial(ctx context.Context, peer types.JID, video bool, log zerolog.Logger) (bridge.OutboundLeg, error)
 	Label(ctx context.Context, peer types.JID) string  // names the contact in notices
 	LID(ctx context.Context, peer types.JID) types.JID // names the contact in logs (m5-plan §10)
 }
@@ -180,8 +180,8 @@ type waSession struct{ s *wa.Session }
 
 func (w waSession) Connected() bool { return w.s.WA.IsConnected() && w.s.WA.IsLoggedIn() }
 
-func (w waSession) Dial(ctx context.Context, peer types.JID, log zerolog.Logger) (bridge.OutboundLeg, error) {
-	leg, err := w.s.Dial(ctx, peer, log)
+func (w waSession) Dial(ctx context.Context, peer types.JID, video bool, log zerolog.Logger) (bridge.OutboundLeg, error) {
+	leg, err := w.s.Dial(ctx, peer, video, log)
 	if err != nil {
 		return nil, err // not leg: a typed nil would read as a leg
 	}

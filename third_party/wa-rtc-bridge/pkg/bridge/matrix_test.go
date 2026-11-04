@@ -63,6 +63,9 @@ type fakeLK struct {
 	reason           string
 	superseded       bool
 	closeDisconnects bool
+
+	mu   sync.Mutex
+	outs map[string]func(media.VP8Frame)
 }
 
 func newFakeLK(o *order) *fakeLK { return &fakeLK{o: o, done: make(chan struct{})} }
@@ -82,6 +85,28 @@ func (l *fakeLK) Superseded() bool {
 	}
 }
 func (l *fakeLK) Take() lk.Stats { return lk.Stats{TxFrames: 50} }
+
+// The camera calls are recorded in o as "subscribe SID", "pause SID" and "keyframe SID";
+// out is the last SubscribeCamera's of each camera.
+func (l *fakeLK) SubscribeCamera(sid string, out func(media.VP8Frame)) {
+	l.mu.Lock()
+	if l.outs == nil {
+		l.outs = map[string]func(media.VP8Frame){}
+	}
+	l.outs[sid] = out
+	l.mu.Unlock()
+	l.o.add("subscribe " + sid)
+}
+func (l *fakeLK) PauseCamera(sid string)    { l.o.add("pause " + sid) }
+func (l *fakeLK) CameraKeyframe(sid string) { l.o.add("keyframe " + sid) }
+
+// frame hands f to the camera sid's out, as its reader would.
+func (l *fakeLK) frame(sid string, f media.VP8Frame) {
+	l.mu.Lock()
+	out := l.outs[sid]
+	l.mu.Unlock()
+	out(f)
+}
 func (l *fakeLK) Close() {
 	l.o.add("close")
 	if l.closeDisconnects {
@@ -121,18 +146,19 @@ func waitDone(t *testing.T, c *matrixCall) {
 }
 
 // Leave like a real client: the membership first (Element stops showing and ringing),
-// then the camera's rotate stage, then LiveKit; once only.
+// then the stages (the camera's rotate stage, the VP8 one), then LiveKit; once only.
 func TestMatrixHangupOrder(t *testing.T) {
 	c, _, o := newTestCall(t, nil, nil)
 	c.rot = &fakeStage{o: o}
+	c.setVP8(&fakeVP8{o: o})
 	if s := c.Stats(); s.Rotate != (rotate.Stats{Frames: 3, Starts: 1}) {
 		t.Errorf("Stats.Rotate = %+v", s.Rotate)
 	}
 	c.Hangup("missed")
 	c.Hangup("again")
 	waitDone(t, c)
-	if got := o.get(); !slices.Equal(got, []string{"leave", "rotate close", "close"}) {
-		t.Errorf("teardown = %q, want leave, rotate close, close", got)
+	if got := o.get(); !slices.Equal(got, []string{"leave", "rotate close", "transcode close", "close"}) {
+		t.Errorf("teardown = %q, want leave, rotate close, transcode close, close", got)
 	}
 	if c.EndReason() != "missed" {
 		t.Errorf("EndReason = %q", c.EndReason())

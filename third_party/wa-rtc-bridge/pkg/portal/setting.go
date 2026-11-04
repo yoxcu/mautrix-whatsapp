@@ -22,16 +22,17 @@ const (
 	// the phones (mautrix-whatsapp posts its notice), a call started in a portal is not
 	// dialled.
 	settingOff callSetting = iota
-	// settingVoice bridges every call as a voice call: no camera track, a WhatsApp video
-	// call rings as a voice call.
+	// settingVoice bridges every call as a voice call, in neither direction any video: no
+	// camera track, no camera of ours to WhatsApp, a WhatsApp video call rings as a voice
+	// call (m7-plan D33).
 	settingVoice
-	// settingVideo is the whole of M6: a WhatsApp video call rings as one (D12) and the
-	// contact's camera shows.
+	// settingVideo is the whole of M6 and M7: a WhatsApp video call rings as one (D12), the
+	// contact's camera shows, and the contact sees yours while it is on.
 	settingVideo
 )
 
 // defaultSetting is the setting of a user who never chose one: one constant, not the
-// iota order (as wa.DefaultCamera).
+// iota order.
 const defaultSetting = settingVideo
 
 // settingPrefix + the Matrix user ID is the KV key of a user's setting (kvPrefix's keys
@@ -45,9 +46,11 @@ var settingNames = [...]string{settingOff: "off", settingVoice: "voice", setting
 
 // settingTexts say what each setting does, in the command's replies.
 var settingTexts = [...]string{
-	settingOff:   "Calls are not bridged: they ring only on your phone, and you cannot call from Matrix.",
-	settingVoice: "Calls ring in Matrix as voice calls, video calls included (you don't see the contact's camera).",
-	settingVideo: "Calls ring in Matrix; a video call rings as one and shows the contact's camera.",
+	settingOff: "Calls are not bridged: they ring only on your phone, and you cannot call from Matrix.",
+	settingVoice: "Calls ring in Matrix as voice calls, video calls included (you don't see the contact's camera, " +
+		"and they don't see yours).",
+	settingVideo: "Calls ring in Matrix; a video call rings as one, shows the contact's camera, and the contact " +
+		"sees yours while it is on.",
 }
 
 // CommandName, CommandArgs and CommandHelp are the bot command's (bridgev2's
@@ -102,9 +105,9 @@ func (s callSetting) String() string {
 }
 
 // limit is m, the mode a call has with full video, as s allows it: m for video,
-// bridge.VideoNone for voice (and for off, which bridges nothing). D12's mirror stays
-// bridge.IncomingVideo's alone: an incoming call passes bridge.IncomingVideo of its offer,
-// an outgoing one the zero value (D13).
+// bridge.VideoNone for voice (and for off, which bridges nothing). The mode itself is the
+// core's to map: an incoming call passes bridge.IncomingVideo of its offer (D12), an
+// outgoing one bridge.OutgoingVideo of its trigger's intent (m7-plan D32).
 func (s callSetting) limit(m bridge.VideoMode) bridge.VideoMode {
 	if s == settingVideo {
 		return m

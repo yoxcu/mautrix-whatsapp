@@ -15,12 +15,14 @@ import (
 	"wa-rtc-bridge/pkg/matrix/rtc"
 	"wa-rtc-bridge/pkg/media"
 	"wa-rtc-bridge/pkg/rotate"
+	"wa-rtc-bridge/pkg/transcode"
 )
 
-// videoWA is a fakeWA that is a VideoSource.
+// videoWA is a fakeWA that is a VideoSource with the WhatsApp leg's video extras.
 type videoWA struct {
 	*fakeWA
 	stats media.VideoRxStats // what every VideoStats returns
+	tx    media.VideoTxStats // likewise
 
 	vmu      sync.Mutex
 	sink     media.VideoSink // the last SendVideoTo's
@@ -41,8 +43,8 @@ func (w *videoWA) RequestKeyframe() {
 	w.requests++
 }
 
-func (w *videoWA) VideoStats() media.VideoRxStats { return w.stats }
-func (w *videoWA) RefuseVideo()                   { w.record("refuse video") }
+func (w *videoWA) VideoStats() (media.VideoRxStats, media.VideoTxStats) { return w.stats, w.tx }
+func (w *videoWA) RefuseVideo()                                         { w.record("refuse video") }
 
 func (w *videoWA) wired() (sink media.VideoSink, sends, requests int) {
 	w.vmu.Lock()
@@ -130,16 +132,42 @@ func TestConnectVideo(t *testing.T) {
 		if _, _, requests := w.wired(); requests != 1 {
 			t.Errorf("%s: %d keyframe requests", order, requests)
 		}
-		disconnectVideo(w)
-		if sink, sends, _ := w.wired(); sends != 2 || sink != nil {
-			t.Errorf("%s: after disconnect %d sends, sink %v", order, sends, sink)
-		}
 	}
-	disconnectVideo(newFakeWA()) // not a VideoSource: nothing
+}
+
+// Disconnect undoes Connect: no audio played from the other leg, no video sent in either
+// direction; a leg that is no VideoSource only stops playing.
+func TestDisconnect(t *testing.T) {
+	w := &videoWA{fakeWA: newFakeWA()}
+	c, _, _ := newTestCall(t, nil, nil)
+	defer c.Hangup("done")
+	sink := &frames{}
+	c.SendVideoTo(sink)
+	Connect(w, c)
+	if got, sends, _ := w.wired(); sends != 1 || got != &c.toMatrix {
+		t.Fatalf("WhatsApp → Matrix not wired: %d sends, sink %v", sends, got)
+	}
+	Disconnect(w, c)
+	if got, sends, _ := w.wired(); sends != 2 || got != nil {
+		t.Errorf("WhatsApp → Matrix after Disconnect: %d sends, sink %v", sends, got)
+	}
+	c.toWA.WriteVideo(media.VideoFrame{})
+	if sink.count() != 0 {
+		t.Error("Matrix → WhatsApp still wired after Disconnect")
+	}
+	if got := w.calls(); !slices.Equal(got, []string{"play", "play nil"}) {
+		t.Errorf("WhatsApp leg %q, want play, play nil", got)
+	}
+	plain := newFakeWA()
+	Disconnect(plain, newFakeCall()) // no VideoSource: only Play(nil)
+	if got := plain.calls(); !slices.Equal(got, []string{"play nil"}) {
+		t.Errorf("plain leg %q", got)
+	}
 }
 
 // Inbound wires the video at setup, before the answer, and an unanswered call's leave
-// unwires it; answered, the stats carry WAVideo and the call over line the video fields.
+// unwires it; answered, the stats carry WAVideo and WAVideoTx and the call over line the
+// video fields, our camera's (m7-plan §5) with the Matrix camera's frames.
 func TestInboundVideo(t *testing.T) {
 	t.Run("unanswered", func(t *testing.T) {
 		o := options()
@@ -162,9 +190,15 @@ func TestInboundVideo(t *testing.T) {
 		w, _ := r.withVideo()
 		w.stats = media.VideoRxStats{Frames: 30, KeyFrames: 2, MaxGap: 300 * time.Millisecond, Orientation: 1,
 			States: 1, Upgrades: 1, KeyframeRequests: 4}
-		r.call.stats.LK.Video = lk.VideoStats{Published: true, Bound: true, Frames: 28, DroppedKey: 1, DroppedOff: 1,
+		w.tx = media.VideoTxStats{Frames: 20, Taken: 15, Errors: 1, DroppedBeforeAnswer: 1, DroppedOff: 1,
+			DroppedGated: 1, DroppedWaitIDR: 1, IDRs: 1, KeyframeRequests: 2, MaxKeyframeWait: 120 * time.Millisecond,
+			CameraOn: 1, CameraOff: 1}
+		r.call.stats.LK.OurCamera = lk.VideoStats{Published: true, Bound: true, Frames: 28, DroppedKey: 1, DroppedOff: 1,
 			DroppedOverflow: 1, Errors: 1, SPSInserted: 1, KeyframeRequests: 3, Subscribed: true}
+		r.call.stats.LK.RemoteCameras = lk.CameraStats{Frames: 22, KeyFrames: 2, Dropped: 1, PLIs: 2, W: 640, H: 360}
+		r.call.stats.CameraSwitches = 1
 		r.call.stats.Rotate = rotate.Stats{Frames: 25, Starts: 1, Dropped: 2}
+		r.call.stats.Transcode = transcode.Stats{Frames: 20, Starts: 1, Dropped: 2, IDRs: 2, IDRDeferred: 1}
 		r.start(o)
 		r.rang(t)
 		r.events <- joined(alice, key1)
@@ -173,23 +207,52 @@ func TestInboundVideo(t *testing.T) {
 		check(t, r.wait(t), Answered, "hung up by the peer")
 
 		r.mu.Lock()
-		got := r.stats[len(r.stats)-1].WAVideo
+		got := r.stats[len(r.stats)-1]
 		r.mu.Unlock()
-		if got != w.stats {
-			t.Errorf("Stats.WAVideo = %+v", got)
+		if got.WAVideo != w.stats || got.WAVideoTx != w.tx {
+			t.Errorf("Stats.WAVideo = %+v, WAVideoTx = %+v", got.WAVideo, got.WAVideoTx)
 		}
 		line := logs.line("call over")
 		for key, want := range map[string]any{"lk_camera_published": true, "lk_camera_bound": true,
 			"video_frames": 30.0, "video_key_frames": 2.0, "video_max_gap_s": 0.3, "orientation": 1.0,
 			"video_states": 1.0, "video_upgrades": 1.0, "lk_video_frames": 28.0, "lk_video_dropped": 4.0,
 			"lk_sps_inserted": 1.0, "lk_keyframe_requests": 3.0, "video_keyframe_requests": 4.0,
-			"lk_camera_subscribed": true, "rotate_frames": 25.0, "rotate_starts": 1.0, "rotate_dropped": 2.0} {
+			"lk_camera_subscribed": true, "rotate_frames": 25.0, "rotate_starts": 1.0, "rotate_dropped": 2.0,
+			"tx_video_frames": 20.0, "tx_video_taken": 15.0, "tx_video_errors": 1.0, "tx_video_dropped_before_answer": 1.0,
+			"tx_video_dropped_off": 1.0, "tx_video_dropped_gated": 1.0, "tx_video_dropped_voice": 0.0,
+			"tx_video_dropped_wait_idr": 1.0, "tx_video_dropped_queue": 0.0, "tx_keyframe_requests": 2.0,
+			"tx_keyframe_max_ms": 120.0, "camera_on": 1.0, "camera_off": 1.0, "mx_camera_frames": 22.0,
+			"mx_camera_dropped": 1.0, "mx_plis": 2.0, "mx_camera_switches": 1.0, "mx_camera_size": "640x360",
+			"transcode_frames": 20.0, "transcode_starts": 1.0, "transcode_dropped": 2.0, "transcode_idr_deferred": 1.0,
+			"transcode_idr_late": 0.0} {
 			if line[key] != want {
 				t.Errorf("call over %s = %v, want %v", key, line[key], want)
 			}
 		}
-		if _, ok := line["rotate_failed"]; ok {
-			t.Errorf("rotate_failed without a failure: %v", line)
+		for _, key := range []string{"rotate_failed", "transcode_failed"} {
+			if _, ok := line[key]; ok {
+				t.Errorf("%s without a failure: %v", key, line)
+			}
+		}
+	})
+	t.Run("transcode failed", func(t *testing.T) { // ffmpeg missing: the key frame went in, nothing came out
+		o, logs := logged()
+		r := newRun()
+		r.withVideo()
+		r.call.stats.LK.RemoteCameras = lk.CameraStats{Frames: 1, KeyFrames: 1, W: 640, H: 360}
+		r.call.stats.Transcode = transcode.Stats{Dropped: 1, Failed: true}
+		r.start(o)
+		r.rang(t)
+		r.events <- joined(alice, key1)
+		waitFor(t, "answer", func() bool { return strings.Contains(strings.Join(r.wa.calls(), " "), "answer") })
+		r.wa.end("hung up by the peer")
+		r.wait(t)
+		line := logs.line("call over")
+		if line["transcode_failed"] != true || line["mx_camera_frames"] != 1.0 || line["tx_video_frames"] != 0.0 {
+			t.Errorf("call over: %v", line)
+		}
+		if _, ok := line["video_frames"]; ok {
+			t.Errorf("WhatsApp video fields without WhatsApp frames: %v", line)
 		}
 	})
 	t.Run("upright", func(t *testing.T) { // frames, none turned: no rotate fields
@@ -234,7 +297,7 @@ func TestCallOverWithoutVideo(t *testing.T) {
 	o, logs := logged()
 	r := newRun()
 	r.withVideo()
-	r.call.stats.LK.Video = lk.VideoStats{Published: true, Bound: true}
+	r.call.stats.LK.OurCamera = lk.VideoStats{Published: true, Bound: true}
 	r.start(o)
 	r.rang(t)
 	r.events <- joined(alice, key1)
@@ -245,7 +308,8 @@ func TestCallOverWithoutVideo(t *testing.T) {
 	if line["lk_camera_published"] != true || line["lk_camera_bound"] != true {
 		t.Errorf("camera fields missing: %v", line)
 	}
-	for _, key := range []string{"video_frames", "orientation", "lk_video_frames", "lk_camera_subscribed"} {
+	for _, key := range []string{"video_frames", "orientation", "lk_video_frames", "lk_camera_subscribed",
+		"tx_video_frames", "mx_camera_frames", "transcode_frames"} {
 		if _, ok := line[key]; ok {
 			t.Errorf("%s on a call without video frames: %v", key, line)
 		}
@@ -338,7 +402,7 @@ func TestMatrixPublishCamera(t *testing.T) {
 	if err := c.publish(context.Background(), p); err == nil || p.videoCalls != 0 {
 		t.Errorf("microphone failed: err %v, camera published %d times", err, p.videoCalls)
 	}
-	c.requestKeyframe() // no VideoIn yet: nothing to ask, no panic
+	c.askFarSideKey() // no VideoIn yet: nothing to ask, no panic
 
 	// VideoNone (m6-plan D21 "voice"): the microphone only; the far side's frames drop.
 	logs = logBuf{}
@@ -356,7 +420,8 @@ func TestMatrixPublishCamera(t *testing.T) {
 	}
 }
 
-// VideoMode: the one mapping to an intent, and D12's mirror for incoming calls.
+// VideoMode: the one mapping to an intent, D12's mirror for incoming calls and D32's
+// for outgoing ones.
 func TestVideoMode(t *testing.T) {
 	for _, tc := range []struct {
 		mode   VideoMode
@@ -373,6 +438,12 @@ func TestVideoMode(t *testing.T) {
 	}
 	if IncomingVideo(true) != VideoCall || IncomingVideo(false) != VideoBridged {
 		t.Error("IncomingVideo does not mirror the offer")
+	}
+	for intent, want := range map[rtc.Intent]VideoMode{rtc.IntentVideo: VideoCall, rtc.IntentAudio: VideoBridged,
+		"": VideoBridged, "screen": VideoBridged} {
+		if got := OutgoingVideo(intent); got != want || intent == rtc.IntentVideo && got.intent() != intent {
+			t.Errorf("OutgoingVideo(%q) = %v, want %v", intent, got, want)
+		}
 	}
 	var o CallOptions
 	if o.Video != VideoBridged {

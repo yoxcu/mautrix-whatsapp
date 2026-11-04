@@ -142,6 +142,11 @@ func TestE2E(t *testing.T) {
 	t.Run("outbound: cancel while ringing", func(t *testing.T) { e.testOutboundCancel(t, hub) })
 	t.Run("outbound: a 60 s old replay dials nothing", func(t *testing.T) { e.testReplay(t, hub) })
 	t.Run("outbound: second room refused with declines", func(t *testing.T) { e.testTwoRooms(t, hub) })
+	// m7-plan §6.2 (command_e2e_test.go): E9's D32 half and `!wa call` (D42).
+	t.Run("camera: outbound, a video trigger dials a video call (E9)", func(t *testing.T) { e.testVideoTrigger(t, hub) })
+	t.Run("command: !wa call, answer (E16)", func(t *testing.T) { e.testCommandAnswer(t, hub) })
+	t.Run("command: !wa call, declined, rung out (E17)", func(t *testing.T) { e.testCommandUnanswered(t, hub) })
+	t.Run("command: refusals (E18)", func(t *testing.T) { e.testCommandRefused(t, hub) })
 	t.Run("kill, restart: sweep, next trigger works", func(t *testing.T) { e.testKillRestart(t, hub) })
 }
 
@@ -1009,15 +1014,28 @@ type e2eSession struct {
 	dials atomic.Int32
 	legs  chan *e2eLeg
 	clip  [][]byte // the legs' camera
+
+	mu     sync.Mutex
+	videos []bool // Dial's video argument, per dial
 }
 
 func (s *e2eSession) Connected() bool { return true }
 
-func (s *e2eSession) Dial(context.Context, types.JID, zerolog.Logger) (bridge.OutboundLeg, error) {
+func (s *e2eSession) Dial(_ context.Context, _ types.JID, video bool, _ zerolog.Logger) (bridge.OutboundLeg, error) {
+	s.mu.Lock()
+	s.videos = append(s.videos, video)
+	s.mu.Unlock()
 	s.dials.Add(1)
 	leg := newE2ELeg(s.clip)
 	s.legs <- leg
 	return leg, nil
+}
+
+// dialVideos are Dial's video arguments from the n-th dial on.
+func (s *e2eSession) dialVideos(n int) []bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.videos[min(n, len(s.videos)):])
 }
 
 func (s *e2eSession) Label(context.Context, types.JID) string { return e2eContact }

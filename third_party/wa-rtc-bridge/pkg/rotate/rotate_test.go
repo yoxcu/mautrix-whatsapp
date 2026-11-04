@@ -1,17 +1,10 @@
 package rotate
 
 import (
-	"bufio"
 	"bytes"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -22,105 +15,24 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"wa-rtc-bridge/pkg/ffpipe"
+	"wa-rtc-bridge/pkg/internal/fakeffmpeg"
 	"wa-rtc-bridge/pkg/media"
 )
 
-// The offline tests run the test binary itself as ffmpeg (m6-plan §14.8): with
-// fakeEnv set it reads access units up to each AUD and answers each with an AVI chunk,
-// unchanged, as ffmpeg's muxer frames it. Modes: "echo"; "drop=N" (frame N, from 1,
-// comes out as an empty chunk, as a frame the decoder dropped: only once the next frame
-// is in, as the AVI muxer writes it when the next packet's time shows the gap); "exit=N"
-// (exits after N frames); "stall" (reads, never answers); "deaf" (never reads).
-const fakeEnv = "WRB_FAKE_FFMPEG"
+// The offline tests run pkg/internal/fakeffmpeg as ffmpeg (m6-plan §14.8): it answers
+// each access unit up to an AUD with an AVI chunk, unchanged.
+func TestMain(m *testing.M) { fakeffmpeg.Main(m) }
 
-func TestMain(m *testing.M) {
-	if mode, ok := os.LookupEnv(fakeEnv); ok {
-		fakeFFmpeg(mode)
-		os.Exit(0)
-	}
-	os.Exit(m.Run())
-}
-
-func fakeFFmpeg(mode string) {
-	name, arg, _ := strings.Cut(mode, "=")
-	n, _ := strconv.Atoi(arg)
-	if name == "deaf" {
-		select {}
-	}
-	out := os.Stdout
-	chunk := func(id string, data []byte) {
-		b := binary.LittleEndian.AppendUint32([]byte(id), uint32(len(data)))
-		b = append(b, data...)
-		if len(data)%2 == 1 {
-			b = append(b, 0)
-		}
-		out.Write(b)
-	}
-	// A header as ffmpeg's muxer writes one on a pipe: lists of unknown size, chunks
-	// to skip, one of them odd-sized.
-	out.Write([]byte("RIFF\x00\x00\x00\x00AVI LIST\x00\x00\x00\x00hdrl"))
-	chunk("avih", make([]byte, 56))
-	chunk("JUNK", []byte("odd!!"))
-	out.Write([]byte("LIST\x00\x00\x00\x00movi"))
-	in := bufio.NewReader(os.Stdin)
-	var buf []byte
-	frames := 0
-	for {
-		b := make([]byte, 4096)
-		k, err := in.Read(b)
-		buf = append(buf, b[:k]...)
-		for {
-			i := bytes.Index(buf, aud)
-			if i < 0 {
-				break
-			}
-			au := bytes.Clone(buf[:i])
-			buf = buf[i+len(aud):]
-			frames++
-			switch {
-			case name == "stall":
-			case name == "drop" && frames == n:
-			case name == "drop" && frames == n+1:
-				chunk("00dc", nil)
-				chunk("00dc", au)
-			default:
-				chunk("00dc", au)
-			}
-			if name == "exit" && frames == n {
-				os.Stderr.WriteString("[fake] giving up\n")
-				os.Exit(1)
-			}
-		}
-		if err != nil {
-			return
-		}
-	}
-}
-
-// fake is a Stage's command running the fake in mode; it records each start's filter.
-type fake struct {
-	mu      sync.Mutex
-	mode    string
-	filters []string
-	err     error // returned instead of a command
-}
-
-func (f *fake) command(filter string) (*exec.Cmd, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.filters = append(f.filters, filter)
-	if f.err != nil {
-		return nil, f.err
-	}
-	cmd := exec.Command(os.Args[0])
-	cmd.Env = append(os.Environ(), fakeEnv+"="+f.mode)
-	return cmd, nil
-}
+// fake is the stage's ffmpeg, the fake in its mode; starts are each start's filter.
+type fake struct{ fakeffmpeg.Fake }
 
 func (f *fake) starts() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return slices.Clone(f.filters)
+	var filters []string
+	for _, args := range f.Starts() {
+		filters = append(filters, args[slices.Index(args, "-vf")+1])
+	}
+	return filters
 }
 
 // sink is the camera: it records what the stage writes.
@@ -278,11 +190,12 @@ type harness struct {
 
 func newHarness(t *testing.T, mode string) *harness {
 	t.Helper()
-	h := &harness{ff: &fake{mode: mode}, out: &sink{}, clk: &clock{t: time.Unix(1000, 0)}, logs: &logBuf{}}
+	h := &harness{ff: &fake{fakeffmpeg.Fake{Mode: mode}}, out: &sink{}, clk: &clock{t: time.Unix(1000, 0)},
+		logs: &logBuf{}}
 	h.Stage = New(h.out, func() { h.mu.Lock(); h.requests++; h.mu.Unlock() }, zerolog.New(h.logs))
 	h.now = h.clk.now
 	if mode != "" {
-		h.command = h.ff.command
+		h.pipe.Command = h.ff.Command
 	}
 	t.Cleanup(h.Close)
 	return h
@@ -471,7 +384,7 @@ func TestSwitchAtKeyFrame(t *testing.T) {
 // A replaced process's tail is dropped: frames switch between two rotations at every
 // key frame, back to back, while the old process still answers; no frame may follow a
 // newer one (the generation check and the write happen under the route's mutex). The
-// reader's check alone, deterministically: an answer of the old process after a switch
+// output's check alone, deterministically: an answer of the old process after a switch
 // is not written.
 func TestReplacedTailDropped(t *testing.T) {
 	h := newHarness(t, "echo")
@@ -495,11 +408,11 @@ func TestReplacedTailDropped(t *testing.T) {
 	t.Logf("30 switches: %d frames, %d dropped, %d starts", st.Frames, st.Dropped, st.Starts)
 
 	h.Stage.mu.Lock()
-	old := &process{gen: h.gen, fifo: []pending{{rtp: 1}}} // a process of the current generation, one frame inside
+	old := h.gen // the current generation, one frame inside its process
 	h.Stage.mu.Unlock()
-	h.send(true, 1) // a switch: old's generation is over
+	h.send(true, 1) // a switch: old is over
 	n := len(h.out.got())
-	h.output(old, pFrame(999))
+	h.output(old, ffpipe.Frame{RTPTime: 1}, pFrame(999))
 	if len(h.out.got()) != n || h.Take().Dropped != 1 {
 		t.Error("the old process's answer after the switch was written, or not counted")
 	}
@@ -598,7 +511,7 @@ func TestQueueFullThenWriteDeadline(t *testing.T) {
 	}
 	waitFor(t, "the failure", func() bool { return len(h.logs.lines(failedMsg)) > 0 })
 	t.Logf("failed %v after the first frame", time.Since(start).Round(time.Millisecond))
-	if d := time.Since(start); d > rotateStall+time.Second {
+	if d := time.Since(start); d > ffpipe.Stall+time.Second {
 		t.Errorf("failed after %v", d)
 	}
 	h.checkFailedPassThrough(t)
@@ -642,60 +555,6 @@ func (h *harness) checkFailedPassThrough(t *testing.T) {
 	}
 }
 
-// A live ffmpeg that reads and never answers, while frames keep coming at 15 fps, is
-// killed by the watchdog within rotateStall + a frame + 2 ticks (2.57 s; the test allows 3).
-func TestStallWatchdog(t *testing.T) {
-	h := newHarness(t, "stall")
-	start := time.Now()
-	for i := 0; len(h.logs.lines(failedMsg)) == 0; i++ {
-		if time.Since(start) > 2*rotateStall {
-			t.Fatal("no failure")
-		}
-		h.send(i == 0, 1)
-		time.Sleep(time.Second / 15)
-	}
-	d := time.Since(start)
-	t.Logf("watchdog after %v", d.Round(time.Millisecond))
-	if limit := rotateStall + 3*stallTick; d < rotateStall || d > limit {
-		t.Errorf("the watchdog fired after %v, want %v-%v", d, rotateStall, limit)
-	}
-	if asked := h.asked(); asked != 1 {
-		t.Errorf("%d requests at the failure, want 1", asked)
-	}
-	h.checkFailedPassThrough(t)
-}
-
-// The decoder drops the last frame before a pause in the video (the camera off, a
-// stall): its empty chunk comes only with the next frame, so it stays inside ffmpeg for
-// the whole pause. That is no wedge: no failure, and after the pause every frame comes
-// out with its own times.
-func TestDropBeforePause(t *testing.T) {
-	h := newHarness(t, "drop=3")
-	for i := range 3 {
-		h.send(i == 0, 1)
-	}
-	h.waitOut(t, 2)
-	time.Sleep(rotateStall + 3*stallTick)
-	if l := h.logs.lines(failedMsg); len(l) != 0 {
-		t.Fatalf("a pause after a dropped frame counted as a wedge: %v", l)
-	}
-	for range 3 {
-		h.send(false, 1)
-	}
-	h.waitOut(t, 5)
-	if got := h.out.seqs(); !slices.Equal(got, []int{1, 2, 4, 5, 6}) {
-		t.Errorf("frames %v, want 1 2 4 5 6", got)
-	}
-	for _, f := range h.out.got() {
-		if f.RTPTime != uint32(6000*seqOf(f.AU)) {
-			t.Errorf("frame %d has the RTP time %d", seqOf(f.AU), f.RTPTime)
-		}
-	}
-	if st := h.Take(); st.Dropped != 1 || st.Frames != 5 || st.Failed {
-		t.Errorf("stats %+v", st)
-	}
-}
-
 // ffmpeg exiting by itself: the Error once, Failed, pass-through from the next key
 // frame, no restart.
 func TestExitFails(t *testing.T) {
@@ -713,13 +572,10 @@ func TestExitFails(t *testing.T) {
 	}
 }
 
-// No ffmpeg on PATH: New's own command (exec.LookPath at the first rotation) fails, the
-// same failure as any other, before any start.
+// No ffmpeg on PATH: the pipe's own command (exec.LookPath at the first rotation) fails,
+// the same failure as any other, before any start.
 func TestMissingFFmpeg(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
-	if _, err := ffmpegCommand("transpose=clock"); !errors.Is(err, exec.ErrNotFound) {
-		t.Fatalf("ffmpegCommand without ffmpeg: %v", err)
-	}
 	h := newHarness(t, "")
 	h.send(true, 1)
 	waitFor(t, "the failure", func() bool { return len(h.logs.lines(failedMsg)) > 0 })
@@ -748,7 +604,7 @@ func TestClose(t *testing.T) {
 		t.Errorf("Close took %v", d)
 	}
 	h.Close() // again: nothing
-	h.checkNoChildren(t)
+	fakeffmpeg.NoChildren(t)
 	n := len(h.out.got())
 	h.send(true, 0)
 	h.send(true, 1)
@@ -772,7 +628,7 @@ func TestCloseBlockedWrite(t *testing.T) {
 			return annexB(n)
 		}, 1)
 	}
-	time.Sleep(200 * time.Millisecond) // the worker is in its write (deadline: rotateStall)
+	time.Sleep(200 * time.Millisecond) // the worker is in its write (deadline: ffpipe.Stall)
 	t0 := time.Now()
 	h.Close()
 	if d := time.Since(t0); d > 100*time.Millisecond {
@@ -781,27 +637,8 @@ func TestCloseBlockedWrite(t *testing.T) {
 	if l := h.logs.lines(failedMsg); len(l) != 0 {
 		t.Errorf("Close's kill counted as a failure: %v", l)
 	}
-	h.checkNoChildren(t)
+	fakeffmpeg.NoChildren(t)
 	waitFor(t, "the goroutines' end", func() bool { return runtime.NumGoroutine() <= before })
-}
-
-// checkNoChildren checks that this process has no child process left (no zombie), where
-// the kernel lists them (/proc/self/task/*/children); elsewhere it only logs.
-func (h *harness) checkNoChildren(t *testing.T) {
-	t.Helper()
-	files, _ := filepath.Glob("/proc/self/task/*/children")
-	if len(files) == 0 {
-		t.Log("no /proc/self/task/*/children: child processes not checked")
-		return
-	}
-	var kids []string
-	for _, f := range files {
-		b, _ := os.ReadFile(f)
-		kids = append(kids, strings.Fields(string(b))...)
-	}
-	if len(kids) > 0 {
-		t.Errorf("child processes after Close: %s", strings.Join(kids, " "))
-	}
 }
 
 // SetVideoActive goes straight to next; Take resets the counters.
@@ -822,36 +659,5 @@ func TestActiveAndTake(t *testing.T) {
 	}
 	if st := h.Take(); st != (Stats{}) {
 		t.Errorf("second Take %+v", st)
-	}
-}
-
-// readAVI: lists stepped into, other chunks skipped, odd sizes padded, an empty video
-// chunk, a clean end; a cut stream and an absurd size are errors.
-func TestReadAVI(t *testing.T) {
-	chunk := func(id string, data string) string {
-		b := binary.LittleEndian.AppendUint32([]byte(id), uint32(len(data)))
-		b = append(b, data...)
-		if len(data)%2 == 1 {
-			b = append(b, 0)
-		}
-		return string(b)
-	}
-	stream := "RIFF\xff\xff\xff\xffAVI LIST\x00\x00\x00\x00hdrl" + chunk("avih", "1234") + chunk("JUNK", "odd") +
-		"LIST\x00\x00\x00\x00movi" + chunk("00dc", "abc") + chunk("00dc", "") + chunk("ix00", "i") + chunk("00dc", "de") +
-		chunk("idx1", "0123456789abcdef")
-	var got []string
-	if err := readAVI(strings.NewReader(stream), func(au []byte) { got = append(got, string(au)) }); err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(got, []string{"abc", "", "de"}) {
-		t.Errorf("units %q", got)
-	}
-	for _, bad := range []string{stream[:len(stream)-3], "00dc\xff\xff\xff\x7f", "RIFF\x00\x00"} {
-		if err := readAVI(strings.NewReader(bad), func([]byte) {}); err == nil {
-			t.Errorf("%q: no error", bad)
-		}
-	}
-	if err := readAVI(io.LimitReader(strings.NewReader(stream), 0), nil); err != nil {
-		t.Errorf("an empty stream: %v", err)
 	}
 }

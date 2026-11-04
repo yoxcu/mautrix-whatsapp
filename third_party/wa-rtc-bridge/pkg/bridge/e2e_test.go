@@ -50,6 +50,7 @@ import (
 	"wa-rtc-bridge/pkg/lk"
 	"wa-rtc-bridge/pkg/matrix/rtc"
 	"wa-rtc-bridge/pkg/media"
+	"wa-rtc-bridge/pkg/transcode"
 )
 
 const (
@@ -140,6 +141,19 @@ func TestE2E(t *testing.T) {
 	t.Run("video: outbound, video from the accept", e.testOutAnswerVideo)
 	t.Run("video: a call that bridges no video (VideoNone)", e.testNoVideo)
 	t.Run("video: a turned picture rotated, then passed through again", e.testRotateVideo)
+
+	// The Matrix camera toward WhatsApp (m7-plan §6.2, camera_e2e_test.go).
+	t.Run("camera: inbound video call, request, mute, pause (E1, E3, E4, E14)", e.testCameraInbound)
+	t.Run("camera: layers and sizes (E2, E6)", e.testCameraLayers)
+	t.Run("camera: two cameras (E5)", e.testCameraTwo)
+	t.Run("camera: both ways (E7)", e.testCameraBothWays)
+	t.Run("camera: a call that bridges no video (E8)", e.testCameraNone)
+	t.Run("camera: outbound, from the accept (E9)", e.testCameraOutbound)
+	t.Run("camera: ffmpeg missing (E10)", e.testCameraNoFFmpeg)
+	t.Run("camera: reconnect (E11)", e.testCameraReconnect)
+	t.Run("camera: membership re-sent (E12)", e.testCameraMemberResent)
+	t.Run("camera: published muted, unpublished (E13)", e.testCameraPublishedMuted)
+	t.Run("camera: left ringing (E15)", e.testCameraLeftRinging)
 }
 
 // testAnswerAudio: the human joins with lk-test (660 Hz) after the ring, WhatsApp is
@@ -1247,6 +1261,71 @@ type e2eRun struct {
 	log    zerolog.Logger // the call's log (CallOptions.Log): the console and logs
 	logs   *logBuf
 	video  VideoMode // CallOptions.Video
+
+	mu      sync.Mutex
+	call    *matrixCall // JoinCall's (e2eRoom)
+	stats   []e2eStats  // OnStats's, oldest first
+	dialled []bool      // the Dialer's video argument, per dial
+}
+
+// e2eStats is one OnStats call.
+type e2eStats struct {
+	at time.Time
+	s  Stats
+}
+
+// e2eRoom is the standalone room as RunInbound and RunOutbound see it; it hands the test
+// the Matrix call it joined, unwrapped (its optional interfaces are the call's own).
+type e2eRoom struct {
+	*Matrix
+	c *e2eRun
+}
+
+func (r e2eRoom) JoinCall(ctx context.Context, video VideoMode) (MatrixCall, error) {
+	call, err := r.Matrix.JoinCall(ctx, video)
+	if err == nil {
+		r.c.mu.Lock()
+		r.c.call = call.(*matrixCall)
+		r.c.mu.Unlock()
+	}
+	return call, err
+}
+
+// matrixCall is the call's Matrix leg (nil before the join).
+func (c *e2eRun) matrixCall() *matrixCall {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.call
+}
+
+// statsSince sums the camera's and the VP8 stage's counters of the intervals that ended
+// at or after from, and before to (zero: no end); switches are the forwarded camera's.
+func (c *e2eRun) statsSince(from, to time.Time) (cam lk.CameraStats, vp8 transcode.Stats, switches int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, st := range c.stats {
+		if st.at.Before(from) || !to.IsZero() && !st.at.Before(to) {
+			continue
+		}
+		cam.Add(st.s.Matrix.LK.RemoteCameras)
+		vp8.Add(st.s.Matrix.Transcode)
+		switches += st.s.Matrix.CameraSwitches
+	}
+	return cam, vp8, switches
+}
+
+// sizes are the camera's newest key frame size of each interval that ended at or after
+// from and has one, oldest first.
+func (c *e2eRun) sizes(from time.Time) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []string
+	for _, st := range c.stats {
+		if r := st.s.Matrix.LK.RemoteCameras; !st.at.Before(from) && r.W > 0 {
+			out = append(out, fmt.Sprintf("%dx%d", r.W, r.H))
+		}
+	}
+	return out
 }
 
 // start waits until nobody is in the call, then runs an incoming voice call.
@@ -1274,7 +1353,7 @@ func (e *e2eEnv) launchInbound(t *testing.T, ringTimeout time.Duration, video Vi
 		c.video = video
 		o := e.options(c, e2eCaller, ringTimeout)
 		o.Video = video
-		return RunInbound(ctx, c.wa, e.matrix, events, o)
+		return RunInbound(ctx, c.wa, e2eRoom{e.matrix, c}, events, o)
 	})
 }
 
@@ -1293,22 +1372,28 @@ func (e *e2eEnv) dialBusy(t *testing.T, o CallOptions, dialErr error) *e2eRun {
 	t.Helper()
 	return e.launch(t, func(ctx context.Context, c *e2eRun, events <-chan *event.Event) Outcome {
 		full := e.options(c, e2eCallee, o.RingTimeout)
-		full.DialTimeout = o.DialTimeout
-		return RunOutbound(ctx, func(context.Context) (OutboundLeg, error) {
+		full.DialTimeout, full.Video, c.video = o.DialTimeout, o.Video, o.Video
+		return RunOutbound(ctx, func(_ context.Context, video bool) (OutboundLeg, error) {
 			c.dials.Add(1)
+			c.mu.Lock()
+			c.dialled = append(c.dialled, video)
+			c.mu.Unlock()
 			if dialErr != nil {
 				return nil, dialErr
 			}
 			return c.wa, nil
-		}, e.matrix, events, full)
+		}, e2eRoom{e.matrix, c}, events, full)
 	})
 }
 
 func (e *e2eEnv) options(c *e2eRun, peer string, ringTimeout time.Duration) CallOptions {
-	return CallOptions{Peer: peer, RingTimeout: ringTimeout, Log: c.log, OnStats: func(_ time.Time, s Stats) {
+	return CallOptions{Peer: peer, RingTimeout: ringTimeout, Log: c.log, OnStats: func(now time.Time, s Stats) {
 		for tr, rs := range s.Matrix.Rings {
 			e.log.Debug().Str("identity", tr.Identity).Int("in", rs.In).Int("underruns", rs.Underruns).Msg("mixer input")
 		}
+		c.mu.Lock()
+		c.stats = append(c.stats, e2eStats{now, s})
+		c.mu.Unlock()
 	}}
 }
 
@@ -1621,10 +1706,12 @@ func (l *e2eLKTest) wait(t *testing.T) {
 // e2eWA is the fake WhatsApp leg: once answered (inbound) or accepted (outbound) its
 // far side says a steady 440 Hz (before, AudioOut has nothing, as wa.Leg's rx ring),
 // and it pulls what it sends in 60 ms frames, as meowcaller does (also before the
-// answer), recording it from the answer on. It is a VideoSource, as wa.Leg: its camera
-// writes only once a video scenario starts it.
+// answer), recording it from the answer on. It is a VideoSource and a VideoTarget, as
+// wa.Leg: its camera writes only once a video scenario starts it, and what the Matrix
+// camera sends toward WhatsApp goes to its Capture (m7-plan §6.2).
 type e2eWA struct {
 	*e2evideo.Source
+	capture  e2evideo.Capture
 	say      *media.Clip
 	tx       media.Switch
 	ready    chan struct{}
@@ -1633,7 +1720,8 @@ type e2eWA struct {
 	stop     chan struct{}
 
 	mu       sync.Mutex
-	log      []string // "answer", "reject", "hangup <reason>", "play nil"
+	log      []string  // "answer", "reject", "hangup <reason>", "play nil"
+	unwired  time.Time // the first Play(nil)
 	answered bool
 	rec      []float32
 	reason   string
@@ -1712,8 +1800,25 @@ func (w *e2eWA) close() {
 func (w *e2eWA) Play(src media.Source) {
 	if src == nil {
 		w.record("play nil")
+		w.mu.Lock()
+		if w.unwired.IsZero() {
+			w.unwired = time.Now()
+		}
+		w.mu.Unlock()
 	}
 	w.tx.Set(src)
+}
+
+// VideoIn implements VideoTarget: the Capture.
+func (w *e2eWA) VideoIn(requestKeyframe func()) media.VideoSink {
+	return w.capture.VideoIn(requestKeyframe)
+}
+
+// unwiredAt is when Disconnect (or the teardown) first unwired the leg's audio.
+func (w *e2eWA) unwiredAt() time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.unwired
 }
 func (w *e2eWA) AudioOut() media.Source { return w }
 
@@ -1768,7 +1873,10 @@ func (w *e2eWA) Stats() (rx, tx media.RingStats) {
 	return rx, tx
 }
 
-var _ VideoSource = (*e2eWA)(nil)
+var (
+	_ VideoSource = (*e2eWA)(nil)
+	_ VideoTarget = (*e2eWA)(nil)
+)
 
 // e2eRouter hands the room's events from /sync to the active call, as cmd's router
 // (Routed).

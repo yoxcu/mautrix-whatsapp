@@ -6,8 +6,10 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/purpshell/meowcaller"
+	"github.com/purpshell/meowcaller/rtp"
 	"github.com/rs/zerolog"
 
 	"wa-rtc-bridge/pkg/media"
@@ -64,17 +66,37 @@ func TestAdaptersThroughRings(t *testing.T) {
 // fakeCall stands in for *meowcaller.Call: like meowcaller it reports the end via
 // onEnd synchronously inside Reject/Hangup (finishCall runs before the stanza is sent),
 // unless the call is already over. The video stanzas come from the Leg's stanza
-// goroutine, so the calls are recorded under a lock.
+// goroutine and the frames from its writer, so the calls are recorded under a lock.
+//
+// It models meowcaller's video sender (m7-plan §6.1): active from the media start iff
+// the call is video (mc/engine_media.go:655-680), dropping everything while inactive and
+// every non-IDR while it waits for one (:1437-1444), an IDR that went out ends the wait
+// (:1494-1496), enable, disable and a keyframe request (:1500-1521, :868-873), our
+// stanzas (mc/engine.go:258-383) and the phone's 4 (:1166-1224). packets is what it
+// would packetize. pli and peer4 play the phone.
 type fakeCall struct {
 	onEnd       func(reason string)
-	ended       bool
+	onKeyframe  func()                      // the Leg's OnVideoKeyframeRequest
+	onState     func(meowcaller.VideoState) // the Leg's OnVideoState
 	sendErr     error
-	video       bool  // IsVideo
-	acceptErr   error // AcceptVideo's
-	keyframeErr error // RequestPeerKeyframe's
+	video       bool          // IsVideo
+	acceptErr   error         // AcceptVideo's
+	enableErr   error         // SetVideoEnabled(true)'s, read under mu
+	keyframeErr error         // RequestPeerKeyframe's
+	block       chan struct{} // non-nil: SendVideoWithDuration waits until it is closed
 
-	mu    sync.Mutex
-	calls []string
+	mu                                   sync.Mutex
+	ended                                bool
+	calls                                []string
+	localVideo, active, keyframeRequired bool
+	packets                              []packet
+}
+
+// packet is an access unit the fake's sender packetized; d, handed with it, is
+// meowcaller's RTP step to the next one.
+type packet struct {
+	key bool
+	d   time.Duration
 }
 
 func (f *fakeCall) record(call string) {
@@ -89,6 +111,12 @@ func (f *fakeCall) got() []string {
 	return slices.Clone(f.calls)
 }
 
+func (f *fakeCall) sent() []packet {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.packets)
+}
+
 func (f *fakeCall) Answer() error { f.record("answer"); return nil }
 func (f *fakeCall) Reject() error { return f.finish("reject", "rejected") }
 func (f *fakeCall) Hangup() error { return f.finish("hangup", "hangup") }
@@ -99,18 +127,97 @@ func (f *fakeCall) AcceptVideo() error {
 }
 func (f *fakeCall) SetVideoEnabled(enabled bool) error {
 	f.record(fmt.Sprintf("video enabled %v", enabled))
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.localVideo = enabled
+	if enabled {
+		f.enable()
+	} else {
+		f.disable()
+	}
+	if enabled && f.enableErr != nil { // the stanza failed: our camera off again (mc/engine.go:370-382)
+		f.localVideo = false
+		f.disable()
+		return f.enableErr
+	}
 	return nil
 }
-func (f *fakeCall) StopVideo() error { f.record("stop video"); return nil }
+func (f *fakeCall) StopVideo() error {
+	f.record("stop video")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.localVideo = false
+	f.disable()
+	return nil
+}
 func (f *fakeCall) RequestPeerKeyframe() error {
 	f.record("keyframe")
 	return f.keyframeErr
 }
 
+func (f *fakeCall) SendVideoWithDuration(au []byte, d time.Duration) error {
+	if f.block != nil {
+		<-f.block
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ended {
+		return errors.New("meowcaller: call has no active video media")
+	}
+	key := rtp.AUHasIDR(au)
+	if !f.active || (f.keyframeRequired && !key) {
+		return nil // dropped, silently
+	}
+	if key {
+		f.keyframeRequired = false
+	}
+	f.packets = append(f.packets, packet{key: key, d: d})
+	return nil
+}
+
+// start is the media start: meowcaller's sender, active iff our video is on.
+func (f *fakeCall) start() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.localVideo, f.active, f.keyframeRequired = f.video, f.video, true
+}
+
+func (f *fakeCall) enable() { // f.mu held
+	f.keyframeRequired = f.keyframeRequired || !f.active
+	f.active = true
+}
+
+func (f *fakeCall) disable() { // f.mu held
+	f.active, f.keyframeRequired = false, true
+}
+
+// pli is the phone's PLI for our video.
+func (f *fakeCall) pli() {
+	f.mu.Lock()
+	f.keyframeRequired = true
+	f.mu.Unlock()
+	f.onKeyframe()
+}
+
+// peer4 is the phone's state 4: meowcaller announces our camera on itself and asks for
+// a key frame, then passes the state on.
+func (f *fakeCall) peer4() {
+	f.record("their 4: meowcaller's 1")
+	f.mu.Lock()
+	f.localVideo = true
+	f.enable()
+	f.mu.Unlock()
+	f.onKeyframe()
+	f.onState(meowcaller.VideoState{Raw: 4})
+}
+
 func (f *fakeCall) finish(call, reason string) error {
 	f.record(call)
-	if !f.ended {
-		f.ended = true
+	f.mu.Lock()
+	ended := f.ended
+	f.ended = true
+	f.mu.Unlock()
+	if !ended {
 		f.onEnd(reason)
 	}
 	return f.sendErr
@@ -118,10 +225,14 @@ func (f *fakeCall) finish(call, reason string) error {
 
 func newFakeLeg() (*Leg, *fakeCall) { return newFakeCallLeg(&fakeCall{}, zerolog.Nop()) }
 
-// newFakeCallLeg wires a Leg to f as NewLeg wires one to a *meowcaller.Call.
+// newFakeCallLeg wires a Leg to f as NewLeg wires one to a *meowcaller.Call, whose media
+// has started.
 func newFakeCallLeg(f *fakeCall, log zerolog.Logger) (*Leg, *fakeCall) {
 	l := newLeg(f, DefaultRing, log)
 	f.onEnd = l.finish
+	f.onKeyframe = func() { l.peerKeyframe(l.clk.Now()) }
+	f.onState = l.videoState
+	f.start()
 	return l, f
 }
 

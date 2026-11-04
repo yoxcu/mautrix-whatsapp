@@ -18,6 +18,7 @@ import (
 	"wa-rtc-bridge/pkg/matrix/rtc"
 	"wa-rtc-bridge/pkg/media"
 	"wa-rtc-bridge/pkg/rotate"
+	"wa-rtc-bridge/pkg/transcode"
 )
 
 const (
@@ -69,6 +70,11 @@ type MatrixStats struct {
 	Membership rtc.MembershipStats
 	Rings      map[lk.RemoteTrack]media.RingStats // per-participant mixer input rings
 	Rotate     rotate.Stats                       // the camera's rotate stage (m6-plan §14); zero without a camera
+	Transcode  transcode.Stats                    // the VP8 stage toward WhatsApp (m7-plan D22); zero under VideoNone
+	// CameraSwitches are the hand-overs of the forwarded Matrix camera to another one
+	// (D24: it muted, ended or left while another was on); an off between two cameras is
+	// none.
+	CameraSwitches int
 }
 
 // Matrix is the MatrixRoom of one client in one unencrypted room (D4); the client's
@@ -145,8 +151,10 @@ func (m *Matrix) JoinCall(ctx context.Context, video VideoMode) (MatrixCall, err
 }
 
 // ConnectMedia gets a LiveKit token, joins LiveKit and publishes our tracks. Remote
-// audio goes through one ring per participant into the call's mixer (AudioOut). Call
-// it once, on the call's goroutine.
+// audio goes through one ring per participant into the call's mixer (AudioOut). Unless
+// the call bridges no video, the remote cameras are reported from the join on and the
+// forwarded one is subscribed at once (m7-plan D23), behind the VP8 stage built here.
+// Call it once, on the call's goroutine.
 func (c *matrixCall) ConnectMedia(ctx context.Context) error {
 	sctx, cancel := context.WithTimeout(ctx, sfuTimeout)
 	sfu, err := rtc.GetSFU(sctx, c.hc, c.cli, c.svc, c.room)
@@ -154,17 +162,56 @@ func (c *matrixCall) ConnectMedia(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("get a LiveKit token from lk-jwt: %w", err)
 	}
-	room, err := lk.Join(ctx, lk.Options{URL: sfu.URL, Token: sfu.JWT, Log: c.log.With().Str("mod", "lk").Logger(),
-		OnAudio: c.onAudio, OnAudioEnd: c.onAudioEnd})
+	c.buildVP8()
+	room, err := lk.Join(ctx, c.lkOptions(sfu.URL, sfu.JWT))
 	if err != nil {
 		return err
 	}
 	c.lk = room
+	if c.mode != VideoNone {
+		c.camerasDone.Add(1)
+		go c.cameras()
+	}
 	if err := c.publish(ctx, room); err != nil {
 		return err
 	}
 	go c.watch()
 	return nil
+}
+
+// buildVP8 builds the VP8 stage, unless the call bridges no video; ConnectMedia calls it
+// once, before the join, and Hangup closes it.
+func (c *matrixCall) buildVP8() {
+	if c.mode != VideoNone {
+		c.setVP8(transcode.New(c.toWA.WriteVideo, c.cameraKeyframe, c.cameraFailed,
+			c.log.With().Str("mod", "transcode").Logger()))
+	}
+}
+
+// lkOptions are the call's options for joining LiveKit at url with token. Unless the
+// call bridges no video, they report the remote cameras, whose events wait for cameras
+// (kick holds one).
+func (c *matrixCall) lkOptions(url, token string) lk.Options {
+	o := lk.Options{URL: url, Token: token, Log: c.log.With().Str("mod", "lk").Logger(),
+		OnAudio: c.onAudio, OnAudioEnd: c.onAudioEnd}
+	if c.mode != VideoNone {
+		o.OnCamera = c.onCamera
+	}
+	return o
+}
+
+// setVP8 makes s the VP8 stage, and loadVP8 reads it: RequestKeyframe does from the
+// leg's goroutines.
+func (c *matrixCall) setVP8(s vp8Stage) {
+	c.mu.Lock()
+	c.vp8 = s
+	c.mu.Unlock()
+}
+
+func (c *matrixCall) loadVP8() vp8Stage {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.vp8
 }
 
 // publisher is the part of *lk.Room that publishes our tracks (an interface so the
@@ -186,23 +233,23 @@ func (c *matrixCall) publish(ctx context.Context, room publisher) error {
 	if c.mode == VideoNone {
 		// Not "camera track not published", which is an Error that docs/m6.md greps for.
 		c.log.Info().Msg("no camera track: this call bridges no video")
-		return nil // c.video keeps no sink: the far side's frames are dropped
+		return nil // c.toMatrix keeps no sink: the far side's frames are dropped
 	}
-	cam, err := room.PublishVideo("wa-rtc-bridge camera", c.requestKeyframe)
+	cam, err := room.PublishVideo("wa-rtc-bridge camera", c.askFarSideKey)
 	if err != nil {
 		c.log.Error().Err(err).Msg("camera track not published") // the call goes on audio-only
 		return nil
 	}
 	// Its requester is the camera's too: the stage asks only for its own needs, and
 	// LiveKit's requests reach WhatsApp the same way on both routes.
-	c.rot = rotate.New(cam, c.requestKeyframe, c.log.With().Str("mod", "rotate").Logger())
-	c.video.Set(c.rot)
+	c.rot = rotate.New(cam, c.askFarSideKey, c.log.With().Str("mod", "rotate").Logger())
+	c.toMatrix.Set(c.rot)
 	return nil
 }
 
 // membership is the part of *rtc.Membership a call uses, stage the part of
-// *rotate.Stage and lkRoom the part of *lk.Room (interfaces so the teardown is testable
-// offline).
+// *rotate.Stage and lkRoom the part of *lk.Room (interfaces so the teardown and the
+// cameras are testable offline).
 type membership interface {
 	EventID() id.EventID
 	Leave(ctx context.Context) error
@@ -224,32 +271,49 @@ type lkRoom interface {
 	Superseded() bool
 	Take() lk.Stats
 	Close()
+	SubscribeCamera(sid string, out func(media.VP8Frame))
+	PauseCamera(sid string)
+	CameraKeyframe(sid string)
 }
 
 // matrixCall is Matrix's MatrixCall.
 type matrixCall struct {
-	cli     *mautrix.Client
-	room    id.RoomID
-	self    id.UserID
-	members []id.UserID // whom Ring mentions: the joined members at JoinCall
-	service []id.UserID // the service members at JoinCall
-	mem     membership
-	hc      *http.Client // for lk-jwt (ConnectMedia)
-	svc     string
-	mode    VideoMode // JoinCall's: the ring's intent (the membership's is in mem) and the camera
-	lk      lkRoom    // nil until ConnectMedia joined LiveKit; set before any concurrent use
-	rot     stage     // the camera's rotate stage; nil without a camera; set like lk
-	log     zerolog.Logger
-	mix     *media.Mixer
-	tx      media.Switch      // what our track publishes
-	video   media.VideoSwitch // VideoIn: to our camera track once it is published
+	cli      *mautrix.Client
+	room     id.RoomID
+	self     id.UserID
+	members  []id.UserID // whom Ring mentions: the joined members at JoinCall
+	service  []id.UserID // the service members at JoinCall
+	mem      membership
+	hc       *http.Client // for lk-jwt (ConnectMedia)
+	svc      string
+	mode     VideoMode // JoinCall's: the ring's intent (the membership's is in mem) and the camera
+	lk       lkRoom    // nil until ConnectMedia joined LiveKit; set before any concurrent use
+	rot      stage     // the camera's rotate stage; nil without a camera; set like lk
+	log      zerolog.Logger
+	mix      *media.Mixer
+	tx       media.Switch      // what our track publishes
+	toMatrix media.VideoSwitch // VideoIn (WhatsApp → Matrix): to our camera track once it is published
+	toWA     media.VideoSwitch // SendVideoTo's sink (Matrix → WhatsApp): the VP8 stage's picture and our camera state
+
+	kick        chan struct{}  // wakes cameras (camera.go); holds one
+	stop        chan struct{}  // closed by Hangup: cameras returns
+	camerasDone sync.WaitGroup // cameras, which Hangup waits for before it closes the room
 
 	teardown sync.Once
 	done     chan struct{}
 
+	// mu is never held while calling out, so the legs, the stages and pkg/lk may call
+	// in at any time (RequestKeyframe runs inside the leg's WriteVideo, onCamera inside
+	// pkg/lk's lock).
 	mu          sync.Mutex
 	rings       map[lk.RemoteTrack][]participant // live, oldest first
 	keyframe    func()                           // VideoIn's requester; nil before VideoIn
+	vp8         vp8Stage                         // the VP8 stage; nil before ConnectMedia and under VideoNone
+	pick        picker                           // the remote cameras (D24)
+	failed      bool                             // the VP8 stage failed: nothing is forwarded any more
+	off         bool                             // our camera is off for the sink: the forwarded one went, or failed
+	sink        bool                             // SendVideoTo set a sink: frames go to the stage
+	fresh       bool                             // a new sink since cameras last ran, which knows no off yet
 	localReason string
 	reason      string
 }
@@ -263,12 +327,14 @@ type participant struct {
 var (
 	_ MatrixCall  = (*matrixCall)(nil)
 	_ VideoTarget = (*matrixCall)(nil)
+	_ VideoSource = (*matrixCall)(nil)
 )
 
 func newMatrixCall(cli *mautrix.Client, room id.RoomID, info *rtc.RoomInfo, mem membership, mode VideoMode,
 	log zerolog.Logger) *matrixCall {
 	return &matrixCall{cli: cli, room: room, self: cli.UserID, members: info.Members, service: info.Service, mem: mem,
-		mode: mode, log: log, mix: media.NewMixer(), done: make(chan struct{}), rings: map[lk.RemoteTrack][]participant{}}
+		mode: mode, log: log, mix: media.NewMixer(), kick: make(chan struct{}, 1), stop: make(chan struct{}),
+		done: make(chan struct{}), rings: map[lk.RemoteTrack][]participant{}}
 }
 
 // onAudio is lk.Options.OnAudio: a new ring in the mixer for every track start.
@@ -319,12 +385,13 @@ func (c *matrixCall) VideoIn(requestKeyframe func()) media.VideoSink {
 	c.mu.Lock()
 	c.keyframe = requestKeyframe
 	c.mu.Unlock()
-	return &c.video
+	return &c.toMatrix
 }
 
-// requestKeyframe is the camera track's requester (SDK goroutines and its writer): it
-// asks VideoIn's far side, if any. It never blocks.
-func (c *matrixCall) requestKeyframe() {
+// askFarSideKey is our camera track's requester (SDK goroutines and its writer): it asks
+// VideoIn's far side for an IDR, if any (the camera track → WhatsApp direction; the
+// other one is RequestKeyframe). It never blocks.
+func (c *matrixCall) askFarSideKey() {
 	c.mu.Lock()
 	f := c.keyframe
 	c.mu.Unlock()
@@ -380,10 +447,16 @@ func (c *matrixCall) Hangup(reason string) {
 			c.log.Error().Err(err).Float64("delayed_leave_s", rtc.DelayedLeave.Seconds()).
 				Msg("leaving the MatrixRTC call failed; the delayed leave removes us within delayed_leave_s")
 		}
-		// The stage before the room: its ffmpeg is killed, and it never writes into a
-		// closed camera (which would only drop).
+		// The cameras' goroutine, then the stages before the room: their ffmpegs are
+		// killed, rotate never writes into a closed camera (which would only drop), and
+		// nothing subscribes a camera of a room being closed.
+		close(c.stop)
+		c.camerasDone.Wait()
 		if c.rot != nil {
 			c.rot.Close()
+		}
+		if vp8 := c.loadVP8(); vp8 != nil {
+			vp8.Close()
 		}
 		if c.lk != nil {
 			c.lk.Close()
@@ -432,8 +505,12 @@ func (c *matrixCall) Stats() MatrixStats {
 	if c.rot != nil {
 		s.Rotate = c.rot.Take()
 	}
+	if vp8 := c.loadVP8(); vp8 != nil {
+		s.Transcode = vp8.Take()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	s.CameraSwitches, c.pick.switches = c.pick.switches, 0
 	for t, ps := range c.rings {
 		var sum media.RingStats
 		for _, p := range ps { // normally one

@@ -61,9 +61,10 @@ func (h *Hub) forward(evt *event.Event) {
 //     seen, so a replay never turns a key active);
 //  2. it is from the portal's login user (checked after the Resolver lookup);
 //  3. it is at most triggerMaxAge old and newer than the hub (no replay dials);
-//  4. the room has no call (else a second device of yours just joins it), and no
-//     incoming call's ring there may still be answered (checked by trigger: Element X's
-//     answer to a ring that ended meanwhile must not call the contact back);
+//  4. the room has no call (else a second device of yours just joins it), and no ring
+//     of ours there (an incoming call's, `!wa call`'s) may still be answered (checked by
+//     trigger: Element X's answer to a ring that ended meanwhile must not call the
+//     contact back);
 //  5. and 6. are checked by trigger: the owner's call setting is not off, the login is
 //     connected, and its gate admits.
 func (h *Hub) onCallMember(ctx context.Context, evt *event.Event) {

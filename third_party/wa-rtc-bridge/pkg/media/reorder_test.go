@@ -49,7 +49,7 @@ func TestReorder(t *testing.T) {
 		}, ReorderStats{}},
 		{"swap", []step{
 			{1, 0, "1", -1}, {3, 20, "", 20}, {2, 25, "2 3", -1}, {4, 40, "4", -1},
-		}, ReorderStats{MaxHold: 5 * time.Millisecond}},
+		}, ReorderStats{Filled: 1, MaxHold: 5 * time.Millisecond}},
 		{"loss then expire", []step{
 			{1, 0, "1", -1}, {3, 20, "", 20}, {4, 40, "", 20},
 			{-1, 79, "", 20}, {-1, 80, "3(lost 1) 4", -1}, {5, 81, "5", -1},
@@ -57,7 +57,10 @@ func TestReorder(t *testing.T) {
 		{"expire releases everything before the expired packet", []step{
 			{1, 0, "1", -1}, {4, 20, "", 20}, {3, 50, "", 20},
 			{-1, 80, "3(lost 1) 4", -1},
-		}, ReorderStats{MaxHold: 60 * time.Millisecond}},
+		}, ReorderStats{Filled: 1, MaxHold: 60 * time.Millisecond}},
+		{"two holes filled, the farther first", []step{
+			{1, 0, "1", -1}, {3, 10, "", 10}, {5, 20, "", 10}, {4, 30, "", 10}, {2, 40, "2 3 4 5", -1},
+		}, ReorderStats{Filled: 2, MaxHold: 30 * time.Millisecond}},
 		{"expire stops at the next hole", []step{
 			{1, 0, "1", -1}, {3, 20, "", 20}, {6, 50, "", 20},
 			{-1, 80, "3(lost 1)", 50}, {-1, 110, "6(lost 2)", -1},
@@ -68,11 +71,11 @@ func TestReorder(t *testing.T) {
 		{"dup during a hole", []step{
 			{1, 0, "1", -1}, {3, 20, "", 20}, {3, 30, "", 20}, {1, 35, "", 20},
 			{2, 40, "2 3", -1}, {3, 45, "", -1}, {2, 50, "", -1}, {4, 60, "4", -1},
-		}, ReorderStats{Dup: 4, MaxHold: 20 * time.Millisecond}},
+		}, ReorderStats{Dup: 4, Filled: 1, MaxHold: 20 * time.Millisecond}},
 		{"seq wrap", []step{
 			{65534, 0, "65534", -1}, {0, 20, "", 20}, {65535, 25, "65535 0", -1}, {2, 40, "", 40},
 			{-1, 100, "2(lost 1)", -1}, {3, 101, "3", -1},
-		}, ReorderStats{MaxHold: 60 * time.Millisecond}},
+		}, ReorderStats{Filled: 1, MaxHold: 60 * time.Millisecond}},
 		{"loss burst beyond the window flushes and counts the loss", []step{
 			{1, 0, "1", -1}, {3, 20, "", 20}, {5, 25, "", 20}, {70, 30, "3(lost 1) 5(lost 1) 70(lost 64)", -1}, {71, 40, "71", -1},
 		}, ReorderStats{MaxHold: 10 * time.Millisecond}},
@@ -85,7 +88,7 @@ func TestReorder(t *testing.T) {
 		}, ReorderStats{Late: 3, Resyncs: 1}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			r := NewReorder(60 * time.Millisecond)
+			r := NewReorder(60*time.Millisecond, 64)
 			for i, s := range c.steps {
 				var out []Ordered
 				if s.push < 0 {
@@ -117,7 +120,7 @@ func TestReorder(t *testing.T) {
 // TestReorderLongRun drives a realistic stream across a seq wrap: every released
 // packet must follow the previous one by exactly its Lost, with its own payload.
 func TestReorderLongRun(t *testing.T) {
-	r := NewReorder(60 * time.Millisecond)
+	r := NewReorder(60*time.Millisecond, 64)
 	var got []Ordered
 	// 70000 packets across a seq wrap with every 7th pair swapped and every 50th lost.
 	for i := 0; i < 70000; i++ {
@@ -148,5 +151,42 @@ func TestReorderLongRun(t *testing.T) {
 	}
 	if st := r.Take(); st.Late != 0 || st.Dup != 0 || st.Resyncs != 0 || lost != 1399 {
 		t.Fatalf("stats %+v lost %d", st, lost)
+	}
+}
+
+// The window is the caller's (m7-plan D36): a hole with 100 packets behind it, filled
+// 150 ms later, is filled in a 512-slot window (a camera's key frame burst) and given up
+// in the audio window of 64, where the 64th packet ahead flushes it.
+func TestReorderWindow(t *testing.T) {
+	for _, c := range []struct{ window, lost, filled, late int }{{512, 0, 1, 0}, {64, 1, 0, 1}} {
+		r := NewReorder(300*time.Millisecond, c.window)
+		var got []Ordered
+		got = append(got, r.Push(pkt(1), at(0))...)
+		for seq := 3; seq <= 102; seq++ {
+			got = append(got, r.Push(pkt(uint16(seq)), at(seq/20))...)
+		}
+		got = append(got, r.Push(pkt(2), at(150))...)
+		lost := 0
+		for i, o := range got {
+			if i > 0 && o.Seq != got[i-1].Seq+1+uint16(o.Lost) {
+				t.Fatalf("window %d: %s out of order", c.window, seqs(got))
+			}
+			lost += o.Lost
+		}
+		st := r.Take()
+		if lost != c.lost || len(got)+lost != 102 || st.Filled != c.filled || st.Late != c.late {
+			t.Fatalf("window %d: %d released, %d lost, stats %+v; want %d lost, %d filled, %d late",
+				c.window, len(got), lost, st, c.lost, c.filled, c.late)
+		}
+	}
+	for _, w := range []int{0, 48, 1 << 15} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("window %d accepted", w)
+				}
+			}()
+			NewReorder(time.Millisecond, w)
+		}()
 	}
 }

@@ -1,9 +1,10 @@
 // Package portal bridges 1:1 WhatsApp voice and video calls into mautrix-whatsapp's DM
-// portals (m5-plan §4.5): the Hub turns a login's WhatsApp offers and its portals'
-// MatrixRTC events into bridge.RunInbound and bridge.RunOutbound calls, with the
-// contact's ghost as the call identity and the bridge bot for refusals and the Element
-// Call ring-recipient workaround. It does not import bridgev2: the fork's glue reaches
-// bridgev2 through a Resolver and a KV store, and converts the login ID to a LoginKey.
+// portals (m5-plan §4.5): the Hub turns a login's WhatsApp offers, its portals'
+// MatrixRTC events and the bot command `call` (m7-plan D42) into bridge.RunInbound and
+// bridge.RunOutbound calls, with the contact's ghost as the call identity and the bridge
+// bot for refusals and the Element Call ring-recipient workaround. It does not import
+// bridgev2: the fork's glue reaches bridgev2 through a Resolver and a KV store, converts
+// the login ID to a LoginKey and registers the commands.
 package portal
 
 import (
@@ -48,11 +49,12 @@ const (
 	// RecordMaxAge is how long Bridged remembers a call ID: mautrix-whatsapp's
 	// callEventMaxAge, the oldest offer it posts a notice for.
 	RecordMaxAge = 15 * time.Minute
-	// LateAnswerWindow is how long after an incoming call's ring stopped being answerable
-	// (the call ended, or the ring expired) a call.member of yours is taken for a late
-	// answer to that ring, not for a new call: Element X sends the answer's membership
-	// only once Element Call has loaded, and nothing in it tells an answer from a call
-	// (m5-plan §4.5 trigger condition 4).
+	// LateAnswerWindow is how long after a ring of ours stopped being answerable (the
+	// call ended, or the ring expired) a call.member of yours is taken for a late answer
+	// to that ring, not for a new call, and `!wa call` is refused: Element X sends the
+	// answer's membership only once Element Call has loaded, and nothing in it tells an
+	// answer from a call (m5-plan §4.5 trigger condition 4). The ring is an incoming
+	// call's or `!wa call`'s (m7-plan D42).
 	LateAnswerWindow = 10 * time.Second
 
 	// StickyMemberType is Element Call's Matrix 2.0 membership (a sticky event), which
@@ -183,7 +185,7 @@ type Hub struct {
 	rooms   map[id.RoomID]*roomState            // rooms with a call or a pending decline
 	members map[id.RoomID]map[string]seenMember // call.member state keys seen, for the trigger's transition
 	bridged map[string]time.Time                // bridged call IDs → when admitted
-	late    map[id.RoomID]time.Time             // rooms whose last incoming ring may still be answered → until when
+	late    map[id.RoomID]time.Time             // rooms whose last ring of ours may still be answered → until when
 	devices map[id.UserID]bool                  // users whose call device exists (this process created it)
 	sticky  map[id.RoomID]bool                  // rooms whose Matrix 2.0 membership was warned about
 }

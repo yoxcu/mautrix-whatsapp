@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sync"
 
 	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix"
@@ -18,7 +17,6 @@ import (
 	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/matrix/rtc"
-	"wa-rtc-bridge/pkg/media"
 )
 
 // errUnknownDevice is Synapse's answer to a request as a device that does not exist
@@ -57,51 +55,31 @@ func (h *Hub) forgetDevice(user id.UserID) {
 }
 
 // joinCall joins room's call as user's call device with video's mode, marked for the
-// startup sweep from before the join until after the hangup. A join refused for an
-// unknown device creates the device and joins once more.
+// startup sweep from before the join; the caller unmarks it once the call is hung up.
+// The call is the core's own, so its optional interfaces (bridge.VideoSource,
+// bridge.VideoTarget) stay visible to bridge.Connect (m7-plan D37). A join refused for
+// an unknown device creates the device and joins once more.
 func (h *Hub) joinCall(ctx context.Context, l *login, room id.RoomID, user id.UserID, device id.DeviceID,
-	video bridge.VideoMode, log zerolog.Logger) (bridge.MatrixCall, error) {
-	unmark := h.mark(l, marker{Room: room, User: user, Device: device})
+	video bridge.VideoMode, log zerolog.Logger) (call bridge.MatrixCall, unmark func(), err error) {
+	unmark = h.mark(l, marker{Room: room, User: user, Device: device})
 	for retried := false; ; retried = true {
 		cli, err := h.callClient(ctx, user, device)
 		if err != nil {
 			unmark()
-			return nil, err
+			return nil, nil, err
 		}
 		call, err := h.join(ctx, cli, room, video, log)
 		if err == nil {
-			return &markedCall{MatrixCall: call, unmark: unmark}, nil
+			return call, unmark, nil
 		}
 		if retried || !errors.Is(err, errUnknownDevice) {
 			// A join cut short after its membership went out is cleared by its delayed leave.
 			unmark()
-			return nil, err
+			return nil, nil, err
 		}
 		log.Warn().Str("user", logid.Mask(string(user))).Msg("the call device is gone; creating it again")
 		h.forgetDevice(user)
 	}
-}
-
-// markedCall drops its marker once the core hung it up.
-type markedCall struct {
-	bridge.MatrixCall
-	unmark func()
-	once   sync.Once
-}
-
-func (c *markedCall) Hangup(reason string) {
-	c.MatrixCall.Hangup(reason)
-	c.once.Do(c.unmark)
-}
-
-// VideoIn forwards to the wrapped call's (bridge.Matrix's is a bridge.VideoTarget),
-// which the embedded interface would hide from bridge.Connect. A call without one gets
-// nil: the far side's video is dropped.
-func (c *markedCall) VideoIn(requestKeyframe func()) media.VideoSink {
-	if t, ok := c.MatrixCall.(bridge.VideoTarget); ok {
-		return t.VideoIn(requestKeyframe)
-	}
-	return nil
 }
 
 // ensurePowerLevels gives the portal callLevels, as the bot, if it has stricter ones (a

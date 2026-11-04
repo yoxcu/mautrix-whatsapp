@@ -42,6 +42,21 @@ func ActiveMember(evt *event.Event, now time.Time) bool {
 	return now.UnixMilli() < since+expires
 }
 
+// MemberIntent is a call.member event's m.call.intent, "" if it has none (or is no
+// call.member): Element Call's call buttons send "video" or "audio" (m7-plan D32).
+func MemberIntent(evt *event.Event) Intent {
+	if evt.Type.Type != CallMemberType {
+		return ""
+	}
+	var content struct {
+		Intent Intent `json:"m.call.intent"`
+	}
+	if err := decodeContent(evt, &content); err != nil {
+		return ""
+	}
+	return content.Intent
+}
+
 // CallMember is one call.member state event as CallMembers reads it.
 type CallMember struct {
 	Sender id.UserID

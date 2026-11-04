@@ -16,24 +16,22 @@ type Leg interface {
 
 // Video is optional plumbing next to Leg (m6-plan V1, D19): a leg that receives video
 // is a VideoSource, one that can send it a VideoTarget, and Connect wires a source to
-// a target. In M6 only WhatsApp → Matrix exists (wa.Leg → matrixCall).
+// a target. wa.Leg and matrixCall are both: WhatsApp → Matrix since M6, Matrix →
+// WhatsApp since M7.
 
-// VideoSource is a leg that receives video from its far side (wa.Leg).
+// VideoSource is a leg that receives video from its far side (wa.Leg: the contact's
+// camera; matrixCall: the forwarded Matrix camera).
 type VideoSource interface {
 	SendVideoTo(sink media.VideoSink) // where this leg's received video goes; nil = drop
-	RequestKeyframe()                 // asks the far side for an IDR soon; never blocks
-	// VideoStats are the counters since the previous call; one taker per leg (the
-	// state machine, or wa-test).
-	VideoStats() media.VideoRxStats
-	// RefuseVideo tells the far side that this call takes no video (VideoNone), before
-	// its media starts: for WhatsApp the phone then turns the call to voice.
-	RefuseVideo()
+	RequestKeyframe()                 // the far side wants an IDR soon; never blocks
 }
 
-// VideoTarget is a leg that can send video to its far side (matrixCall).
+// VideoTarget is a leg that can send video to its far side (matrixCall, wa.Leg).
 type VideoTarget interface {
 	// VideoIn is where video for the far side is written; the leg calls
-	// requestKeyframe (which must not block) when its far side needs an IDR.
+	// requestKeyframe when its far side needs an IDR, possibly from inside the sink's
+	// WriteVideo on the writer's goroutine: it must not block or take a lock the writer
+	// holds while it writes.
 	VideoIn(requestKeyframe func()) media.VideoSink
 }
 
@@ -57,9 +55,13 @@ func connectVideo(from, to Leg) {
 	}
 }
 
-// disconnectVideo drops from's video from now on, if it is a VideoSource.
-func disconnectVideo(from Leg) {
-	if src, ok := from.(VideoSource); ok {
-		src.SendVideoTo(nil)
+// Disconnect is Connect's inverse: neither leg plays the other's audio any more, and
+// neither leg's video goes anywhere.
+func Disconnect(a, b Leg) {
+	for _, l := range []Leg{a, b} {
+		l.Play(nil)
+		if src, ok := l.(VideoSource); ok {
+			src.SendVideoTo(nil)
+		}
 	}
 }
