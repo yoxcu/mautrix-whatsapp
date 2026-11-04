@@ -30,6 +30,7 @@ type fakeWA struct {
 	accepted  chan struct{} // close to accept an outgoing call
 	answerErr error
 	onAnswer  func() // runs inside Answer, if set
+	onReject  func() // runs inside Reject, before its end, if set
 	rejectErr error
 	rxIn      int          // samples per Stats call
 	out       media.Source // AudioOut, the same every call
@@ -97,6 +98,9 @@ func (w *fakeWA) Answer() error {
 }
 func (w *fakeWA) Reject() error {
 	w.record("reject")
+	if w.onReject != nil {
+		w.onReject()
+	}
 	w.end("rejected")
 	return w.rejectErr
 }
@@ -623,6 +627,20 @@ func TestDecline(t *testing.T) {
 		checkCalls(t, "matrix", r.call.hungUp(), o.Reason)
 		checkNotices(t, r, "Declined WhatsApp call from Alice (+491)")
 	}
+}
+
+// A decline in Element while your phone's answer ended the leg (wa.Leg's Reject then
+// sends nothing and returns with the earlier end's reason): not our decline.
+func TestDeclineAnsweredElsewhere(t *testing.T) {
+	r := newRun()
+	r.wa.onReject = func() { r.wa.end(AnsweredElsewhere) }
+	r.start(options())
+	r.rang(t)
+	r.events <- decline(alice, notif)
+	o := r.wait(t)
+
+	check(t, o, CallerGone, "whatsapp: "+AnsweredElsewhere)
+	checkNotices(t, r, "WhatsApp call from Alice (+491) answered on another device")
 }
 
 func TestDeclineOtherNotificationIgnored(t *testing.T) {

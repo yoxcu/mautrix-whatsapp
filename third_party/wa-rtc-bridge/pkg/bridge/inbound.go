@@ -17,8 +17,9 @@ import (
 const answerGoneWait = time.Second
 
 // AnsweredElsewhere is an incoming WhatsApp leg's EndReason when another device of our
-// own account (your phone) answered the call while it rang here (m5-plan R1). The call
-// ends as CallerGone, with its own end notice.
+// own account (your phone) answered the call before we did (m5-plan R1). The call ends
+// as CallerGone (Answered if we had answered but our accept had not gone out yet), with
+// its own end notice.
 const AnsweredElsewhere = "answered on another device"
 
 // InboundLeg is an incoming WhatsApp call (*wa.Leg implements it).
@@ -72,7 +73,7 @@ func (in *inbound) callerGone(wait time.Duration) bool {
 			return false
 		}
 	}
-	in.end(CallerGone, "whatsapp: "+in.leg.EndReason(), nil)
+	in.waEnded()
 	return true
 }
 
@@ -94,10 +95,15 @@ func (in *inbound) firstJoin(now time.Time) {
 func (in *inbound) declined(by id.UserID) {
 	in.log.Info().Str("user", logid.Mask(string(by))).Msg("ring declined: rejecting the WhatsApp call")
 	// Reject closes the leg's Done before it returns: that is our decline, not the
-	// caller leaving, and the loop ends before it could read it.
+	// caller leaving, and the loop ends before it could read it. Unless your phone took
+	// the call meanwhile: then nothing was rejected.
 	var err error
 	if rerr := in.leg.Reject(); rerr != nil {
 		err = fmt.Errorf("rejecting the WhatsApp call: %w", rerr)
+	}
+	if in.leg.EndReason() == AnsweredElsewhere {
+		in.waEnded()
+		return
 	}
 	in.end(Declined, "declined by "+logid.Mask(string(by)), err)
 }
@@ -121,13 +127,13 @@ func (in *inbound) leave(string) {
 
 func (in *inbound) endNotice() (kind, text string) {
 	switch {
+	case in.leg.EndReason() == AnsweredElsewhere:
+		return "answered_elsewhere", fmt.Sprintf("WhatsApp call from %s answered on another device", in.o.Peer)
 	case in.answered():
 		return "end_answered", fmt.Sprintf("WhatsApp call from %s ended after %s", in.o.Peer,
 			minSec(in.out.Ended.Sub(in.out.Answered)))
 	case in.out.Result == Declined:
 		return "declined", "Declined WhatsApp call from " + in.o.Peer
-	case in.out.Result == CallerGone && in.out.Reason == "whatsapp: "+AnsweredElsewhere:
-		return "answered_elsewhere", fmt.Sprintf("WhatsApp call from %s answered on another device", in.o.Peer)
 	case in.out.Result == Failed:
 		return "failed", fmt.Sprintf("WhatsApp call from %s failed: %s", in.o.Peer, in.out.Reason)
 	}

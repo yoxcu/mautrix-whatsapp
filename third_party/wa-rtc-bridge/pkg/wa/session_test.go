@@ -226,6 +226,17 @@ func (f *fixture) receive(node *waBinary.Node) {
 	f.sess.WA.DangerousInternals().HandleCallEvent(context.Background(), node)
 }
 
+// receiveRaw hands node to the "call" node handler as whatsmeow's receive loop does: the
+// one meowcaller wrapped (Attach), which sees raw stanzas such as <mute_v2> first.
+func (f *fixture) receiveRaw(t *testing.T, node *waBinary.Node) {
+	t.Helper()
+	h := unexported(t, f.sess.WA, "nodeHandlers").MapIndex(reflect.ValueOf("call"))
+	if !h.IsValid() {
+		t.Fatal(`whatsmeow has no "call" node handler`)
+	}
+	h.Call([]reflect.Value{reflect.ValueOf(context.Background()), reflect.ValueOf(node)})
+}
+
 // lines returns the logged lines with message msg, decoded.
 func (f *fixture) lines(t *testing.T, msg string) []map[string]any {
 	t.Helper()
@@ -530,23 +541,33 @@ func (f *fixture) recordSends(t *testing.T) *sends {
 // m5-plan R1, seen on morty (2026-11-04): your phone's answer of a call ringing here
 // reaches this companion as an accept from your account's device 0, and nothing else
 // follows. The ringing leg ends as answered elsewhere and nothing at all is sent for the
-// call, then or after (the call is gone in meowcaller too); an accept from the caller,
-// from this device, or after our Answer changes nothing.
+// call, then or after (the call is gone in meowcaller too), also when we answered but
+// our <accept> still waited for the caller's <mute_v2> (AE-SF1). A call nobody bridged
+// is dropped in meowcaller the same way (AE-SF2). An accept from the caller, from this
+// device, or after our <accept> went out changes nothing.
 func TestAcceptedElsewhere(t *testing.T) {
 	ownPhoneLID := types.JID{User: ownLID.User, Server: types.HiddenUserServer}
 	ownPhonePN := types.NewADJID(ownJID.User, 0, 0)
+	const endedLine = "whatsapp call answered on another device of this account: ended here, nothing sent"
+	const keptLine = "whatsapp call accepted on another device of this account after our accept: kept"
 	for _, c := range []struct {
-		name   string
-		from   types.JID
-		answer bool // we answer before the accept
-		ends   bool
+		name     string
+		from     types.JID
+		unwired  bool // OnIncomingCall's fn does not bridge the call
+		answer   bool // we answer before the accept
+		muteV2   bool // then the caller's mute_v2: meowcaller sends our accept
+		ends     bool
+		keptLine bool
 	}{
-		{"your phone, by LID", ownPhoneLID, false, true},
-		{"your phone, by phone number", ownPhonePN, false, true},
-		{"another companion of yours", types.JID{User: ownLID.User, Device: 7, Server: types.HiddenUserServer}, false, true},
-		{"the caller", peerDev, false, false},
-		{"this device", ownLID, false, false},
-		{"your phone after our answer", ownPhoneLID, true, false},
+		{name: "your phone, by LID", from: ownPhoneLID, ends: true},
+		{name: "your phone, by phone number", from: ownPhonePN, ends: true},
+		{name: "another companion of yours", from: types.JID{User: ownLID.User, Device: 7, Server: types.HiddenUserServer}, ends: true},
+		{name: "the caller", from: peerDev},
+		{name: "this device", from: ownLID},
+		{name: "your phone after our answer, before our accept", from: ownPhoneLID, answer: true, ends: true},
+		{name: "your phone after our accept", from: ownPhoneLID, answer: true, muteV2: true, keptLine: true},
+		{name: "your phone, a call not bridged", from: ownPhoneLID, unwired: true, ends: true},
+		{name: "the caller, a call not bridged", from: peerDev, unwired: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFixture(t, nil)
@@ -554,10 +575,13 @@ func TestAcceptedElsewhere(t *testing.T) {
 			var leg *Leg
 			var call *meowcaller.Call
 			f.sess.OnIncomingCall(func(mc *meowcaller.Call, _ time.Time) {
-				call, leg = mc, f.sess.NewLeg(mc, DefaultRing, zerolog.Nop())
+				call = mc
+				if !c.unwired {
+					leg = f.sess.NewLeg(mc, DefaultRing, zerolog.Nop())
+				}
 			})
 			f.receive(f.offer(t, "C1", time.Now(), nil))
-			if leg == nil {
+			if call == nil {
 				t.Fatalf("offer not surfaced:\n%s", f.logs)
 			}
 			// The recorder sees what is sent: meowcaller's eager preaccept.
@@ -569,32 +593,58 @@ func TestAcceptedElsewhere(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if c.muteV2 {
+				f.receiveRaw(t, stanza("mute_v2", "C1", peerDev, waBinary.Attrs{"mute-state": "0"}))
+				if got := sent.take(); len(got) != 1 || !strings.Contains(got[0], "<accept") {
+					t.Fatalf("sent at the mute_v2 %q, want our accept", got)
+				}
+			}
+			done := func() bool { return leg != nil && isDone(leg) }
 			f.receive(stanza("accept", "C1", c.from, nil))
-			ended := len(f.lines(t, "whatsapp call answered on another device of this account: ended here, nothing sent")) == 1
+			ended := len(f.lines(t, endedLine)) == 1
+			if kept := len(f.lines(t, keptLine)) == 1; kept != c.keptLine {
+				t.Errorf("logged %q: %v, want %v", keptLine, kept, c.keptLine)
+			}
 			if !c.ends {
-				if isDone(leg) || ended || call.State() == meowcaller.CallPhaseEnded {
-					t.Fatalf("ended (done %v, reason %q, phase %d)", isDone(leg), leg.EndReason(), call.State())
+				if done() || ended || call.State() == meowcaller.CallPhaseEnded {
+					t.Fatalf("ended (done %v, phase %d)", done(), call.State())
 				}
 				if got := sent.take(); len(got) != 0 {
 					t.Errorf("sent %q", got)
 				}
 				return
 			}
-			if !isDone(leg) || leg.EndReason() != bridge.AnsweredElsewhere || !ended {
-				t.Fatalf("done %v, reason %q, logged %v:\n%s", isDone(leg), leg.EndReason(), ended, f.logs)
+			if !ended || !hasLine(f.lines(t, endedLine), zerolog.InfoLevel, nil) {
+				t.Fatalf("no Info line %q:\n%s", endedLine, f.logs)
+			}
+			if bytes.Contains(f.logs.Bytes(), []byte(ownJID.User)) {
+				t.Errorf("our number in the logs:\n%s", f.logs)
 			}
 			if call.State() != meowcaller.CallPhaseEnded {
 				t.Errorf("meowcaller's call is %s, want ended", phaseName(call.State()))
 			}
-			// What the bridge may still do to the leg sends nothing either.
-			if err := leg.Answer(); !errors.Is(err, ErrEnded) {
-				t.Errorf("Answer: %v", err)
+			if leg != nil {
+				if !isDone(leg) || leg.EndReason() != bridge.AnsweredElsewhere {
+					t.Fatalf("done %v, reason %q:\n%s", isDone(leg), leg.EndReason(), f.logs)
+				}
+				// What the bridge may still do to the leg sends nothing either.
+				if err := leg.Answer(); !errors.Is(err, ErrEnded) {
+					t.Errorf("Answer: %v", err)
+				}
+				_ = leg.Reject()
+				leg.Hangup("teardown")
 			}
-			_ = leg.Reject()
-			leg.Hangup("teardown")
-			f.receive(stanza("accept", "C1", c.from, nil)) // a repeat
+			// The caller's first mute_v2 (an Answer's deferred accept), a repeat.
+			f.receiveRaw(t, stanza("mute_v2", "C1", peerDev, waBinary.Attrs{"mute-state": "0"}))
+			f.receive(stanza("accept", "C1", c.from, nil))
 			if got := sent.take(); len(got) != 0 {
 				t.Errorf("sent %q for a call your phone took, want nothing", got)
+			}
+			f.sess.mu.Lock()
+			tracked := len(f.sess.calls)
+			f.sess.mu.Unlock()
+			if tracked != 0 {
+				t.Errorf("%d calls still tracked after the end", tracked)
 			}
 		})
 	}
