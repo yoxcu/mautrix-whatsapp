@@ -31,23 +31,27 @@ type dialer interface {
 func (s *Session) GroupCallTargets(ctx context.Context, group types.JID) ([]types.JID, error) {
 	targets, err := s.dial.GroupCallTargets(ctx, group.String())
 	if err != nil {
-		return nil, maskErr(fmt.Errorf("read the group's members: %w", err))
+		return nil, MaskError(fmt.Errorf("read the group's members: %w", err))
 	}
 	return targets, nil
 }
 
 // IsGroupCall reports whether DialGroup places a WhatsApp group call to targets, not
 // Dial's 1:1 call to a single target (m8-plan D51): the one rule for that split, which
-// the bridge's group watchdog (D58) and wa-test's -dial-group read too.
+// the bridge's `!wa call` stage check (D65's multi), its group watchdog (D58) and
+// wa-test's -dial-group read too. It is defined for a group's roster as GroupCallTargets
+// reads it: an empty one counts as a group call, which meowcaller refuses and the bridge
+// refuses before it (D51). A DM portal's call has no roster and is no group call by its
+// room, not by this rule.
 func IsGroupCall(targets []types.JID) bool { return len(targets) != 1 }
 
 // DialGroup calls targets, the members GroupCallTargets read for group, as one voice
 // call (m8-plan D48, D51): a single target gets Dial's 1:1 call; any other count one
-// group call bound to group, which meowcaller places for MinGroupCallTargets to
-// MaxGroupCallTargets targets and refuses otherwise (ErrGroupTooSmall, ErrGroupTooLarge,
-// through the masking error). A group call's Leg closes Accepted at the first sign of a
-// member's join (D59: an <accept>, a connected member in the roster, or media). Errors
-// are masked as Dial's.
+// group call bound to group, which meowcaller places for 2 to MaxGroupCallTargets
+// targets and refuses otherwise, with its own errors through the masking error (the
+// bridge checks the roster against MaxGroupCallTargets before it rings). A group call's
+// Leg closes Accepted at the first sign of a member's join (D59: an <accept>, a
+// connected member in the roster, or media). Errors are masked as Dial's.
 func (s *Session) DialGroup(ctx context.Context, group types.JID, targets []types.JID, log zerolog.Logger) (*Leg, error) {
 	if !IsGroupCall(targets) {
 		return s.Dial(ctx, targets[0], false, log)
@@ -58,7 +62,7 @@ func (s *Session) DialGroup(ctx context.Context, group types.JID, targets []type
 	}
 	call, err := s.dial.GroupCallWithOptions(ctx, ids, meowcaller.GroupCallOptions{GroupJID: group.String()})
 	if err != nil {
-		return nil, maskErr(fmt.Errorf("place group call: %w", err))
+		return nil, MaskError(fmt.Errorf("place group call: %w", err))
 	}
 	leg, err := wired(call, true, log)
 	if err != nil {
@@ -75,8 +79,10 @@ type maskedError struct{ err error }
 func (e maskedError) Error() string { return MaskText(e.err.Error()) }
 func (e maskedError) Unwrap() error { return e.err }
 
-// maskErr wraps err in a maskedError; nil stays nil.
-func maskErr(err error) error {
+// MaskError is err as the bridge passes an error of meowcaller's or whatsmeow's on to a
+// log line or a notice (m8-plan D56): its text masked by MaskText, errors.Is and As
+// through it; nil stays nil.
+func MaskError(err error) error {
 	if err == nil {
 		return nil
 	}
@@ -143,17 +149,20 @@ func (l *Leg) AcceptedBy() string {
 
 // groupState is meowcaller's OnGroupState, for each new roster transaction (and its
 // replay at the registration), on the goroutine that delivered it. It logs the counts;
-// in a group call a connected member closes Accepted; in a 1:1 call its first snapshot
-// means the contact added someone (D59).
+// in a group call a connected member closes Accepted; in a 1:1 call the first snapshot
+// with a second member besides us means the contact added someone (D59). A roster of
+// the contact alone escalates nothing: whether WhatsApp ever sends a 1:1 call one is
+// [I], and meowcaller takes any group_update for a known call.
 func (l *Leg) groupState(st meowcaller.GroupCallState) {
-	states, connected := l.rosterCounts(st)
+	states, members, connected := l.rosterCounts(st)
 	l.gmu.Lock()
-	first := l.roster.Snapshots == 0
 	l.roster.Snapshots++
 	l.roster.Transaction, l.roster.States, l.roster.Connected = st.TransactionID, states, connected
 	l.roster.MaxConnected = max(l.roster.MaxConnected, connected)
+	escalate := !l.group && !l.turned && members >= 2
+	l.turned = l.turned || escalate
 	l.gmu.Unlock()
-	if !l.group && first {
+	if escalate {
 		l.log.Info().Msg("the contact added someone: the WhatsApp call is now a group call")
 		l.escalated()
 	}
@@ -167,14 +176,16 @@ func (l *Leg) groupState(st meowcaller.GroupCallState) {
 	}
 }
 
-// rosterCounts is st's members by state and, for a group call, the members' devices
-// connected with a PID: meowcaller's proof of a join (its CHANGELOG, api/group_call_state).
-func (l *Leg) rosterCounts(st meowcaller.GroupCallState) (states string, connected int) {
+// rosterCounts is st's members by state, how many there are (our own entry, meowcaller's
+// Self, not counted) and, for a group call, the members' devices connected with a PID:
+// meowcaller's proof of a join (its CHANGELOG, api/group_call_state).
+func (l *Leg) rosterCounts(st meowcaller.GroupCallState) (states string, members, connected int) {
 	byState := map[string]int{}
 	for _, p := range st.Participants {
 		if p.Self {
 			continue
 		}
+		members++
 		byState[p.State]++
 		if !l.group || p.State != "connected" {
 			continue
@@ -185,18 +196,28 @@ func (l *Leg) rosterCounts(st meowcaller.GroupCallState) (states string, connect
 			}
 		}
 	}
-	return countsText(byState), connected
+	return countsText(byState), members, connected
+}
+
+// setGroup makes l a group call we placed (DialGroup), before meowcaller's callbacks are
+// registered: it takes no video either way from its start, as a 1:1 call does after
+// escalated (D48, D59; R78's fallback, no camera stanza in a group call): the peer's
+// frames are dropped (the switch sealed), a member's switch to video is not accepted
+// and gets no 0, and a member's 4 gets our 6 (the sender's grouped).
+func (l *Leg) setGroup() {
+	l.group = true
+	l.video.Seal()
+	l.smu.Lock()
+	l.snd.grouped, l.snd.video = true, false
+	l.smu.Unlock()
 }
 
 // escalated turns video off both ways once a 1:1 call became a group call (D59, D48's
 // reason): the peer's frames, now any member's interleaved, are dropped and the sink is
-// told the camera is off, as if the call were VideoNone from here on; our camera stops
-// (the sender's escalated).
+// told the camera is off, as if the call were VideoNone from here on (the switch's
+// Seal); our camera stops and no switch to video is accepted (the sender's escalated,
+// whose grouped is the one record of it).
 func (l *Leg) escalated() {
-	l.vout.Lock()
-	l.grouped = true
-	l.video.SetVideoActive(false)
-	l.video.Set(nil)
-	l.vout.Unlock()
+	l.video.Seal()
 	l.sendEvent(func(s *sender) step { return s.escalated() })
 }

@@ -56,9 +56,9 @@ import (
 	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/internal/e2evideo"
 	"wa-rtc-bridge/pkg/lk"
-	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/matrix/rtc"
 	"wa-rtc-bridge/pkg/media"
+	"wa-rtc-bridge/pkg/wa"
 )
 
 const (
@@ -1039,9 +1039,10 @@ type e2eSession struct {
 	legs        chan *e2eLeg
 	clip        [][]byte // the legs' camera
 
-	mu     sync.Mutex
-	dialed []e2eDial                 // per dial
-	groups map[types.JID][]types.JID // the groups' members, as GroupCallTargets reads them
+	mu      sync.Mutex
+	dialed  []e2eDial                 // per dial
+	groups  map[types.JID][]types.JID // the groups' members, as GroupCallTargets reads them
+	dialErr error                     // the next DialGroup's error, then nil
 }
 
 // e2eDial is one dial: Dial's peer and video, or DialGroup's group and targets.
@@ -1092,25 +1093,30 @@ func (s *e2eSession) GroupCallTargets(_ context.Context, group types.JID) ([]typ
 	return slices.Clone(s.groups[group]), nil
 }
 
-// DialGroup hands out a leg whose far side says meowcaller's mix of three members.
+// DialGroup hands out a leg whose far side says meowcaller's mix of three members, or
+// fails once with dialErr.
 func (s *e2eSession) DialGroup(_ context.Context, group types.JID, targets []types.JID,
 	_ zerolog.Logger) (bridge.OutboundLeg, error) {
-	return s.dial(e2eDial{peer: group, targets: slices.Clone(targets)}, newE2ELegSaying(s.clip, e2eChord(e2eGroupHz...))), nil
+	d := e2eDial{peer: group, targets: slices.Clone(targets)}
+	s.mu.Lock()
+	err := s.dialErr
+	s.dialErr = nil
+	if err != nil {
+		s.dialed = append(s.dialed, d)
+	}
+	s.mu.Unlock()
+	if err != nil {
+		s.dials.Add(1)
+		return nil, err
+	}
+	return s.dial(d, newE2ELegSaying(s.clip, e2eChord(e2eGroupHz...))), nil
 }
 
 func (s *e2eSession) Label(context.Context, types.JID) string { return e2eContact }
 
-// LogJID is wa.Session.LogJID's for a store that knows no LID: a LID as it is, a
-// phone-number JID by its hash, anything else (a group) masked.
+// LogJID is wa.Session.LogJID's rule (wa.MaskJID) for a store that knows no LID.
 func (s *e2eSession) LogJID(_ context.Context, peer types.JID) string {
-	switch peer.Server {
-	case types.HiddenUserServer:
-		return peer.String()
-	case types.DefaultUserServer:
-		peer.User = "pn-" + logid.Hash(peer.User)
-		return peer.String()
-	}
-	return logid.Mask(peer.String())
+	return wa.MaskJID(peer, types.EmptyJID)
 }
 
 func (s *e2eSession) dialled(t *testing.T, timeout time.Duration) *e2eLeg {

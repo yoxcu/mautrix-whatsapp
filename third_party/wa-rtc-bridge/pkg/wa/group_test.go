@@ -29,6 +29,13 @@ type fakeDialer struct {
 
 var errDial = errors.New("dial refused")
 
+// errTooSmall and errTooLarge stand for meowcaller's own refusals of a group call to fewer
+// than two or more than MaxGroupCallTargets targets (unexported there).
+var (
+	errTooSmall = errors.New("meowcaller: group call requires at least two distinct remote targets")
+	errTooLarge = errors.New("meowcaller: group call supports at most 31 remote targets")
+)
+
 const errText = "usync " + "4917312345678" + ", peer 123456789012345:3@lid, group " + "4917312345678-1600000000@g.us"
 
 func (d *fakeDialer) CallWithOptions(_ context.Context, target string, opts meowcaller.CallOptions) (*meowcaller.Call, error) {
@@ -39,10 +46,10 @@ func (d *fakeDialer) CallWithOptions(_ context.Context, target string, opts meow
 func (d *fakeDialer) GroupCallWithOptions(_ context.Context, targets []string, opts meowcaller.GroupCallOptions) (*meowcaller.Call, error) {
 	d.calls = append(d.calls, fmt.Sprintf("group %d %s video=%v", len(targets), opts.GroupJID, opts.Video))
 	switch {
-	case len(targets) < meowcaller.MinGroupCallTargets:
-		return nil, meowcaller.ErrGroupTooSmall
+	case len(targets) < 2:
+		return nil, errTooSmall
 	case len(targets) > meowcaller.MaxGroupCallTargets:
-		return nil, meowcaller.ErrGroupTooLarge
+		return nil, errTooLarge
 	}
 	return nil, fmt.Errorf("meowcaller: %s: %w", errText, errDial)
 }
@@ -73,11 +80,11 @@ func TestDialGroupDispatch(t *testing.T) {
 		call string
 		is   error
 	}{
-		{0, "group 0 " + oldGroup.String() + " video=false", meowcaller.ErrGroupTooSmall},
+		{0, "group 0 " + oldGroup.String() + " video=false", errTooSmall},
 		{1, "1:1 " + lids(1)[0].String() + " video=false", errDial},
 		{2, "group 2 " + oldGroup.String() + " video=false", errDial},
 		{31, "group 31 " + oldGroup.String() + " video=false", errDial},
-		{32, "group 32 " + oldGroup.String() + " video=false", meowcaller.ErrGroupTooLarge},
+		{32, "group 32 " + oldGroup.String() + " video=false", errTooLarge},
 	} {
 		d := &fakeDialer{}
 		s := &Session{dial: d}
@@ -152,8 +159,8 @@ func TestMaskText(t *testing.T) {
 			t.Errorf("MaskText(%q) = %q: not a fixed point", c.want, got)
 		}
 	}
-	if maskErr(nil) != nil {
-		t.Error("maskErr(nil) is not nil")
+	if MaskError(nil) != nil {
+		t.Error("MaskError(nil) is not nil")
 	}
 }
 
@@ -196,7 +203,7 @@ func infoLine(lines []map[string]any, fields map[string]any) bool {
 // groupLeg is a Leg on the fake call as DialGroup wires a group call.
 func groupLeg(t *testing.T, logs *bytes.Buffer) *Leg {
 	l, _ := newFakeCallLeg(&fakeCall{}, zerolog.New(logs))
-	l.group = true
+	l.setGroup()
 	t.Cleanup(func() { l.finish("test over") })
 	return l
 }
@@ -376,11 +383,52 @@ func TestEscalationVideoOff(t *testing.T) {
 	// A voice call: the line, no stanza.
 	st = newSendTest(t, false)
 	st.open()
-	st.l.groupState(meowcaller.GroupCallState{TransactionID: 2})
+	st.l.groupState(meowcaller.GroupCallState{TransactionID: 2, Participants: []meowcaller.GroupCallParticipant{
+		participant(peerLID, peerPN, "connected", 1), participant(memberLID, memberPN, "invited")}})
 	st.settle()
 	if got := st.stanzas(); len(got) != 0 {
 		t.Errorf("voice call: stanzas %v", got)
 	}
+	if n := len((&fixture{logs: st.logs}).lines(t, "the contact added someone: the WhatsApp call is now a group call")); n != 1 {
+		t.Errorf("voice call: %d escalation lines", n)
+	}
+}
+
+// A 1:1 call's roster that names only the contact (and us) is no escalation (D59): it is
+// logged, video goes on both ways; the first roster with a second member escalates.
+func TestEscalationNeedsASecondMember(t *testing.T) {
+	st := newSendTest(t, true)
+	sink := &videoSink{}
+	st.l.SendVideoTo(sink)
+	st.open()
+	st.frames(2)
+	us := participant(ownLID.ToNonAD(), ownJID.ToNonAD(), "connected", 0)
+	us.Self = true
+	aus := mainClip(t)
+	for i, roster := range [][]meowcaller.GroupCallParticipant{nil, {participant(peerLID, peerPN, "connected", 1)},
+		{us, participant(peerLID, peerPN, "connected", 1)}} {
+		st.l.groupState(meowcaller.GroupCallState{TransactionID: uint32(i + 2), Participants: roster})
+		st.l.videoFrame(st.clk.Now(), meowcaller.ParticipantVideoFrame{AccessUnit: aus[i], Orientation: -1})
+	}
+	st.settle()
+	f := &fixture{logs: st.logs}
+	escalations := func() int { return len(f.lines(t, "the contact added someone: the WhatsApp call is now a group call")) }
+	if n := escalations(); n != 0 || len(st.stanzas()) != 0 || len(sink.got()) != 3 {
+		t.Fatalf("the contact alone: %d escalation lines, stanzas %v, sink %v", n, st.stanzas(), sink.got())
+	}
+	if n := len(f.lines(t, "whatsapp group roster")); n != 3 {
+		t.Errorf("%d roster lines, want 3", n)
+	}
+	st.l.groupState(meowcaller.GroupCallState{TransactionID: 5, Participants: []meowcaller.GroupCallParticipant{us,
+		participant(peerLID, peerPN, "connected", 1), participant(memberLID, memberPN, "invited")}})
+	st.settle()
+	if n := escalations(); n != 1 || !slices.Equal(st.stanzas(), []string{"stop video"}) || sink.got()[len(sink.got())-1] != "off" {
+		t.Errorf("a second member: %d escalation lines, stanzas %v, sink %v", n, st.stanzas(), sink.got())
+	}
+	if r := st.l.Roster(); r.Snapshots != 4 || r.States != "connected:1,invited:1" {
+		t.Errorf("roster %+v", r)
+	}
+	noLeak(t, st.logs.Bytes())
 }
 
 // After the escalation the call never gets our 0 (m8-plan D59: it would turn the
@@ -432,6 +480,45 @@ func TestEscalationNeverMutes(t *testing.T) {
 	st.settle()
 	if got := st.stanzas(); len(got) != 0 {
 		t.Errorf("accepted after the escalation: %v", got)
+	}
+}
+
+// A group call we placed takes no video from its start (D48, D59, R78's fallback),
+// also when the bridge refused video (VideoNone): a member's switch to video is not
+// accepted, a member's 4 (meowcaller's 1) gets our 6, never a 0, and the members' frames
+// never reach a sink.
+func TestGroupLegNoVideo(t *testing.T) {
+	for _, refused := range []bool{false, true} {
+		st := newSendTest(t, false)
+		st.l.setGroup()
+		if refused {
+			st.l.RefuseVideo()
+		}
+		sink := &videoSink{}
+		st.l.SendVideoTo(sink)
+		st.open()
+		st.l.videoState(meowcaller.VideoState{Upgrade: true, Raw: 11}) // a member's camera switch
+		st.settle()
+		st.f.peer4()
+		st.settle()
+		st.l.videoFrame(st.clk.Now(), meowcaller.ParticipantVideoFrame{AccessUnit: mainClip(t)[0], Orientation: -1})
+		st.frames(2)
+		if got, want := st.stanzas(), []string{"their 4: meowcaller's 1", "stop video"}; !slices.Equal(got, want) {
+			t.Errorf("refused %v: %v, want %v (no accept video, no video enabled false)", refused, got, want)
+		}
+		if got := sink.got(); len(got) != 0 {
+			t.Errorf("refused %v: the sink got %v", refused, got)
+		}
+		if s, _ := st.l.VideoStats(); s.Upgrades != 0 {
+			t.Errorf("refused %v: upgrades %d", refused, s.Upgrades)
+		}
+		if len(st.f.sent()) != 0 {
+			t.Errorf("refused %v: our camera's frames packetized: %d", refused, len(st.f.sent()))
+		}
+		f := &fixture{logs: st.logs}
+		if n := len(f.lines(t, "not accepting a switch to video: the call is a group call")); n != 1 {
+			t.Errorf("refused %v: %d refusal lines:\n%s", refused, n, st.logs)
+		}
 	}
 }
 

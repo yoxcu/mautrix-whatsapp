@@ -27,14 +27,8 @@ func (l *Leg) RefuseVideo() {
 
 // SendVideoTo makes sink the destination of the peer's video from the next frame on;
 // nil = drop (bridge.VideoSource). After a 1:1 call turned into a group call it only
-// drops (m8-plan D59).
-func (l *Leg) SendVideoTo(sink media.VideoSink) {
-	l.vout.Lock()
-	defer l.vout.Unlock()
-	if !l.grouped {
-		l.video.Set(sink)
-	}
-}
+// drops (m8-plan D59: the switch is sealed).
+func (l *Leg) SendVideoTo(sink media.VideoSink) { l.video.Set(sink) }
 
 // RequestKeyframe asks the phone for an IDR: meowcaller sends a PLI with the next video
 // packet (throttled to one per 300 ms). It never blocks; SDK goroutines call it.
@@ -97,9 +91,8 @@ func (l *Leg) videoFrame(now time.Time, f meowcaller.ParticipantVideoFrame) {
 		l.log.Info().Int("orientation", o).Int("rtp", f.Orientation).Int("stanza", stanza).
 			Msg("whatsapp video orientation")
 	}
-	l.vout.Lock() // the sink sees no frame after escalated's camera off
+	// Under the switch's lock: the sink sees no frame after escalated's Seal.
 	l.video.WriteVideo(media.VideoFrame{AU: f.AccessUnit, RTPTime: f.RTPTimestamp, At: now, Orientation: o})
-	l.vout.Unlock()
 }
 
 // turns maps WhatsApp's per-packet orientation value (0-3) to media.VideoFrame.Orientation's
@@ -153,9 +146,7 @@ func (l *Leg) videoState(s meowcaller.VideoState) {
 	if known {
 		// Before any later frame: the sink sees the stanza's state ahead of the IDR that
 		// follows a camera-on.
-		l.vout.Lock()
 		l.video.SetVideoActive(on)
-		l.vout.Unlock()
 	}
 	if s.Upgrade {
 		l.stanzas.add(func() { l.acceptUpgrade(l.clk.Now()) })
@@ -183,9 +174,9 @@ func peerCameraOn(raw int) (on, known bool) {
 // goroutine); then our camera follows its source (D30). A call that turned into a group
 // call takes none (m8-plan D59): a member's switch is not accepted.
 func (l *Leg) acceptUpgrade(now time.Time) {
-	l.vout.Lock()
-	grouped := l.grouped
-	l.vout.Unlock()
+	l.smu.Lock()
+	grouped := l.snd.grouped
+	l.smu.Unlock()
 	if grouped {
 		l.log.Info().Msg("not accepting a switch to video: the call is a group call")
 		return

@@ -639,6 +639,17 @@ func TestGroupLogJID(t *testing.T) {
 		if got := f.sess.LogJID(context.Background(), c.jid); got != c.want {
 			t.Errorf("%s: LogJID %q, want %q", c.name, got, c.want)
 		}
+		if got := MaskJID(c.jid, types.EmptyJID); got != c.want {
+			t.Errorf("%s: MaskJID %q, want LogJID's %q", c.name, got, c.want)
+		}
+	}
+	// MaskJID is the rule without the store: a known LID replaces a number, with its device.
+	device := types.NewADJID(memberPN.User, 0, 7)
+	if got, want := MaskJID(device, memberLID), memberLID.User+":7@lid"; got != want {
+		t.Errorf("MaskJID with a LID %q, want %q", got, want)
+	}
+	if got, want := MaskJID(device, types.EmptyJID), "pn-"+logid.Hash(memberPN.User)+":7@s.whatsapp.net"; got != want {
+		t.Errorf("MaskJID without a LID %q, want %q", got, want)
 	}
 }
 

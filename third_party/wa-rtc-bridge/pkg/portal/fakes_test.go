@@ -25,6 +25,7 @@ import (
 	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/matrix/rtc"
 	"wa-rtc-bridge/pkg/media"
+	"wa-rtc-bridge/pkg/wa"
 )
 
 const (
@@ -476,16 +477,12 @@ func (s *fakeSession) DialGroup(_ context.Context, group types.JID, targets []ty
 
 func (s *fakeSession) Label(context.Context, types.JID) string { return label }
 
-// LogJID names a group as fakeGroupLog, as wa.Session.LogJID masks one (the tests then
-// tell that a group reaches the log only through LogJID); anything else raw.
+// LogJID is wa.Session.LogJID's rule (wa.MaskJID) for a store that knows no LID: the
+// tests check the hub against the rule itself, and tell that a group reaches the log
+// only through LogJID.
 func (s *fakeSession) LogJID(_ context.Context, peer types.JID) string {
-	if peer.Server == types.GroupServer {
-		return fakeGroupLog
-	}
-	return peer.String()
+	return wa.MaskJID(peer, types.EmptyJID)
 }
-
-const fakeGroupLog = "pn-0000000a@g.us"
 
 // fakeLeg is a WhatsApp leg in both directions that records what is done to it.
 type fakeLeg struct {

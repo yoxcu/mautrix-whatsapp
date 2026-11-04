@@ -254,7 +254,8 @@ func (h *Hub) runOutbound(l *login, room Room, c *activeCall, p *pending, target
 // D58's group values for a WhatsApp group call (wa.IsGroupCall, DialGroup's rule), whose
 // mixer is silent while every member is muted; zero (the core's 1:1 defaults) otherwise,
 // also for D51's 1:1 call to a group's one other member, which keeps the 1:1 values that
-// catch meowcaller's silence bug.
+// catch meowcaller's silence bug. A DM portal's call has no roster (targets nil, outside
+// IsGroupCall's domain): r.group() decides it first.
 func (r Room) watchdog(targets []types.JID) (silenceWarn, noMedia time.Duration) {
 	if r.group() && wa.IsGroupCall(targets) {
 		return bridge.GroupSilenceWarn, bridge.GroupNoMediaTimeout

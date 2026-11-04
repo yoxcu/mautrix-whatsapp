@@ -60,6 +60,31 @@ func TestVideoSwitchConcurrentSet(t *testing.T) {
 	}
 }
 
+// Seal tells the sink its camera is off, then drops everything, also a later Set's sink;
+// a second Seal changes nothing.
+func TestVideoSwitchSeal(t *testing.T) {
+	var s VideoSwitch
+	a, later := &videoRecorder{}, &videoRecorder{}
+	s.Set(a)
+	s.WriteVideo(VideoFrame{RTPTime: 1})
+	s.Seal()
+	s.WriteVideo(VideoFrame{RTPTime: 2})
+	s.SetVideoActive(true)
+	s.Set(later)
+	s.WriteVideo(VideoFrame{RTPTime: 3})
+	s.SetVideoActive(true)
+	s.Seal()
+	if len(a.frames) != 1 || a.frames[0].RTPTime != 1 || len(a.active) != 1 || a.active[0] {
+		t.Errorf("the sink got %+v, %v; want frame 1, then off", a.frames, a.active)
+	}
+	if len(later.frames) != 0 || len(later.active) != 0 {
+		t.Errorf("a sink set after Seal got %+v, %v", later.frames, later.active)
+	}
+	var empty VideoSwitch // nothing set: nothing to tell
+	empty.Seal()
+	empty.WriteVideo(VideoFrame{})
+}
+
 // Kept keeps the times, the last values, VideoCall and Upgrades, and zeroes the counters.
 func TestVideoRxStatsKept(t *testing.T) {
 	at := time.Unix(1000, 0)

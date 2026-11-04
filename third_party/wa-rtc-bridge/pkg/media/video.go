@@ -73,19 +73,34 @@ type VideoSink interface {
 
 // VideoSwitch is a VideoSink that forwards to whichever VideoSink was set last; with
 // none it drops. The video analogue of Switch: a producer wired once (a leg) follows a
-// consumer that comes later (the LiveKit track). The zero value is ready to use; safe
-// from any goroutine.
+// consumer that comes later (the LiveKit track). Seal ends it for good. The zero value
+// is ready to use; safe from any goroutine.
 type VideoSwitch struct {
-	mu  sync.Mutex // held across the call, so a replaced sink is never written again
-	dst VideoSink
+	mu     sync.Mutex // held across the call, so a replaced sink is never written again
+	dst    VideoSink
+	sealed bool // Seal: it drops from now on, and Set changes nothing
 }
 
 // Set makes dst the sink from the next call on; nil = drop. Once Set returns, the
-// previous sink is not called any more.
+// previous sink is not called any more. After Seal it does nothing.
 func (s *VideoSwitch) Set(dst VideoSink) {
 	s.mu.Lock()
-	s.dst = dst
+	if !s.sealed {
+		s.dst = dst
+	}
 	s.mu.Unlock()
+}
+
+// Seal tells the current sink, if any, that the far side's camera is off, then drops
+// every call from now on, also a later Set's sink (a leg whose call takes no video any
+// more, m8-plan D59). Once Seal returns, no frame reaches a sink; it is idempotent.
+func (s *VideoSwitch) Seal() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dst != nil {
+		s.dst.SetVideoActive(false)
+	}
+	s.dst, s.sealed = nil, true
 }
 
 // WriteVideo implements VideoSink.

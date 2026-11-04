@@ -34,6 +34,7 @@ import (
 	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/matrix/rtc"
 	"wa-rtc-bridge/pkg/media"
+	"wa-rtc-bridge/pkg/wa"
 )
 
 const (
@@ -77,6 +78,7 @@ func TestE2EGroup(t *testing.T) {
 	t.Run("E5: a late answer gets already ended", func(t *testing.T) { e.testGroupLateAnswer(t, x) })
 	t.Run("E10: the far side ends; the next !wa call is refused", func(t *testing.T) { e.testGroupFarEnd(t, x) })
 	t.Run("E6: a refused offer (server:427)", func(t *testing.T) { e.testGroupRefused(t, x) })
+	t.Run("E6: a dial error naming a number and the group", func(t *testing.T) { e.testGroupDialError(t, x) })
 	t.Run("E6: calls off", func(t *testing.T) { e.testGroupCallsOff(t, x) })
 	t.Run("E6: a legacy m.call.invite in G", func(t *testing.T) { e.testGroupLegacyInvite(t, x) })
 	t.Run("E5, E7: in DM portal A a call.member still dials; its power levels unchanged", func(t *testing.T) {
@@ -612,6 +614,40 @@ func (e *e2eEnv) testGroupRefused(t *testing.T, x *e2eHub) {
 	time.Sleep(e2ePause)
 }
 
+// testGroupDialError (E6, for E8): DialGroup fails with an error whose text names a
+// member's number and G's raw group ID, as whatsmeow's and meowcaller's can, wrapped by
+// pkg/wa's real masking error (wa.MaskError): the call fails with the bot's notice, and
+// E8 then finds neither in the log nor in the notice.
+func (e *e2eEnv) testGroupDialError(t *testing.T, x *e2eHub) {
+	g := e.rooms["G"]
+	raw := fmt.Errorf("place group call: usync %s@s.whatsapp.net in %s: %w", e2ePNMember, e2eGroupJID,
+		errors.New("no devices"))
+	x.sess.mu.Lock()
+	x.sess.dialErr = wa.MaskError(raw)
+	x.sess.mu.Unlock()
+	start := time.Now()
+	if got := x.h.CallCommand(t.Context(), g.ID, e.human.UserID, nil); got != replyGroupRing {
+		t.Fatalf("CallCommand = %q", got)
+	}
+	e.waitRing(t, start)
+	key, _ := e.rawJoin(t, g.ID)
+	x.idle(t, g.ID, 15*time.Second)
+	e.checkLeft(t, g.ID, e.botID, BotDevice)
+	masked := "Call to " + e2eGroupName + " failed: dialling WhatsApp: " + wa.MaskText(raw.Error())
+	e.checkGroupEnd(t, g.ID, start, masked)
+	if l := e.callOverLine(t, start); l == nil || l["result"] != "failed" {
+		t.Errorf("call over %v, want failed", l)
+	}
+	for _, s := range []string{e2ePNMember, e2eGroupJID.User} {
+		if !strings.Contains(raw.Error(), s) || strings.Contains(masked, s) {
+			t.Errorf("the fixture: %q in the raw error %v, in the masked notice %v", s,
+				strings.Contains(raw.Error(), s), strings.Contains(masked, s))
+		}
+	}
+	e.rawLeave(t, g.ID, key)
+	time.Sleep(e2ePause)
+}
+
 // testGroupCallsOff (E6): with bob's setting off, `!wa call` in G answers today's calls-off
 // text and bob's call.member gets the same notice; nothing rings or dials.
 func (e *e2eEnv) testGroupCallsOff(t *testing.T, x *e2eHub) {
@@ -694,7 +730,8 @@ func (e *e2eEnv) testGroupDMUnchanged(t *testing.T, x *e2eHub) {
 
 // testGroupLogRule (E8): since start, no hub log line holds G's raw group ID, its
 // creator's number, the phone-number member's number or G's name (the group reaches the
-// log as LogJID writes it), and no notice in G or A holds the IDs or numbers.
+// log as LogJID writes it: the fakes' LogJID is wa.MaskJID, the real rule), and no notice
+// in G or A holds the IDs or numbers, also E6's dial error that named them.
 func (e *e2eEnv) testGroupLogRule(t *testing.T, x *e2eHub, start time.Time) {
 	log := e.logs.String()
 	for _, s := range []string{e2eGroupJID.User, e2eGroupCreator, e2ePNMember, e2eGroupName} {

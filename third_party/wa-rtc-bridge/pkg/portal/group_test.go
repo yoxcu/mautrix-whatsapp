@@ -18,6 +18,7 @@ import (
 
 	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/matrix/rtc"
+	"wa-rtc-bridge/pkg/wa"
 )
 
 // groupName is roomG's name (bridgev2's Portal.Name): its calls' label, never logged.
@@ -195,7 +196,7 @@ func TestGroupCallCommand(t *testing.T) {
 		}
 	}
 	line := e.logs.line("call command: ringing you, then calling the group on WhatsApp")
-	if line["peer_jid"] != fakeGroupLog || line["members"] != float64(len(membersG)) {
+	if line["peer_jid"] != wa.MaskJID(groupG, types.EmptyJID) || line["members"] != float64(len(membersG)) {
 		t.Errorf("command line %v", line)
 	}
 	if ms := e.kv.markers(t); len(ms) != 0 {

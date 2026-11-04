@@ -49,9 +49,7 @@ type Leg struct {
 	acceptedBy  string // what closed accepted (AcceptedByAccept, …)
 
 	// Video (video.go).
-	video   media.VideoSwitch // the peer's frames, to SendVideoTo's sink
-	vout    sync.Mutex        // orders what reaches video's sink against escalated
-	grouped bool              // under vout: a 1:1 call turned into a group call, no video (D59)
+	video   media.VideoSwitch // the peer's frames, to SendVideoTo's sink; sealed in a group call (D59)
 	stanzas queue             // our video stanzas, sent in order (D18)
 	vmu     sync.Mutex
 	vrx     media.VideoRxStats // since the previous VideoStats; VideoCall is IsVideo when wired
@@ -65,9 +63,10 @@ type Leg struct {
 	idle    *time.Timer // the sender's idle timer (D29); nil until first armed
 
 	// The group roster (group.go, m8-plan D59).
-	group  bool // a group call we placed (DialGroup); false for a 1:1 call, also one turned into a group call
+	group  bool // a group call we placed (DialGroup, setGroup); false for a 1:1 call, also one turned into a group call
 	gmu    sync.Mutex
 	roster Roster
+	turned bool // under gmu: a 1:1 call's roster named a second member besides us (escalated ran)
 }
 
 // control is what the Leg does to a wired *meowcaller.Call (an interface so the
@@ -106,7 +105,9 @@ func NewLeg(call *meowcaller.Call, rx RingConfig, log zerolog.Logger) *Leg {
 func wireLeg(call *meowcaller.Call, rx RingConfig, log zerolog.Logger, group bool) *Leg {
 	l := newLeg(call, rx, log)
 	l.mc, l.id = call, call.ID()
-	l.group = group
+	if group {
+		l.setGroup()
+	}
 	call.Receive(sinkAdapter{l.rx})
 	// Once only: Player.Play closes the previous source. Play switches upstream instead.
 	call.Play(l.src)

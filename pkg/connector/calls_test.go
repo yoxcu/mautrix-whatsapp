@@ -286,8 +286,9 @@ func testUser(wa *WhatsAppConnector) *bridgev2.User {
 // own help section, each line in the bridge's style.
 func TestCallsHelp(t *testing.T) {
 	const section = "#### Calls\n" +
-		"**call** - Call this chat's contact on WhatsApp as a voice call: you get a voice ring here; answer it and " +
-		"WhatsApp rings the contact. For a video call, use the video call button.\n" +
+		"**call** - Call this chat on WhatsApp as a voice call: you get a voice ring here; answer it and WhatsApp " +
+		"rings the contact, or in a group chat its members (where group calls are switched on for you). For a " +
+		"video call to a contact, use the video call button.\n" +
 		"**calls** [off/voice/video] - Show or change how your WhatsApp calls are bridged: off, voice or " +
 		"video (the default).\n\n"
 	for _, enabled := range []bool{false, true} {
@@ -354,8 +355,8 @@ func TestCallCommand(t *testing.T) {
 	run(u.ManagementRoom)
 	run("!dm:example.com")
 	run("!dm:example.com", "video")
-	want := []string{"`!wa call` works only in a chat with one WhatsApp contact",
-		"`!wa call` works only in a chat with one WhatsApp contact", "Usage: `!wa call`"}
+	want := []string{"`!wa call` works only in a WhatsApp chat's room (a contact's or a group's)",
+		"`!wa call` works only in a WhatsApp chat's room (a contact's or a group's)", "Usage: `!wa call`"}
 	for i := range want {
 		want[i] = format.RenderMarkdown(want[i], true, false).Body
 	}
@@ -715,7 +716,7 @@ func TestGroupCallCommandGlue(t *testing.T) {
 		{"listed, no login", []id.UserID{carol}, "!group:example.com", carol,
 			"`!wa call` works only in a WhatsApp chat your account is in"},
 		{"listed, community space", []id.UserID{bob}, "!space:example.com", bob,
-			"`!wa call` works only in a chat with one WhatsApp contact"},
+			"`!wa call` works only in a WhatsApp chat's room (a contact's or a group's)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newResolverFixture(t, portal.Config{Enabled: true, GroupCalls: portal.GroupCalls{Users: tc.users}})

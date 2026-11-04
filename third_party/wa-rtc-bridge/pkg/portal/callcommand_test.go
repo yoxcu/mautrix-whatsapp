@@ -176,9 +176,9 @@ func TestCallCommandRefused(t *testing.T) {
 		setup             func(e *env)
 	}{
 		{name: "an argument", kind: "usage", reply: "Usage: `!wa call`", args: []string{"video"}},
-		{name: "not a portal", kind: "not_portal", reply: "`!wa call` works only in a chat with one WhatsApp contact",
+		{name: "not a portal", kind: "not_portal", reply: "`!wa call` works only in a WhatsApp chat's room (a contact's or a group's)",
 			room: roomX},
-		{name: "lookup failed", kind: "not_portal", reply: "`!wa call` works only in a chat with one WhatsApp contact",
+		{name: "lookup failed", kind: "not_portal", reply: "`!wa call` works only in a WhatsApp chat's room (a contact's or a group's)",
 			setup: func(e *env) { e.res.err = errors.New("db down") }},
 		{name: "not the owner", kind: "not_owner", reply: replyNotOwner.text, sender: carol},
 		{name: "late answer", kind: "call_ended", reply: noticeCallEnded.text, setup: func(e *env) {

@@ -15,17 +15,20 @@ import (
 	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/matrix/rtc"
+	"wa-rtc-bridge/pkg/wa"
 )
 
 // CallCommandName and CallCommandHelp are the bot command `call`'s (bridgev2's
 // commands.FullHandler Name and HelpMeta Description, section "Calls", no arguments),
 // registered by the glue next to `calls`, so only when calls are enabled (m7-plan D42).
-// It is the voice call Element Web has no button for in a portal: the bot counts as a
-// third member there.
+// It is the voice call Element Web has no button for in a DM portal (the bot counts as
+// a third member there), and in a group portal the only way to call the group (m8-plan
+// D49): the help says both.
 const (
 	CallCommandName = "call"
-	CallCommandHelp = "Call this chat's contact on WhatsApp as a voice call: you get a voice ring here; answer it " +
-		"and WhatsApp rings the contact. For a video call, use the video call button."
+	CallCommandHelp = "Call this chat on WhatsApp as a voice call: you get a voice ring here; answer it and " +
+		"WhatsApp rings the contact, or in a group chat its members (where group calls are switched on for you). " +
+		"For a video call to a contact, use the video call button."
 )
 
 // The command's own replies; its other refusals are the bot's notices (outboundRefusal).
@@ -40,7 +43,8 @@ func replyUsage(prefix string) notice {
 }
 
 func replyNotPortal(prefix string) notice {
-	return notice{"not_portal", "`" + prefix + " " + CallCommandName + "` works only in a chat with one WhatsApp contact"}
+	return notice{"not_portal", "`" + prefix + " " + CallCommandName +
+		"` works only in a WhatsApp chat's room (a contact's or a group's)"}
 }
 
 // The command's refusals in a group portal before the ring (m8-plan D47, D51, D65).
@@ -117,10 +121,15 @@ func (h *Hub) CallCommand(ctx context.Context, room id.RoomID, sender id.UserID,
 	rctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	portal, login, err := h.d.Resolver.Outbound(rctx, room, sender)
 	cancel()
-	groupErr := errors.Is(err, ErrSharedPortal) || errors.Is(err, ErrNoLogin)
+	// D65 first, once, for every group portal: an unlisted user is not told that the portal
+	// is shared or has no login of theirs. In a group portal the Resolver's Owner is the
+	// sender (D60), so the check is keyed by the sender.
+	group := errors.Is(err, ErrSharedPortal) || errors.Is(err, ErrNoLogin) ||
+		(err == nil && portal != nil && portal.group())
+	if group && !h.cfg.groupCalls(sender) {
+		return refuse(replyGroupsOff)
+	}
 	switch {
-	case groupErr && !h.cfg.groupCalls(sender):
-		return refuse(replyGroupsOff) // D65 first: an unlisted user is not told that the portal is shared
 	case errors.Is(err, ErrSharedPortal):
 		return refuse(replyShared)
 	case errors.Is(err, ErrNoLogin):
@@ -132,8 +141,6 @@ func (h *Hub) CallCommand(ctx context.Context, room id.RoomID, sender id.UserID,
 		return refuse(replyNotPortal(h.d.CommandPrefix))
 	case sender != portal.Owner:
 		return refuse(replyNotOwner)
-	case portal.group() && !h.cfg.groupCalls(portal.Owner):
-		return refuse(replyGroupsOff)
 	}
 	s, settingErr := h.setting(ctx, portal.Owner)
 	if settingErr != nil {
@@ -218,7 +225,7 @@ func (h *Hub) callerJoined(room Room, since time.Time) bool {
 // homeserver, after CallCommand's local ones (D65's list, then commandRefusal's: the room's
 // call, a late answer, the setting, the login on l connected, the sweep); none of them
 // may ring: the members a call would ring (one roster read; D51's bounds, and D65's
-// multi for more than one), then D50: none of the room's callers in its Element call
+// multi for a WhatsApp group call, wa.IsGroupCall), then D50: none of the room's callers in its Element call
 // (one state read), whose membership would answer the ring at once. It returns the
 // members and when the state read began (the admission refuses a caller's membership the
 // hub got since), or the refusal.
@@ -236,7 +243,7 @@ func (h *Hub) groupTargets(ctx context.Context, room Room, l *login, log zerolog
 		return nil, time.Time{}, replyNoMembers
 	case n > meowcaller.MaxGroupCallTargets:
 		return nil, time.Time{}, replyTooLarge(n)
-	case n > 1 && !h.cfg.GroupCalls.Multi:
+	case wa.IsGroupCall(targets) && !h.cfg.GroupCalls.Multi: // DialGroup's split (D51)
 		return nil, time.Time{}, replyMultiOff
 	}
 	readAt := time.Now()

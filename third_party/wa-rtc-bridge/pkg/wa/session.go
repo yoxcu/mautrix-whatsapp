@@ -307,7 +307,7 @@ func resolved(number string, resp []types.IsOnWhatsAppResponse) (types.JID, erro
 func (s *Session) Dial(ctx context.Context, jid types.JID, video bool, log zerolog.Logger) (*Leg, error) {
 	call, err := s.dial.CallWithOptions(ctx, jid.String(), meowcaller.CallOptions{Video: video})
 	if err != nil {
-		return nil, maskErr(fmt.Errorf("place call: %w", err))
+		return nil, MaskError(fmt.Errorf("place call: %w", err))
 	}
 	leg, err := wired(call, false, log)
 	if err != nil {
@@ -362,21 +362,33 @@ func (s *Session) LID(ctx context.Context, jid types.JID) types.JID {
 const callServer = "call"
 
 // LogJID is jid (a device, a user, a group) as the logs name it, never by a number
-// (m5-plan §10, m8-plan D56); it is the one rule for every line that names a JID. A LID
-// (@lid, @hosted.lid) and a call's own JID are kept. A phone-number JID (phoneNumberJID)
-// becomes its stored LID, with jid's device, or, with no LID known, the number's
-// logid.Hash ("pn-<hash>@s.whatsapp.net"). Any other JID, a group's (an old-style group
-// ID starts with its creator's number) or one of a server not named here (c.us, …), is
-// logid.Mask of its text, as in an error that names it: "pn-<hash>@g.us", an old-style
-// ID "pn-<hash>-pn-<hash>@g.us" (its creation time is a digit run too).
+// (m5-plan §10, m8-plan D56): MaskJID with the LID the store maps a phone-number JID to
+// (the one store read; none for any other JID). It is the one rule for every line that
+// names a JID.
 func (s *Session) LogJID(ctx context.Context, jid types.JID) string {
+	var lid types.JID
+	if phoneNumberJID(jid) {
+		lid = s.LID(ctx, jid)
+	}
+	return MaskJID(jid, lid)
+}
+
+// MaskJID is LogJID's rule without the store: lid is the LID jid's number maps to, empty
+// when none is known (read only for a phone-number JID). A LID (@lid, @hosted.lid) and a
+// call's own JID are kept. A phone-number JID (phoneNumberJID) becomes lid, with jid's
+// device, or, with lid empty, the number's logid.Hash ("pn-<hash>@s.whatsapp.net"). Any
+// other JID, a group's (an old-style group ID starts with its creator's number) or one
+// of a server not named here (c.us, …), is logid.Mask of its text, as in an error that
+// names it: "pn-<hash>@g.us", an old-style ID "pn-<hash>-pn-<hash>@g.us" (its creation
+// time is a digit run too). Exported for the fakes of the packages that log through
+// LogJID, so their tests check this rule, not a copy.
+func MaskJID(jid, lid types.JID) string {
 	switch {
 	case jid.Server == types.HiddenUserServer, jid.Server == types.HostedLIDServer, jid.Server == callServer:
 		return jid.String()
 	case !phoneNumberJID(jid):
 		return logid.Mask(jid.String())
-	}
-	if lid := s.LID(ctx, jid); !lid.IsEmpty() {
+	case !lid.IsEmpty():
 		lid.Device = jid.Device
 		return lid.String()
 	}
