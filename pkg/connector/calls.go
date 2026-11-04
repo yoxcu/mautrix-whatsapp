@@ -17,7 +17,8 @@
 package connector
 
 // The glue between mautrix-whatsapp and wa-rtc-bridge's call layer (pkg/portal), which
-// bridges 1:1 WhatsApp voice and video calls into the DM portals. Everything here is
+// bridges 1:1 WhatsApp voice and video calls into the DM portals and, from a group
+// portal's `call` command, WhatsApp group voice calls (m8-plan D43-D65). Everything here is
 // reached from the one-line hooks tagged "wa-rtc-bridge" in the upstream files; with
 // network.calls.enabled false the hub is nil and every hook does what upstream does.
 
@@ -121,9 +122,11 @@ var cmdCalls = &commands.FullHandler{
 
 // cmdCall calls the portal's contact as a WhatsApp voice call (m7-plan D42): the
 // contact's ghost rings the room with a voice ring, and the owner's answer dials. It is
-// the voice call Element Web has no button for in a portal. No Requires flag: the hub's
-// one lookup decides who may (the portal's owner) and where (a DM portal), with its own
-// texts, also outside portals. The hub replies nothing when the ring went out.
+// the voice call Element Web has no button for in a portal. In a group portal the bot
+// rings, and the answer calls the group (m8-plan D50). No Requires flag: the hub's one
+// lookup decides who may (the portal's owner, in a group portal the sender's login) and
+// where (a DM or group portal), with its own texts, also outside portals. The hub replies
+// nothing when the ring went out.
 var cmdCall = &commands.FullHandler{
 	Func: func(ce *commands.Event) {
 		if reply := ce.Bridge.Network.(*WhatsAppConnector).calls.CallCommand(ce.Ctx, ce.RoomID, ce.User.MXID,
@@ -190,8 +193,8 @@ func convertMissedCall(_ context.Context, _ *bridgev2.Portal, _ bridgev2.MatrixA
 	}, nil
 }
 
-// callResolver finds the DM portals for the hub, from bridgev2's caches (and its DB on a
-// cache miss).
+// callResolver finds the DM and group portals for the hub, from bridgev2's caches (and
+// its DB on a cache miss, and for a group portal's logins).
 type callResolver struct {
 	wa *WhatsAppConnector
 	mc *matrix.Connector
@@ -225,12 +228,17 @@ func (r callResolver) Inbound(ctx context.Context, login portal.LoginKey, peer t
 	return room, nil
 }
 
-// Outbound finds the DM portal with the Matrix room ID roomID and its login; nil for any
-// other room, and for a portal whose login is not loaded.
+// Outbound finds the DM or group portal with the Matrix room ID roomID and its login: a
+// DM portal's own, a group portal's sender's (m8-plan D60, in group). nil for any other
+// room, and for a portal whose login is not loaded.
 func (r callResolver) Outbound(ctx context.Context, roomID id.RoomID, sender id.UserID) (*portal.Room, portal.LoginKey, error) {
 	p, err := r.wa.Bridge.GetPortalByMXID(ctx, roomID)
-	if err != nil || p == nil || p.RoomType != database.RoomTypeDM || p.Receiver == "" {
+	if err != nil || p == nil {
 		return nil, "", err
+	} else if p.RoomType != database.RoomTypeDM {
+		return r.group(ctx, p, sender)
+	} else if p.Receiver == "" {
+		return nil, "", nil
 	}
 	ul := r.wa.Bridge.GetCachedUserLoginByID(p.Receiver)
 	if ul == nil {
@@ -244,6 +252,53 @@ func (r callResolver) Outbound(ctx context.Context, roomID id.RoomID, sender id.
 		return nil, "", err
 	}
 	return room, portal.LoginKey(ul.ID), nil
+}
+
+// group is p as a group portal sender may call from, with sender's login (m8-plan D60),
+// or nil: no Matrix room, or not a WhatsApp group (a community's space, a newsletter, the
+// status broadcast). One read of the logins in p, from the bridge DB, decides both
+// refusals: none of sender's is portal.ErrNoLogin (two of sender's: the first wins, as in
+// bridgev2's FindPreferredLogin), and then another Matrix user's login or a relay in p
+// is portal.ErrSharedPortal (D47). The login need not be connected: the hub says so.
+// The Room's Ghost is empty: the bot is a group call's identity (D45).
+func (r callResolver) group(ctx context.Context, p *bridgev2.Portal, sender id.UserID) (*portal.Room, portal.LoginKey, error) {
+	if p.MXID == "" || p.RoomType != database.RoomTypeDefault {
+		return nil, "", nil
+	}
+	chat, err := waid.ParsePortalID(p.ID)
+	if err != nil {
+		return nil, "", err
+	} else if chat.Server != types.GroupServer {
+		return nil, "", nil
+	}
+	logins, err := r.wa.Bridge.DB.UserLogin.GetAllInPortal(ctx, p.PortalKey)
+	if err != nil {
+		return nil, "", err
+	}
+	var own *database.UserLogin
+	// RelayLoginID, not Relay: Relay is nil while the relay's login is not loaded.
+	shared := p.RelayLoginID != ""
+	for _, l := range logins {
+		if l.UserMXID != sender {
+			shared = true
+		} else if own == nil {
+			own = l
+		}
+	}
+	switch {
+	case own == nil:
+		return nil, "", portal.ErrNoLogin
+	case shared:
+		return nil, "", portal.ErrSharedPortal
+	}
+	ul := r.wa.Bridge.GetCachedUserLoginByID(own.ID)
+	if ul == nil {
+		r.wa.Bridge.Log.Debug().Str("component", "calls").Stringer("room_id", p.MXID).
+			Str("sender", logid.Mask(string(sender))).Str("login", logid.Hash(string(own.ID))).
+			Msg("Call in a group portal whose login is not loaded")
+		return nil, "", nil
+	}
+	return &portal.Room{ID: p.MXID, Owner: ul.UserMXID, Peer: chat, Name: p.Name}, portal.LoginKey(ul.ID), nil
 }
 
 // room is p as a callable DM portal of ul, or nil: no portal, no Matrix room, not a DM,

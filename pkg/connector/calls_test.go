@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -46,6 +47,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/commands"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/matrix"
+	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/format"
 	"maunium.net/go/mautrix/id"
@@ -93,6 +95,10 @@ func TestCallsConfigUpgrade(t *testing.T) {
 				GroupCalls: noGroups}},
 		{"workaround off", mine + "calls:\n    enabled: true\n    ring_recipient_workaround: false\n",
 			portal.Config{Enabled: true, RingRecipientPulse: portal.DefaultRingRecipientPulse, GroupCalls: noGroups}},
+		{"group calls", mine + "calls:\n    enabled: true\n    group_calls:\n        users: ['@bob:example.com']\n" +
+			"        multi: true\n",
+			portal.Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: portal.DefaultRingRecipientPulse,
+				GroupCalls: portal.GroupCalls{Users: []id.UserID{"@bob:example.com"}, Multi: true}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := up.DoBytes([]byte(indent(tc.old)), full)
@@ -122,6 +128,12 @@ func (b *logBuf) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.Write(p)
+}
+
+func (b *logBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 // lines are the logged lines with the given message, as "message login" (login, the
@@ -160,6 +172,20 @@ func handlers(ep *appservice.EventProcessor) (n int) {
 	return n
 }
 
+// matrixStub and networkStub are connectors whose Init does nothing: bridgev2.NewBridge
+// makes the bridge's caches with them, then testConnector puts the real ones in place.
+type matrixStub struct{ bridgev2.MatrixConnector }
+
+func (matrixStub) Init(*bridgev2.Bridge)         {}
+func (matrixStub) BotIntent() bridgev2.MatrixAPI { return nil }
+
+type networkStub struct{ bridgev2.NetworkConnector }
+
+func (networkStub) Init(*bridgev2.Bridge) {}
+func (networkStub) GetDBMetaTypes() database.MetaTypes {
+	return (&WhatsAppConnector{}).GetDBMetaTypes()
+}
+
 // testConnector is a WhatsAppConnector with a sqlite bridge DB and whatsmeow store, and
 // an appservice Matrix connector that is never started.
 func testConnector(t *testing.T, cfg portal.Config, async bool) (*WhatsAppConnector, *matrix.Connector, *logBuf) {
@@ -173,8 +199,9 @@ func testConnector(t *testing.T, cfg portal.Config, async bool) (*WhatsAppConnec
 	}
 	db.RawDB.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = db.Close() })
-	bdb := database.New("test", database.MetaTypes{}, db)
-	if err := bdb.Upgrade(ctx); err != nil {
+	br := bridgev2.NewBridge("test", db, log, &bridgeconfig.BridgeConfig{CommandPrefix: "!wa"},
+		matrixStub{}, networkStub{}, func(br *bridgev2.Bridge) bridgev2.CommandProcessor { return commands.NewProcessor(br) })
+	if err := br.DB.Upgrade(ctx); err != nil {
 		t.Fatal(err)
 	}
 	devices := sqlstore.NewWithWrappedDB(db.Child("whatsmeow_version", whatsmeowUpgrades.Table, dbutil.ZeroLogger(log)), waLog.Noop)
@@ -186,12 +213,11 @@ func testConnector(t *testing.T, cfg portal.Config, async bool) (*WhatsAppConnec
 	mc := &matrix.Connector{AS: as, Bot: &appservice.IntentAPI{UserID: "@whatsappbot:example.com"},
 		Config: &bridgeconfig.Config{}, EventProcessor: appservice.NewEventProcessor(as)}
 	mc.Config.AppService.AsyncTransactions = async
+	mc.Config.AppService.UsernameTemplate = "whatsapp_{{.}}"
+	mc.Config.Homeserver.Domain = "example.com"
 	mc.EventProcessor.ExecMode = appservice.Sync
-	br := &bridgev2.Bridge{Log: log, Matrix: mc, DB: bdb, Config: &bridgeconfig.BridgeConfig{CommandPrefix: "!wa"},
-		BackgroundCtx: ctx}
-	br.Commands = commands.NewProcessor(br) // as bridgev2 sets it before Init
 	wa := &WhatsAppConnector{Bridge: br, DeviceStore: devices}
-	br.Network = wa
+	br.Matrix, br.Network, br.BackgroundCtx = mc, wa, ctx
 	wa.Config.Calls = cfg
 	wa.Config.HistorySync.MediaRequests.MaxAsyncHandle = 1
 	wa.initCalls()
@@ -520,4 +546,182 @@ func TestNilHubHooks(t *testing.T) {
 	}
 	wa.calls.Detach(nil)
 	wa.calls.OnEvent(context.Background(), oldTrigger(t))
+}
+
+// resolverFixture is a bridge DB with bob's and alice's loaded logins, carol (no login),
+// dave (a login that is not loaded), and these portals: a DM portal of bob's, a group
+// portal of bob's alone ("!group"), one of bob's per login ("!split", split_portals),
+// one bob shares with alice ("!shared"), one with alice's login as its relay ("!relay"),
+// a community's space ("!space"), a newsletter ("!news") and dave's group ("!dave").
+type resolverFixture struct {
+	wa        *WhatsAppConnector
+	logs      *logBuf
+	bob       networkid.UserLoginID
+	group, dm types.JID
+}
+
+const (
+	bob   id.UserID = "@bob:example.com"
+	alice id.UserID = "@alice:example.com"
+	carol id.UserID = "@carol:example.com"
+	dave  id.UserID = "@dave:example.com"
+)
+
+func newResolverFixture(t *testing.T, cfg portal.Config) *resolverFixture {
+	t.Helper()
+	ctx := context.Background()
+	wa, _, logs := testConnector(t, cfg, false)
+	br := wa.Bridge
+	login := func(user id.UserID, number string) networkid.UserLoginID {
+		t.Helper()
+		if err := br.DB.User.Insert(ctx, &database.User{MXID: user}); err != nil {
+			t.Fatal(err)
+		}
+		ul := newLogin(t, wa, number)
+		ul.UserMXID = user
+		if err := br.DB.UserLogin.Insert(ctx, ul.UserLogin); err != nil {
+			t.Fatal(err)
+		}
+		return ul.ID
+	}
+	f := &resolverFixture{wa: wa, logs: logs, bob: login(bob, "491510000001"),
+		// An old-style group ID: it carries its creator's number.
+		group: types.JID{User: "4917300000009-1600000000", Server: types.GroupServer},
+		dm:    types.JID{User: "100000000000001", Server: types.HiddenUserServer}}
+	aliceLogin := login(alice, "491510000002")
+	if err := br.DB.User.Insert(ctx, &database.User{MXID: carol}); err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range []id.UserID{bob, alice, carol} {
+		if user, err := br.GetExistingUserByMXID(ctx, u); err != nil || user == nil {
+			t.Fatalf("loading %s: %v, %v", u, user, err)
+		}
+	}
+	daveLogin := login(dave, "491510000004") // stored after the loads: never loaded
+
+	jid := func(s string) types.JID { return types.NewJID(s, types.GroupServer) }
+	add := func(room id.RoomID, chat types.JID, typ database.RoomType, receiver, relay networkid.UserLoginID,
+		logins ...networkid.UserLoginID) {
+		t.Helper()
+		key := networkid.PortalKey{ID: waid.MakePortalID(chat), Receiver: receiver}
+		p := &database.Portal{PortalKey: key, MXID: room, RoomType: typ, Name: "Gamma group " + string(room),
+			RelayLoginID: relay, Metadata: &waid.PortalMetadata{}}
+		if typ == database.RoomTypeDM {
+			p.OtherUserID = waid.MakeUserID(chat)
+		}
+		if err := br.DB.Portal.Insert(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range logins {
+			user := map[networkid.UserLoginID]id.UserID{f.bob: bob, aliceLogin: alice, daveLogin: dave}[l]
+			if err := br.DB.UserPortal.Put(ctx, &database.UserPortal{UserMXID: user, LoginID: l, Portal: key}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	add("!dm:example.com", f.dm, database.RoomTypeDM, f.bob, "", f.bob)
+	add("!group:example.com", f.group, database.RoomTypeDefault, "", "", f.bob)
+	add("!split:example.com", jid("120363000000000002"), database.RoomTypeDefault, f.bob, "", f.bob)
+	add("!shared:example.com", jid("120363000000000003"), database.RoomTypeDefault, "", "", f.bob, aliceLogin)
+	add("!relay:example.com", jid("120363000000000004"), database.RoomTypeDefault, "", aliceLogin, f.bob)
+	add("!space:example.com", jid("120363000000000005"), database.RoomTypeSpace, "", "", f.bob)
+	add("!news:example.com", types.NewJID("120363000000000006", types.NewsletterServer), database.RoomTypeDefault,
+		"", "", f.bob)
+	add("!dave:example.com", jid("120363000000000007"), database.RoomTypeDefault, "", "", daveLogin)
+	return f
+}
+
+// TestResolverOutbound: the Resolver's DM branch as before, and its group branch
+// (m8-plan D45, D47, D55, D60): a group portal of the sender's login is a Room with the
+// group as its Peer, its name and no ghost; no login of the sender in it is ErrNoLogin,
+// and then another user's login or a relay is ErrSharedPortal; any other room is nil.
+func TestResolverOutbound(t *testing.T) {
+	f := newResolverFixture(t, portal.Config{})
+	ctx := context.Background()
+	r := callResolver{wa: f.wa, mc: f.wa.Bridge.Matrix.(*matrix.Connector)}
+	bobKey := portal.LoginKey(f.bob)
+	group := func(room id.RoomID, chat types.JID) *portal.Room {
+		return &portal.Room{ID: room, Owner: bob, Peer: chat, Name: "Gamma group " + string(room)}
+	}
+	dm := &portal.Room{ID: "!dm:example.com", Ghost: "@whatsapp_lid-100000000000001:example.com", Owner: bob, Peer: f.dm}
+	for _, tc := range []struct {
+		name   string
+		room   id.RoomID
+		sender id.UserID
+		want   *portal.Room
+		key    portal.LoginKey
+		err    error
+	}{
+		{"DM portal", "!dm:example.com", bob, dm, bobKey, nil},
+		// A DM portal's login is its own; the sender is only for the logs (the hub refuses).
+		{"DM portal, another sender", "!dm:example.com", carol, dm, bobKey, nil},
+		{"group portal", "!group:example.com", bob, group("!group:example.com", f.group), bobKey, nil},
+		{"group portal, split", "!split:example.com", bob,
+			group("!split:example.com", types.NewJID("120363000000000002", types.GroupServer)), bobKey, nil},
+		{"group portal, a sender with another login", "!group:example.com", alice, nil, "", portal.ErrNoLogin},
+		{"group portal, a sender without a login", "!group:example.com", carol, nil, "", portal.ErrNoLogin},
+		{"split, another sender", "!split:example.com", alice, nil, "", portal.ErrNoLogin},
+		{"shared", "!shared:example.com", bob, nil, "", portal.ErrSharedPortal},
+		{"shared, the other login's user", "!shared:example.com", alice, nil, "", portal.ErrSharedPortal},
+		{"shared, a sender without a login", "!shared:example.com", carol, nil, "", portal.ErrNoLogin},
+		{"relay", "!relay:example.com", bob, nil, "", portal.ErrSharedPortal},
+		{"community space", "!space:example.com", bob, nil, "", nil},
+		{"newsletter", "!news:example.com", bob, nil, "", nil},
+		{"login not loaded", "!dave:example.com", dave, nil, "", nil},
+		{"no portal", "!other:example.com", bob, nil, "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			room, key, err := r.Outbound(ctx, tc.room, tc.sender)
+			if !errors.Is(err, tc.err) || (tc.err == nil) != (err == nil) {
+				t.Fatalf("error %v, want %v", err, tc.err)
+			}
+			if !reflect.DeepEqual(room, tc.want) || key != tc.key {
+				t.Errorf("Outbound = %+v, %q; want %+v, %q", room, key, tc.want, tc.key)
+			}
+		})
+	}
+	if got := f.logs.lines(t, "Call in a group portal whose login is not loaded"); len(got) != 1 {
+		t.Errorf("not-loaded lines %q", got)
+	}
+	// The log rule (m8-plan D56): no number and no raw group ID in the glue's lines.
+	for _, s := range []string{"491510000004", "4917300000009", "1600000000"} {
+		if strings.Contains(f.logs.String(), s) {
+			t.Errorf("the log holds %s", s)
+		}
+	}
+}
+
+// TestGroupCallCommandGlue: `!wa call` in group portals through the glue and the hub
+// (D65 first, then D47's and D60's replies; pkg/portal's tests cover the rest). Bob's
+// login is attached but not connected, so a call of his is refused with the hub's
+// not-connected text, not with D60's: the Resolver does not ask for a connected login.
+func TestGroupCallCommandGlue(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		users  []id.UserID
+		room   id.RoomID
+		sender id.UserID
+		want   string
+	}{
+		{"not listed", nil, "!group:example.com", bob, "Group calls are not switched on for your account on this bridge."},
+		{"not listed, shared", nil, "!shared:example.com", bob,
+			"Group calls are not switched on for your account on this bridge."},
+		{"listed, not connected", []id.UserID{bob}, "!group:example.com", bob, "WhatsApp is not connected"},
+		{"listed, shared", []id.UserID{bob}, "!shared:example.com", bob,
+			"Group calls are not bridged in a group that other Matrix users share through this bridge."},
+		{"listed, relay", []id.UserID{bob}, "!relay:example.com", bob,
+			"Group calls are not bridged in a group that other Matrix users share through this bridge."},
+		{"listed, no login", []id.UserID{carol}, "!group:example.com", carol,
+			"`!wa call` works only in a WhatsApp chat your account is in"},
+		{"listed, community space", []id.UserID{bob}, "!space:example.com", bob,
+			"`!wa call` works only in a chat with one WhatsApp contact"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newResolverFixture(t, portal.Config{Enabled: true, GroupCalls: portal.GroupCalls{Users: tc.users}})
+			if got := f.wa.calls.CallCommand(ctx, tc.room, tc.sender, nil); got != tc.want {
+				t.Errorf("reply %q, want %q", got, tc.want)
+			}
+		})
+	}
 }
