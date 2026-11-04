@@ -48,10 +48,11 @@ type MatrixRoom interface {
 type MatrixCall interface {
 	Leg
 	Self() id.UserID // our user, to tell our own events apart
-	// IsService reports whether user is one of the room's service members at JoinCall
-	// (io.element.functional_members, e.g. the bridge bot): like Self, never a human in
-	// the call.
-	IsService(user id.UserID) bool
+	// For reports whether user is one the call is for (m8-plan D46): who may answer,
+	// decline and keep the call up, and who is rung. Never Self or one of the room's
+	// service members at JoinCall (io.element.functional_members, e.g. the bridge bot);
+	// with callers set (Matrix.WithCallers), only those.
+	For(user id.UserID) bool
 	// ConnectMedia joins the media (LiveKit) and publishes what Play sets. JoinCall stops
 	// at the membership, so the room can be rung while this takes its seconds. On an
 	// error Hangup undoes what was done.
@@ -80,10 +81,11 @@ type MatrixStats struct {
 // Matrix is the MatrixRoom of one client in one unencrypted room (D4); the client's
 // UserID and DeviceID are the call identity.
 type Matrix struct {
-	cli  *mautrix.Client
-	room id.RoomID
-	hc   *http.Client
-	log  zerolog.Logger
+	cli     *mautrix.Client
+	room    id.RoomID
+	hc      *http.Client
+	log     zerolog.Logger
+	callers func(id.UserID) bool // WithCallers; nil = every human
 }
 
 var _ MatrixRoom = (*Matrix)(nil)
@@ -93,6 +95,15 @@ var _ MatrixRoom = (*Matrix)(nil)
 // error that names the fix. hc is the plain client for lk-jwt (see rtc.GetSFU).
 func OpenMatrix(cli *mautrix.Client, room id.RoomID, hc *http.Client, log zerolog.Logger) *Matrix {
 	return &Matrix{cli: cli, room: room, hc: hc, log: log}
+}
+
+// WithCallers is m with the calls JoinCall joins limited to callers (MatrixCall.For):
+// only they are rung and answer (m8-plan D46, a group portal's owner). Without it (nil)
+// a call is for every member who is not Self or a service member. m is not changed.
+func (m *Matrix) WithCallers(callers func(id.UserID) bool) *Matrix {
+	c := *m
+	c.callers = callers
+	return &c
 }
 
 // NewMatrix is OpenMatrix after the same checks JoinCall makes, so a misconfiguration
@@ -147,6 +158,7 @@ func (m *Matrix) JoinCall(ctx context.Context, video VideoMode) (MatrixCall, err
 		Str("intent", string(video.intent())).Msg("call.member sent")
 	c := newMatrixCall(m.cli, m.room, info, mem, video, m.log)
 	c.hc, c.svc = m.hc, svc
+	c.setCallers(m.callers)
 	return c, nil
 }
 
@@ -281,8 +293,9 @@ type matrixCall struct {
 	cli      *mautrix.Client
 	room     id.RoomID
 	self     id.UserID
-	members  []id.UserID // whom Ring mentions: the joined members at JoinCall
-	service  []id.UserID // the service members at JoinCall
+	members  []id.UserID          // whom Ring mentions: the joined members at JoinCall the call is for
+	service  []id.UserID          // the service members at JoinCall
+	callers  func(id.UserID) bool // the room's callers (Matrix.WithCallers); nil = every human
 	mem      membership
 	hc       *http.Client // for lk-jwt (ConnectMedia)
 	svc      string
@@ -335,6 +348,12 @@ func newMatrixCall(cli *mautrix.Client, room id.RoomID, info *rtc.RoomInfo, mem 
 	return &matrixCall{cli: cli, room: room, self: cli.UserID, members: info.Members, service: info.Service, mem: mem,
 		mode: mode, log: log, mix: media.NewMixer(), kick: make(chan struct{}, 1), stop: make(chan struct{}),
 		done: make(chan struct{}), rings: map[lk.RemoteTrack][]participant{}}
+}
+
+// setCallers limits the call to callers: For, and so the members Ring mentions.
+func (c *matrixCall) setCallers(callers func(id.UserID) bool) {
+	c.callers = callers
+	c.members = slices.DeleteFunc(slices.Clone(c.members), func(u id.UserID) bool { return !c.For(u) })
 }
 
 // onAudio is lk.Options.OnAudio: a new ring in the mixer for every track start.
@@ -405,7 +424,9 @@ func (c *matrixCall) AudioOut() media.Source { return c.mix }
 func (c *matrixCall) Done() <-chan struct{}  { return c.done }
 func (c *matrixCall) Self() id.UserID        { return c.self }
 
-func (c *matrixCall) IsService(user id.UserID) bool { return slices.Contains(c.service, user) }
+func (c *matrixCall) For(user id.UserID) bool {
+	return user != c.self && !slices.Contains(c.service, user) && (c.callers == nil || c.callers(user))
+}
 
 // Bound is nil (never ready) before ConnectMedia joined LiveKit.
 func (c *matrixCall) Bound() <-chan struct{} {

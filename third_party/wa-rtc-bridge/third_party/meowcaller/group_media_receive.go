@@ -116,6 +116,7 @@ type participantReceiveRegistry struct {
 	installedEpoch   installedGroupRawEpoch
 	hasEpoch         bool
 	log              zerolog.Logger
+	names            jidNames
 }
 
 func newParticipantReceiveRegistry(
@@ -132,6 +133,7 @@ func newParticipantReceiveRegistry(
 			return mlow.NewMlowDecoder()
 		}
 	}
+	cfg := resolveConfig(opts)
 	r := &participantReceiveRegistry{
 		callID:         callID,
 		callKey:        append([]byte(nil), callKey...),
@@ -145,7 +147,8 @@ func newParticipantReceiveRegistry(
 		byAppDataSSRC:  make(map[uint32]*participantAudioReceiver),
 		bySRTCPSSRC:    make(map[uint32]*participantAudioReceiver),
 		pendingEpochs:  make(map[uint32][]byte),
-		log:            resolveConfig(opts).log,
+		log:            cfg.log,
+		names:          cfg.names,
 	}
 	peerJID, err := types.ParseJID(peerLID)
 	if err != nil {
@@ -166,31 +169,52 @@ func newParticipantReceiveRegistry(
 	return r, nil
 }
 
+// peerLog is the logger rtp and srtp get for a derivation from a peer's participant ID.
+// They print that ID raw, and a peer is not always named by its LID: the initial media
+// peer is the 1:1 peer or an incoming group call's creator, and RekeyFallback's is an
+// <accept>'s from, a phone-number device whenever the stanza names one. With a
+// formatter set they get none (their Trace lines about a peer are dropped) and
+// newReceiver writes their one Debug line itself.
+func (r *participantReceiveRegistry) peerLog() zerolog.Logger {
+	if r.names != nil {
+		return zerolog.Nop()
+	}
+	return r.log
+}
+
 func (r *participantReceiveRegistry) newReceiver(userJID, deviceJID types.JID, pid uint32, hasPID bool) (*participantAudioReceiver, error) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/ca4ba64503efeb86c337ee37cb00c4da540c632c/datasheets/group-media-receive.md#L37-L44
 	participantID := rtp.FormatE2ESrtpParticipantID(deviceJID.String())
-	streamSSRCs, err := rtp.DeriveWasmRelayStreamSsrcs(r.callID, participantID, r.log)
+	streamSSRCs, err := rtp.DeriveWasmRelayStreamSsrcs(r.callID, participantID, r.peerLog())
 	if err != nil {
 		return nil, fmt.Errorf("meowcaller: derive participant stream SSRCs: %w", err)
 	}
+	if r.names != nil {
+		// rtp's own line, with the participant named by the formatter.
+		r.log.Debug().
+			Str("call_id", r.callID).
+			Str("lid", r.names.text(participantID)).
+			Int("stream_count", len(streamSSRCs)).
+			Msg("derived relay stream ssrcs")
+	}
 	ssrc := streamSSRCs[0]
-	videoSSRC, err := rtp.DeriveWasmParticipantSsrc(r.callID, participantID, rtp.VideoSlotWord, r.log)
+	videoSSRC, err := rtp.DeriveWasmParticipantSsrc(r.callID, participantID, rtp.VideoSlotWord, r.peerLog())
 	if err != nil {
 		return nil, fmt.Errorf("meowcaller: derive participant video SSRC: %w", err)
 	}
-	appDataSSRC, err := rtp.DeriveWasmParticipantSsrc(r.callID, participantID, rtp.AppDataSlotWord, r.log)
+	appDataSSRC, err := rtp.DeriveWasmParticipantSsrc(r.callID, participantID, rtp.AppDataSlotWord, r.peerLog())
 	if err != nil {
 		return nil, fmt.Errorf("meowcaller: derive participant app-data SSRC: %w", err)
 	}
-	pipe, err := NewMediaPipeline(r.callKey, r.selfLID, deviceJID.String(), ssrc, FrameSamples, WithLogger(r.log))
+	pipe, err := NewMediaPipeline(r.callKey, r.selfLID, deviceJID.String(), ssrc, FrameSamples, WithLogger(r.log), WithJIDFormatter(r.names))
 	if err != nil {
 		return nil, fmt.Errorf("meowcaller: create participant receive pipeline: %w", err)
 	}
-	videoPipe, err := NewMediaPipeline(r.callKey, r.selfLID, deviceJID.String(), videoSSRC, FrameSamples, WithLogger(r.log))
+	videoPipe, err := NewMediaPipeline(r.callKey, r.selfLID, deviceJID.String(), videoSSRC, FrameSamples, WithLogger(r.log), WithJIDFormatter(r.names))
 	if err != nil {
 		return nil, fmt.Errorf("meowcaller: create participant video receive pipeline: %w", err)
 	}
-	appDataPipe, err := NewMediaPipeline(r.callKey, r.selfLID, deviceJID.String(), appDataSSRC, FrameSamples, WithLogger(r.log))
+	appDataPipe, err := NewMediaPipeline(r.callKey, r.selfLID, deviceJID.String(), appDataSSRC, FrameSamples, WithLogger(r.log), WithJIDFormatter(r.names))
 	if err != nil {
 		return nil, fmt.Errorf("meowcaller: create participant app-data receive pipeline: %w", err)
 	}
@@ -300,7 +324,7 @@ func (r *participantReceiveRegistry) prepareGroupUpdateLocked(
 			hasConnectedRemotePID = true
 			if _, exists := prepared.byDeviceID[participantID]; exists {
 				prepared.clear(true)
-				return nil, fmt.Errorf("meowcaller: duplicate group participant device %s", participantID)
+				return nil, fmt.Errorf("meowcaller: duplicate group participant device %s", r.names.text(participantID))
 			}
 			receiver := r.byDeviceID[participantID]
 			if receiver == nil {
@@ -649,7 +673,7 @@ func (r *participantReceiveRegistry) prepareGroupRawEpochLocked(
 			return nil, fmt.Errorf("meowcaller: derive group receive epoch: %w", deriveErr)
 		}
 		prepared.receiveKeys[receiver] = keys
-		srtcpKeys, deriveErr := srtp.DeriveE2eSRTCPKeysFromRaw(rawKey, receiver.participantID, r.log)
+		srtcpKeys, deriveErr := srtp.DeriveE2eSRTCPKeysFromRaw(rawKey, receiver.participantID, r.peerLog())
 		if deriveErr != nil {
 			prepared.clear()
 			return nil, fmt.Errorf("meowcaller: derive group SRTCP receive epoch: %w", deriveErr)
@@ -865,7 +889,7 @@ func (r *participantReceiveRegistry) DecodeAudio(packet []byte) (decodedParticip
 	if !ok {
 		r.log.Debug().
 			Uint32("ssrc", header.Ssrc).
-			Str("participant_id", receiver.participantID).
+			Str("participant_id", r.names.text(receiver.participantID)).
 			Msg("participant audio failed authentication")
 		return decodedParticipantAudio{}, false
 	}

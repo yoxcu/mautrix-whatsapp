@@ -75,7 +75,10 @@ func TestCallsConfigUpgrade(t *testing.T) {
 	_, _, upgrader := wa.GetConfig()
 	base := indent(ExampleConfig)
 	full := up.MergeUpgraders(base, &up.ProxyUpgrader{Target: upgrader, Prefix: []string{"network"}})
-	defaults := portal.Config{RingRecipientWorkaround: true, RingRecipientPulse: portal.DefaultRingRecipientPulse}
+	// The example's group_calls.users is an empty list, not a missing one.
+	noGroups := portal.GroupCalls{Users: []id.UserID{}}
+	defaults := portal.Config{RingRecipientWorkaround: true, RingRecipientPulse: portal.DefaultRingRecipientPulse,
+		GroupCalls: noGroups}
 	mine := strings.Replace(upstreamExampleConfig, "os_name: Mautrix-WhatsApp bridge", "os_name: mine", 1)
 	if mine == upstreamExampleConfig {
 		t.Fatal("the example config's os_name changed; fix the test")
@@ -86,9 +89,10 @@ func TestCallsConfigUpgrade(t *testing.T) {
 	}{
 		{"before the fork", mine, defaults},
 		{"set", mine + "calls:\n    enabled: true\n    ring_recipient_pulse: 3s\n",
-			portal.Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: 3 * time.Second}},
+			portal.Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: 3 * time.Second,
+				GroupCalls: noGroups}},
 		{"workaround off", mine + "calls:\n    enabled: true\n    ring_recipient_workaround: false\n",
-			portal.Config{Enabled: true, RingRecipientPulse: portal.DefaultRingRecipientPulse}},
+			portal.Config{Enabled: true, RingRecipientPulse: portal.DefaultRingRecipientPulse, GroupCalls: noGroups}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := up.DoBytes([]byte(indent(tc.old)), full)
@@ -101,7 +105,7 @@ func TestCallsConfigUpgrade(t *testing.T) {
 			if err := yaml.Unmarshal(out, &got); err != nil {
 				t.Fatalf("%v\n%s", err, out)
 			}
-			if got.Network.Calls != tc.want || got.Network.OSName != "mine" {
+			if !reflect.DeepEqual(got.Network.Calls, tc.want) || got.Network.OSName != "mine" {
 				t.Errorf("upgraded calls = %+v (os_name %q), want %+v\n%s", got.Network.Calls, got.Network.OSName, tc.want, out)
 			}
 		})

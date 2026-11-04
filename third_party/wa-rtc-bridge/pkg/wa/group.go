@@ -1,0 +1,202 @@
+package wa
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/purpshell/meowcaller"
+	"github.com/rs/zerolog"
+	"go.mau.fi/whatsmeow/types"
+
+	"wa-rtc-bridge/pkg/logid"
+)
+
+// WhatsApp group calls (m8-plan D51, D56, D59): the roster a call to a group rings, the
+// dial by its size, the masking of meowcaller's errors, and what a Leg reads from a
+// call's group roster.
+
+// dialer is what Dial, DialGroup and GroupCallTargets use of meowcaller's client (an
+// interface so the dispatch is testable without a live session).
+type dialer interface {
+	CallWithOptions(ctx context.Context, target string, opts meowcaller.CallOptions) (*meowcaller.Call, error)
+	GroupCallWithOptions(ctx context.Context, targets []string, opts meowcaller.GroupCallOptions) (*meowcaller.Call, error)
+	GroupCallTargets(ctx context.Context, groupID string) ([]types.JID, error)
+}
+
+// GroupCallTargets is the members a call to group (a @g.us JID) rings, by meowcaller's
+// rule (m8-plan D51): every member but our account, each by its LID when the roster has
+// one; no size bound. One roster query. Its error is masked as Dial's.
+func (s *Session) GroupCallTargets(ctx context.Context, group types.JID) ([]types.JID, error) {
+	targets, err := s.dial.GroupCallTargets(ctx, group.String())
+	if err != nil {
+		return nil, maskErr(fmt.Errorf("read the group's members: %w", err))
+	}
+	return targets, nil
+}
+
+// IsGroupCall reports whether DialGroup places a WhatsApp group call to targets, not
+// Dial's 1:1 call to a single target (m8-plan D51): the one rule for that split, which
+// the bridge's group watchdog (D58) and wa-test's -dial-group read too.
+func IsGroupCall(targets []types.JID) bool { return len(targets) != 1 }
+
+// DialGroup calls targets, the members GroupCallTargets read for group, as one voice
+// call (m8-plan D48, D51): a single target gets Dial's 1:1 call; any other count one
+// group call bound to group, which meowcaller places for MinGroupCallTargets to
+// MaxGroupCallTargets targets and refuses otherwise (ErrGroupTooSmall, ErrGroupTooLarge,
+// through the masking error). A group call's Leg closes Accepted at the first sign of a
+// member's join (D59: an <accept>, a connected member in the roster, or media). Errors
+// are masked as Dial's.
+func (s *Session) DialGroup(ctx context.Context, group types.JID, targets []types.JID, log zerolog.Logger) (*Leg, error) {
+	if !IsGroupCall(targets) {
+		return s.Dial(ctx, targets[0], false, log)
+	}
+	ids := make([]string, len(targets))
+	for i, t := range targets {
+		ids[i] = t.String()
+	}
+	call, err := s.dial.GroupCallWithOptions(ctx, ids, meowcaller.GroupCallOptions{GroupJID: group.String()})
+	if err != nil {
+		return nil, maskErr(fmt.Errorf("place group call: %w", err))
+	}
+	leg, err := wired(call, true, log)
+	if err != nil {
+		return nil, fmt.Errorf("place group call: %w", err)
+	}
+	return leg, nil
+}
+
+// maskedError is an error of meowcaller's or whatsmeow's as the bridge passes it on to
+// its logs and the room's failure notice (m8-plan D56): Error is MaskText of the text,
+// Unwrap the original, so errors.Is sees through it.
+type maskedError struct{ err error }
+
+func (e maskedError) Error() string { return MaskText(e.err.Error()) }
+func (e maskedError) Unwrap() error { return e.err }
+
+// maskErr wraps err in a maskedError; nil stays nil.
+func maskErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	return maskedError{err}
+}
+
+// keptNames are the names in a text that LogJID writes and MaskText keeps: a pseudonym
+// (pn-<logid.Hash>, also a masked group's parts), a LID with its device, a call's own
+// JID. logid.Mask alone would take a LID's digits for a number, and a pseudonym's hex
+// digits for one in about one hash of 16.
+var keptNames = regexp.MustCompile(`pn-[0-9a-f]{8}\b|\b[0-9]+(?::[0-9]+)?@(?:hosted\.)?lid\b|\b[0-9A-F]+@call\b`)
+
+// MaskText is logid.Mask of s outside keptNames: a text with meowcaller's JIDs named by
+// LogJID (WithJIDFormatter) reads as LogJID's lines do, and a JID or number it did not
+// format, raw in the text (whatsmeow's own errors), is masked as LogJID would name it
+// (a group as "pn-<hash>@g.us", a number by its pseudonym). The one rule for a text of
+// WhatsApp's or its libraries' (an error, a stanza's reason) in a log line or notice.
+func MaskText(s string) string {
+	var b strings.Builder
+	last := 0
+	for _, m := range keptNames.FindAllStringIndex(s, -1) {
+		b.WriteString(logid.Mask(s[last:m[0]]))
+		b.WriteString(s[m[0]:m[1]])
+		last = m[1]
+	}
+	b.WriteString(logid.Mask(s[last:]))
+	return b.String()
+}
+
+// How a Leg's Accepted closed (Leg.AcceptedBy).
+const (
+	AcceptedByAccept = "accept" // meowcaller's OnPeerAccept: an <accept> from the callee or a member
+	AcceptedByRoster = "roster" // a group call: a member connected with a PID-bearing device (D59)
+	AcceptedByMedia  = "media"  // a group call: the first inbound packet decoded (OnReady, D59)
+)
+
+// Roster is what a Leg read from its call's group roster (m8-plan D59), counts only.
+type Roster struct {
+	Snapshots   int    // roster transactions seen, meowcaller's seed of an outgoing group call included
+	Transaction uint32 // the latest one's
+	// States are the latest's members by state ("connected:1,invited:2"), without our
+	// own entry (meowcaller's GroupCallParticipant.Self, its rule for GroupCallTargets).
+	States string
+	// Connected and MaxConnected (of every snapshot) count a group call's members'
+	// devices that are connected with a PID, the ones meowcaller receives and mixes; 0
+	// for a 1:1 call.
+	Connected, MaxConnected int
+}
+
+// Roster returns what the Leg read from the group roster so far; zero for a call that
+// never had one.
+func (l *Leg) Roster() Roster {
+	l.gmu.Lock()
+	defer l.gmu.Unlock()
+	return l.roster
+}
+
+// AcceptedBy is what closed Accepted (AcceptedByAccept, …), "" while it is open.
+func (l *Leg) AcceptedBy() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.acceptedBy
+}
+
+// groupState is meowcaller's OnGroupState, for each new roster transaction (and its
+// replay at the registration), on the goroutine that delivered it. It logs the counts;
+// in a group call a connected member closes Accepted; in a 1:1 call its first snapshot
+// means the contact added someone (D59).
+func (l *Leg) groupState(st meowcaller.GroupCallState) {
+	states, connected := l.rosterCounts(st)
+	l.gmu.Lock()
+	first := l.roster.Snapshots == 0
+	l.roster.Snapshots++
+	l.roster.Transaction, l.roster.States, l.roster.Connected = st.TransactionID, states, connected
+	l.roster.MaxConnected = max(l.roster.MaxConnected, connected)
+	l.gmu.Unlock()
+	if !l.group && first {
+		l.log.Info().Msg("the contact added someone: the WhatsApp call is now a group call")
+		l.escalated()
+	}
+	ev := l.log.Info().Uint32("transaction", st.TransactionID).Str("states", states)
+	if l.group {
+		ev = ev.Int("connected_devices", connected)
+	}
+	ev.Msg("whatsapp group roster")
+	if l.group && connected > 0 {
+		l.acceptBy(AcceptedByRoster)
+	}
+}
+
+// rosterCounts is st's members by state and, for a group call, the members' devices
+// connected with a PID: meowcaller's proof of a join (its CHANGELOG, api/group_call_state).
+func (l *Leg) rosterCounts(st meowcaller.GroupCallState) (states string, connected int) {
+	byState := map[string]int{}
+	for _, p := range st.Participants {
+		if p.Self {
+			continue
+		}
+		byState[p.State]++
+		if !l.group || p.State != "connected" {
+			continue
+		}
+		for _, d := range p.Devices {
+			if d.HasPID {
+				connected++
+			}
+		}
+	}
+	return countsText(byState), connected
+}
+
+// escalated turns video off both ways once a 1:1 call became a group call (D59, D48's
+// reason): the peer's frames, now any member's interleaved, are dropped and the sink is
+// told the camera is off, as if the call were VideoNone from here on; our camera stops
+// (the sender's escalated).
+func (l *Leg) escalated() {
+	l.vout.Lock()
+	l.grouped = true
+	l.video.SetVideoActive(false)
+	l.video.Set(nil)
+	l.vout.Unlock()
+	l.sendEvent(func(s *sender) step { return s.escalated() })
+}

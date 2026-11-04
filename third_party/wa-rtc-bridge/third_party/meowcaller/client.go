@@ -19,10 +19,11 @@ import (
 //
 // The library never configures logging; pass WithLogger to surface its debug/trace.
 type Client struct {
-	wa   *whatsmeow.Client
-	log  zerolog.Logger
-	diag *diag.Recorder
-	eng  *engine
+	wa    *whatsmeow.Client
+	log   zerolog.Logger
+	diag  *diag.Recorder
+	names jidNames // WithJIDFormatter: how log lines and errors name JIDs
+	eng   *engine
 
 	getGroupInfo func(context.Context, types.JID) (*types.GroupInfo, error)
 	ownGroupJIDs func() []types.JID
@@ -38,6 +39,22 @@ type CallOptions struct {
 	Video bool
 }
 
+// MinGroupCallTargets and MaxGroupCallTargets bound an outbound group call's distinct
+// remote targets (the call's connected-limit of 32 counts this client too). An
+// integrator that checks a roster before it rings anyone reads the bound here.
+const (
+	MinGroupCallTargets = 2
+	MaxGroupCallTargets = 31
+)
+
+// ErrGroupTooSmall and ErrGroupTooLarge are the bound on an outbound group call's
+// distinct remote targets, MinGroupCallTargets to MaxGroupCallTargets.
+// GroupCallWithOptions returns them.
+var (
+	ErrGroupTooSmall = errors.New("meowcaller: group call requires at least two distinct remote targets")
+	ErrGroupTooLarge = fmt.Errorf("meowcaller: group call supports at most %d remote targets", MaxGroupCallTargets)
+)
+
 // GroupCallOptions controls media and optional chat binding for an outbound group call.
 type GroupCallOptions struct {
 	// GroupJID binds the call to a WhatsApp group. Leave empty for an ad-hoc call.
@@ -52,7 +69,7 @@ type GroupCallOptions struct {
 func NewClient(wa *whatsmeow.Client, opts ...Option) *Client {
 	cfg := resolveConfig(opts)
 	c := &Client{
-		wa: wa, log: cfg.log, diag: cfg.diag,
+		wa: wa, log: cfg.log, diag: cfg.diag, names: cfg.names,
 		getGroupInfo: wa.GetGroupInfo,
 		ownGroupJIDs: func() []types.JID {
 			return []types.JID{wa.Store.GetJID(), wa.Store.GetLID()}
@@ -107,32 +124,53 @@ func (c *Client) GroupCallByIDWithOptions(
 	opts GroupCallOptions,
 ) (*Call, error) {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/c52f804a98140e46516e91a9d2495f174f894a2a/datasheets/api-initial-group-call.md#L84-L115
-	groupJID, err := parseGroupCallID(groupID)
+	groupJID, targets, err := c.groupCallTargets(ctx, groupID)
 	if err != nil {
 		return nil, err
 	}
-	if c.getGroupInfo == nil {
-		return nil, errors.New("meowcaller: group roster lookup is unavailable")
-	}
-	info, err := c.getGroupInfo(ctx, groupJID)
-	if err != nil {
-		return nil, fmt.Errorf("meowcaller: get group info: %w", err)
-	}
-	if info == nil {
-		return nil, errors.New("meowcaller: group roster lookup returned no group")
-	}
-	targets := remoteGroupCallTargets(info.Participants, c.groupSelfJIDs())
-	if len(targets) < 2 {
+	if len(targets) < MinGroupCallTargets {
 		return nil, errors.New("meowcaller: group call by ID requires at least two remote members")
 	}
-	if len(targets) > 31 {
+	if len(targets) > MaxGroupCallTargets {
 		return nil, fmt.Errorf(
-			"meowcaller: group call by ID has %d remote members; at most 31 can be called",
-			len(targets),
+			"meowcaller: group call by ID has %d remote members; at most %d can be called",
+			len(targets), MaxGroupCallTargets,
 		)
 	}
 	opts.GroupJID = groupJID.String()
-	return c.GroupCallWithOptions(ctx, targets, opts)
+	targetIDs := make([]string, len(targets))
+	for i, target := range targets {
+		targetIDs[i] = target.String()
+	}
+	return c.GroupCallWithOptions(ctx, targetIDs, opts)
+}
+
+// GroupCallTargets returns the members a call to the WhatsApp group groupID rings, as
+// GroupCallByIDWithOptions reads them: every member but this client (matched by JID,
+// phone number and LID), each named by its LID when the roster has one. It applies no
+// size bound. The groupID may be a bare numeric ID or a canonical @g.us JID.
+func (c *Client) GroupCallTargets(ctx context.Context, groupID string) ([]types.JID, error) {
+	_, targets, err := c.groupCallTargets(ctx, groupID)
+	return targets, err
+}
+
+func (c *Client) groupCallTargets(ctx context.Context, groupID string) (types.JID, []types.JID, error) {
+	// Source of truth: https://github.com/purpshell/meowcaller/blob/c52f804a98140e46516e91a9d2495f174f894a2a/datasheets/api-initial-group-call.md#L84-L115
+	groupJID, err := parseGroupCallID(groupID)
+	if err != nil {
+		return types.EmptyJID, nil, err
+	}
+	if c.getGroupInfo == nil {
+		return types.EmptyJID, nil, errors.New("meowcaller: group roster lookup is unavailable")
+	}
+	info, err := c.getGroupInfo(ctx, groupJID)
+	if err != nil {
+		return types.EmptyJID, nil, fmt.Errorf("meowcaller: get group info: %w", err)
+	}
+	if info == nil {
+		return types.EmptyJID, nil, errors.New("meowcaller: group roster lookup returned no group")
+	}
+	return groupJID, remoteGroupCallTargets(info.Participants, c.groupSelfJIDs()), nil
 }
 
 func parseGroupCallID(raw string) (types.JID, error) {
@@ -151,6 +189,33 @@ func parseGroupCallID(raw string) (types.JID, error) {
 	return jid.ToNonAD(), nil
 }
 
+// groupSelf is this client's account as the group rules match it: its JIDs without
+// devices. An entry is ours when any of its identities is in it.
+type groupSelf map[types.JID]struct{}
+
+func groupSelfSet(self []types.JID) groupSelf {
+	// Source of truth: https://github.com/purpshell/meowcaller/blob/c52f804a98140e46516e91a9d2495f174f894a2a/datasheets/api-initial-group-call.md#L108-L115
+	set := make(groupSelf, len(self))
+	for _, jid := range self {
+		if jid = jid.ToNonAD(); !jid.IsEmpty() {
+			set[jid] = struct{}{}
+		}
+	}
+	return set
+}
+
+func (s groupSelf) has(identities ...types.JID) bool {
+	// Source of truth: https://github.com/purpshell/meowcaller/blob/c52f804a98140e46516e91a9d2495f174f894a2a/datasheets/api-initial-group-call.md#L108-L115
+	for _, jid := range identities {
+		if jid = jid.ToNonAD(); !jid.IsEmpty() {
+			if _, ok := s[jid]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (c *Client) groupSelfJIDs() []types.JID {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/c52f804a98140e46516e91a9d2495f174f894a2a/datasheets/api-initial-group-call.md#L108-L115
 	if c.ownGroupJIDs == nil {
@@ -159,34 +224,23 @@ func (c *Client) groupSelfJIDs() []types.JID {
 	return c.ownGroupJIDs()
 }
 
+// remoteGroupCallTargets drops self and repeated members (by any of JID, phone number
+// and LID) and names each remaining member by its LID, else its JID, else its number:
+// the call is keyed to LIDs, and a log of its targets then carries no phone number.
 func remoteGroupCallTargets(
 	participants []types.GroupParticipant,
 	self []types.JID,
-) []string {
+) []types.JID {
 	// Source of truth: https://github.com/purpshell/meowcaller/blob/c52f804a98140e46516e91a9d2495f174f894a2a/datasheets/api-initial-group-call.md#L108-L115
-	seen := make(map[types.JID]struct{}, len(participants)*3+len(self))
-	for _, jid := range self {
-		if jid = jid.ToNonAD(); !jid.IsEmpty() {
-			seen[jid] = struct{}{}
-		}
-	}
-	targets := make([]string, 0, len(participants))
+	seen := groupSelfSet(self)
+	targets := make([]types.JID, 0, len(participants))
 	for _, participant := range participants {
 		identities := []types.JID{
+			participant.LID.ToNonAD(),
 			participant.JID.ToNonAD(),
 			participant.PhoneNumber.ToNonAD(),
-			participant.LID.ToNonAD(),
 		}
-		duplicate := false
-		for _, jid := range identities {
-			if jid.IsEmpty() {
-				continue
-			}
-			if _, exists := seen[jid]; exists {
-				duplicate = true
-				break
-			}
-		}
+		duplicate := seen.has(identities...)
 		for _, jid := range identities {
 			if !jid.IsEmpty() {
 				seen[jid] = struct{}{}
@@ -205,7 +259,7 @@ func remoteGroupCallTargets(
 		if target.IsEmpty() {
 			continue
 		}
-		targets = append(targets, target.String())
+		targets = append(targets, target)
 	}
 	return targets
 }

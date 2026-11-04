@@ -2,8 +2,10 @@ package portal
 
 import (
 	"context"
+	"errors"
 	"time"
 
+	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
@@ -67,6 +69,9 @@ func (h *Hub) forward(evt *event.Event) {
 //     contact back);
 //  5. and 6. are checked by trigger: the owner's call setting is not off, the login is
 //     connected, and its gate admits.
+//
+// In a group portal no membership dials (m8-plan D49): conditions 1-3 and the room's call
+// hold as above, then groupMember answers it.
 func (h *Hub) onCallMember(ctx context.Context, evt *event.Event) {
 	now := time.Now()
 	key := *evt.StateKey
@@ -81,7 +86,7 @@ func (h *Hub) onCallMember(ctx context.Context, evt *event.Event) {
 	// An event older than the newest seen for its key (a replay) changes nothing.
 	stale := known && evt.Timestamp < old.ts
 	if !stale {
-		keys[key] = seenMember{active: isActive, ts: evt.Timestamp}
+		keys[key] = seenMember{active: isActive, ts: evt.Timestamp, sender: evt.Sender, at: now}
 	}
 	h.forward(evt)
 	rs := h.rooms[evt.RoomID]
@@ -112,13 +117,19 @@ func (h *Hub) onCallMember(ctx context.Context, evt *event.Event) {
 	room, login, err := h.d.Resolver.Outbound(rctx, evt.RoomID, evt.Sender)
 	cancel()
 	switch {
+	case errors.Is(err, ErrSharedPortal), errors.Is(err, ErrNoLogin):
+		log.Debug().Err(err).Msg("call membership in a group portal not bridged for its sender: not calling")
+		return
 	case err != nil:
 		log.Warn().Err(err).Msg("looking up the portal failed: not calling")
 		return
 	case room == nil:
-		return // not a DM portal
+		return // not a portal
 	case evt.Sender != room.Owner:
 		log.Debug().Msg("call membership from someone other than the login's user: not calling")
+		return
+	case room.group():
+		h.groupMember(ctx, *room, log)
 		return
 	}
 	// ctx, not rctx: that one is cancelled (setting bounds its own read). A failed read
@@ -129,6 +140,52 @@ func (h *Hub) onCallMember(ctx context.Context, evt *event.Event) {
 		log.Warn().Err(err).Msg("reading the call setting failed: not calling")
 	}
 	h.trigger(ctx, evt, *room, login, s, err)
+}
+
+// groupMember answers the owner's new call membership in a group portal, which never dials
+// (m8-plan D49): a late answer to our ring gets noticeGroupCallEnded; else, with group
+// calls on for the owner (D65), the bot's hint, once per membership (a refresh never gets
+// here), or noticeCallsOff while their call setting is off, as a DM portal's trigger
+// answers, and nothing when it cannot be read: the hint names a command that would refuse.
+// Without group calls nothing, as before M8.
+func (h *Hub) groupMember(ctx context.Context, room Room, log zerolog.Logger) {
+	h.mu.Lock()
+	late := time.Now().Before(h.late[room.ID])
+	h.mu.Unlock()
+	var n notice
+	switch {
+	case late:
+		n = noticeGroupCallEnded(h.d.CommandPrefix)
+	case !h.cfg.groupCalls(room.Owner):
+		log.Debug().Msg("call membership in a group portal without group calls: not calling")
+		return
+	default:
+		// ctx, not a request's: setting bounds its own read.
+		s, err := h.setting(ctx, room.Owner)
+		switch {
+		case err != nil:
+			log.Warn().Err(err).Msg("reading the call setting failed: no hint")
+			return
+		case s == settingOff:
+			n = noticeCallsOff(h.d.CommandPrefix)
+		default:
+			n = noticeGroupHint(h.d.CommandPrefix)
+		}
+	}
+	log.Info().Str("notice", n.kind).Msg("call membership in a group portal: not calling")
+	go h.botNotice(context.WithoutCancel(ctx), room.ID, n, log)
+}
+
+// noticeGroupHint is the bot's answer to your call membership in a group portal (m8-plan
+// D49), with groupCallHow's instruction.
+func noticeGroupHint(prefix string) notice {
+	return notice{"group_hint", "Element's call button starts a call in Matrix only. " + groupCallHow(prefix)}
+}
+
+// noticeGroupCallEnded is noticeCallEnded in a group portal: your late answer put you in
+// the room's Element call, where the call button does not call (D49).
+func noticeGroupCallEnded(prefix string) notice {
+	return notice{noticeCallEnded.kind, "The WhatsApp call has already ended. " + groupCallHow(prefix)}
 }
 
 // onNotification fills in a pending decline: the ring notification from the room's
@@ -159,8 +216,9 @@ func (h *Hub) onNotification(ctx context.Context, evt *event.Event) {
 	}
 }
 
-// onLegacyInvite answers a legacy VoIP invite in a portal with a reject from the ghost:
-// Element offers it only in rooms with two members, other clients may send it anyway.
+// onLegacyInvite answers a legacy VoIP invite in a DM portal with a reject from the ghost:
+// Element offers it only in rooms with two members, other clients may send it anyway. A
+// group portal has no ghost to reject as (m8-plan D45): the invite is left alone.
 func (h *Hub) onLegacyInvite(ctx context.Context, evt *event.Event) {
 	if evt.Sender == h.d.Bot {
 		return
@@ -169,7 +227,7 @@ func (h *Hub) onLegacyInvite(ctx context.Context, evt *event.Event) {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), requestTimeout)
 		defer cancel()
 		room, _, err := h.d.Resolver.Outbound(ctx, evt.RoomID, evt.Sender)
-		if err != nil || room == nil || evt.Sender == room.Ghost {
+		if err != nil || room == nil || room.group() || evt.Sender == room.Ghost {
 			return
 		}
 		log := h.log.With().Stringer("room_id", evt.RoomID).Str("sender", logid.Mask(string(evt.Sender))).Logger()

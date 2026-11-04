@@ -28,6 +28,12 @@ const (
 	// ends it first (M4a ring-out on morty: terminate reason "timeout" after ~46 s, which
 	// waEnded reads as missed), so this is only the fallback for a lost terminate.
 	DefaultDialTimeout = 60 * time.Second
+	// GroupSilenceWarn and GroupNoMediaTimeout are a WhatsApp group call's SilenceWarn
+	// and NoMediaTimeout (m8-plan D58; a 1:1 call keeps the defaults): meowcaller's mixer
+	// writes nothing while every member is muted, and its relay has gaps of 12-53 s; 120
+	// s still ends a dead relay.
+	GroupSilenceWarn    = 60 * time.Second
+	GroupNoMediaTimeout = 120 * time.Second
 
 	// noticeTimeout bounds each notice: they are best effort and must not hold up the call.
 	noticeTimeout = 5 * time.Second
@@ -454,11 +460,12 @@ func (r *callState) snapshot() {
 	}
 }
 
-// notHuman reports whether user is our call identity or one of the room's service
-// members (e.g. the bridge bot, whose membership may be a pulse or stale): neither
-// joins, leaves or declines.
+// notHuman reports whether user is none the call is for (MatrixCall.For): our call
+// identity, one of the room's service members (e.g. the bridge bot, whose membership
+// may be a pulse or stale) or, with callers, anyone else. Such a user neither joins,
+// leaves nor declines.
 func (r *callState) notHuman(user id.UserID) bool {
-	return user == r.call.Self() || r.call.IsService(user)
+	return !r.call.For(user)
 }
 
 // start rings the room unless a human is already in the call, connects the media,

@@ -23,14 +23,16 @@ func (c RingConfig) new() *media.Ring {
 	return media.NewRing(media.Samples(c.Prefill), media.Samples(c.Max))
 }
 
-// Leg is a WhatsApp 1:1 call as a bridge.Leg. meowcaller pushes received audio into
-// the rx ring (from its relay goroutine) and pulls outbound audio from a Switch set by
-// Play (on its 60 ms ticker); both sides stay non-blocking. It is also the call's
-// bridge.VideoSource (video.go) and bridge.VideoTarget (send.go), and the only sender of
-// its video stanzas.
+// Leg is a WhatsApp call as a bridge.Leg: a 1:1 call, or a group call we placed
+// (DialGroup), whose audio is meowcaller's mix of the members (m8-plan D44). meowcaller
+// pushes received audio into the rx ring (from its relay goroutine) and pulls outbound
+// audio from a Switch set by Play (on its 60 ms ticker); both sides stay non-blocking.
+// It is also the call's bridge.VideoSource (video.go) and bridge.VideoTarget (send.go),
+// and the only sender of its video stanzas; it reads the call's group roster (group.go).
 type Leg struct {
 	call     control
 	mc       *meowcaller.Call // the wired call; nil in tests
+	id       string           // its call ID; "" in tests
 	log      zerolog.Logger
 	rx       *media.Ring
 	tx       media.Switch
@@ -44,9 +46,12 @@ type Leg struct {
 	mu          sync.Mutex
 	localReason string
 	reason      string
+	acceptedBy  string // what closed accepted (AcceptedByAccept, …)
 
 	// Video (video.go).
 	video   media.VideoSwitch // the peer's frames, to SendVideoTo's sink
+	vout    sync.Mutex        // orders what reaches video's sink against escalated
+	grouped bool              // under vout: a 1:1 call turned into a group call, no video (D59)
 	stanzas queue             // our video stanzas, sent in order (D18)
 	vmu     sync.Mutex
 	vrx     media.VideoRxStats // since the previous VideoStats; VideoCall is IsVideo when wired
@@ -58,6 +63,11 @@ type Leg struct {
 	snd     sender
 	request func()      // VideoIn's requestKeyframe; nil before VideoIn
 	idle    *time.Timer // the sender's idle timer (D29); nil until first armed
+
+	// The group roster (group.go, m8-plan D59).
+	group  bool // a group call we placed (DialGroup); false for a 1:1 call, also one turned into a group call
+	gmu    sync.Mutex
+	roster Roster
 }
 
 // control is what the Leg does to a wired *meowcaller.Call (an interface so the
@@ -82,14 +92,21 @@ var (
 	_ bridge.WAVideo     = (*Leg)(nil)
 )
 
-// NewLeg wires a call's audio, video and lifecycle, for both directions. Do it before
-// Answer so nothing is missed; an outgoing call can only be wired after meowcaller placed
-// it (see Session.Dial). Until Play is called the call sends silence; until SendVideoTo
-// the peer's video is dropped; until VideoIn we send no video (and a video call
-// announces our camera off sendIdle after the answer, D40).
+// NewLeg wires a 1:1 call's audio, video and lifecycle, for both directions. Do it
+// before Answer so nothing is missed; an outgoing call can only be wired after meowcaller
+// placed it (see Session.Dial). Until Play is called the call sends silence; until
+// SendVideoTo the peer's video is dropped; until VideoIn we send no video (and a video
+// call announces our camera off sendIdle after the answer, D40). If the contact turns
+// the call into a group call, video stops both ways (m8-plan D59).
 func NewLeg(call *meowcaller.Call, rx RingConfig, log zerolog.Logger) *Leg {
+	return wireLeg(call, rx, log, false)
+}
+
+// wireLeg is NewLeg, for a group call we placed if group (DialGroup).
+func wireLeg(call *meowcaller.Call, rx RingConfig, log zerolog.Logger, group bool) *Leg {
 	l := newLeg(call, rx, log)
-	l.mc = call
+	l.mc, l.id = call, call.ID()
+	l.group = group
 	call.Receive(sinkAdapter{l.rx})
 	// Once only: Player.Play closes the previous source. Play switches upstream instead.
 	call.Play(l.src)
@@ -102,6 +119,8 @@ func NewLeg(call *meowcaller.Call, rx RingConfig, log zerolog.Logger) *Leg {
 	call.OnEnd(func(reason string) { l.finish(remoteReason(reason)) })
 	// Fires only for outgoing calls, and replays an accept that came before this.
 	call.OnPeerAccept(l.markAccepted)
+	// Replays the latest roster, an outgoing group call's seed of its targets.
+	call.OnGroupState(l.groupState)
 	return l
 }
 
@@ -128,7 +147,8 @@ func newLeg(call control, rx RingConfig, log zerolog.Logger) *Leg {
 }
 
 // mediaReady is meowcaller's OnReady (once media flows; at now): Ready closes, a video
-// call's peer video can start, and our camera's sender learns it (D29's open).
+// call's peer video can start, and our camera's sender learns it (D29's open). In a
+// group call a member's media is also a join (m8-plan D59).
 func (l *Leg) mediaReady(now time.Time) {
 	l.once.Do(func() {
 		l.log.Info().Msg("whatsapp media flowing (first inbound packet decoded)")
@@ -141,7 +161,13 @@ func (l *Leg) mediaReady(now time.Time) {
 		}
 		l.sendEvent(func(s *sender) step { return s.mediaReady(video) })
 	})
+	if l.group {
+		l.acceptBy(AcceptedByMedia)
+	}
 }
+
+// CallID is the WhatsApp call's ID, as the Leg's log lines name it ("" in tests).
+func (l *Leg) CallID() string { return l.id }
 
 // Call is the wired meowcaller call, for wa-test's -start-video probe only (IsVideo,
 // StartVideo and its StopVideo; m7-plan S9 removes it). Every callback, every frame and
@@ -168,14 +194,26 @@ func (l *Leg) Reject() error { return l.end("rejected", l.call.Reject) }
 func (l *Leg) Ready() <-chan struct{} { return l.ready }
 
 // Accepted is closed when the peer accepts an outgoing call (meowcaller's
-// OnPeerAccept, the only answer signal); never for an incoming one.
+// OnPeerAccept, a 1:1 call's only answer signal); for a group call also at a member's
+// join in the roster or its media, whichever comes first (m8-plan D59, R100; AcceptedBy
+// says which). Never for an incoming call.
 func (l *Leg) Accepted() <-chan struct{} { return l.accepted }
 
-// markAccepted runs on whatsmeow's event goroutine: it closes the channel, and our
-// camera may be sent (D29's open).
-func (l *Leg) markAccepted() {
+// markAccepted is meowcaller's OnPeerAccept, on whatsmeow's event goroutine.
+func (l *Leg) markAccepted() { l.acceptBy(AcceptedByAccept) }
+
+// acceptBy closes Accepted, once, for by's reason, and our camera may be sent (D29's
+// open).
+func (l *Leg) acceptBy(by string) {
 	l.accept.Do(func() {
-		l.log.Info().Msg("whatsapp peer accepted the call")
+		ev := l.log.Info()
+		if l.group {
+			ev = ev.Str("by", by)
+		}
+		ev.Msg("whatsapp peer accepted the call")
+		l.mu.Lock()
+		l.acceptedBy = by
+		l.mu.Unlock()
 		close(l.accepted)
 		l.sendEvent(func(s *sender) step { return s.answer() })
 	})

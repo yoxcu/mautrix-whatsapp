@@ -166,7 +166,8 @@ type fakeCall struct {
 	connectErr error
 	connect    func(ctx context.Context) // runs inside ConnectMedia, if set
 	noMembers  bool                      // Ring finds nobody to ring
-	service    []id.UserID               // IsService
+	service    []id.UserID               // not For
+	callers    func(id.UserID) bool      // For's callers (Matrix.WithCallers); nil = every human
 	stats      MatrixStats               // what Stats returns
 	bound      chan struct{}
 	rang       chan time.Duration // gets the lifetime of every Ring
@@ -215,8 +216,10 @@ func (c *fakeCall) EndReason() string {
 	defer c.mu.Unlock()
 	return c.reason
 }
-func (c *fakeCall) Self() id.UserID               { return self }
-func (c *fakeCall) IsService(user id.UserID) bool { return slices.Contains(c.service, user) }
+func (c *fakeCall) Self() id.UserID { return self }
+func (c *fakeCall) For(user id.UserID) bool {
+	return user != self && !slices.Contains(c.service, user) && (c.callers == nil || c.callers(user))
+}
 func (c *fakeCall) ConnectMedia(ctx context.Context) error {
 	c.step("connect")
 	if c.connect != nil {

@@ -1,12 +1,16 @@
 package meowcaller
 
 import (
+	"bytes"
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/purpshell/meowcaller/signaling"
 	"github.com/rs/zerolog"
+	"go.mau.fi/whatsmeow"
 	waBinary "go.mau.fi/whatsmeow/binary"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 )
 
@@ -101,6 +105,62 @@ func TestInitialGroupAckPublishesAuthoritativeRoster(t *testing.T) {
 	if got.JID != participant || got.State != "connected" ||
 		len(got.Devices) != 1 || got.Devices[0].PID != 4 || !got.Devices[0].HasPID {
 		t.Fatalf("participant state = %#v", got)
+	}
+}
+
+func TestGroupStateMarksSelfAsGroupCallTargetsDoes(t *testing.T) {
+	// Source of truth: https://github.com/purpshell/meowcaller/blob/c52f804a98140e46516e91a9d2495f174f894a2a/datasheets/api-initial-group-call.md#L108-L115
+	eng, call, creator := testGroupEngine("GROUP")
+	eng.calls["GROUP"].direction = CallDirectionOutgoing
+	selfPN := types.NewADJID("15550000001", 0, 4)
+	selfLID := types.NewADJID("100000000000001", 0, 4)
+	eng.c.ownGroupJIDs = func() []types.JID { return []types.JID{selfPN, selfLID} }
+	member := types.NewJID("200", types.HiddenUserServer)
+	user := func(jid types.JID, pn string, deviceUser string) waBinary.Node {
+		attrs := waBinary.Attrs{"jid": jid, "state": "connected"}
+		if pn != "" {
+			attrs["user_pn"] = types.NewJID(pn, types.DefaultUserServer)
+		}
+		return waBinary.Node{Tag: "user", Attrs: attrs, Content: []waBinary.Node{{
+			Tag: "device", Attrs: waBinary.Attrs{"jid": types.NewADJID(deviceUser, 0, 3), "pid": "4"},
+		}}}
+	}
+	ack := &waBinary.Node{
+		Tag:   "ack",
+		Attrs: waBinary.Attrs{"class": "call", "type": "offer", "id": "REQUEST"},
+		Content: []waBinary.Node{{
+			Tag: "group_info",
+			Attrs: waBinary.Attrs{
+				"call-id": "GROUP", "call-creator": creator,
+				"transaction-id": "7", "connected-limit": "32",
+				"media": "audio", "joinable": "1",
+			},
+			Content: []waBinary.Node{
+				user(selfLID.ToNonAD(), "", selfLID.User),
+				user(member, "15550000002", member.User),
+				user(types.NewJID("300", types.HiddenUserServer), selfPN.User, "300"),
+			},
+		}},
+	}
+
+	eng.onCallAck(ack)
+
+	state, ok := call.GroupState()
+	if !ok || len(state.Participants) != 3 {
+		t.Fatalf("group state = %#v, present=%v", state, ok)
+	}
+	for i, want := range []bool{true, false, true} {
+		if got := state.Participants[i].Self; got != want {
+			t.Errorf("participant %d Self = %v, want %v", i, got, want)
+		}
+	}
+	targets := remoteGroupCallTargets([]types.GroupParticipant{
+		{JID: selfLID.ToNonAD(), LID: selfLID.ToNonAD()},
+		{JID: member, LID: member},
+		{JID: types.NewJID("300", types.HiddenUserServer), PhoneNumber: selfPN.ToNonAD()},
+	}, eng.c.groupSelfJIDs())
+	if len(targets) != 1 || targets[0] != member {
+		t.Fatalf("targets = %v; the roster rule and Self disagree", targets)
 	}
 }
 
@@ -286,5 +346,164 @@ func TestInviteDeviceCapabilityCopiesNegotiatedValue(t *testing.T) {
 	raw[0] = 0xff
 	if got.Capability[0] != 1 {
 		t.Fatal("negotiated capability aliases stanza bytes")
+	}
+}
+
+// testGroupInvite is testGroupEngine's incoming group call with our own LID, a debug
+// logger into the returned buffer and a sendCallNode that records every node.
+func testGroupInvite() (*engine, *Call, types.JID, *bytes.Buffer, *[]waBinary.Node) {
+	eng, call, creator := testGroupEngine("GROUP")
+	var buf bytes.Buffer
+	eng.c.log = zerolog.New(&buf).Level(zerolog.DebugLevel)
+	eng.c.wa = &whatsmeow.Client{Store: &store.Device{LID: types.NewJID("1", types.HiddenUserServer)}}
+	var sent []waBinary.Node
+	eng.sendCallNode = func(_ context.Context, node waBinary.Node) error {
+		sent = append(sent, node)
+		return nil
+	}
+	return eng, call, creator, &buf, &sent
+}
+
+// rekeyGroupUpdate is a <call><group_update> whose roster asks for a new key epoch.
+func rekeyGroupUpdate(creator types.JID, transactionID string) *waBinary.Node {
+	return &waBinary.Node{
+		Tag: "call",
+		Attrs: waBinary.Attrs{
+			"from": types.NewJID("GROUP", "call"), "id": "UPDATE" + transactionID, "t": "1",
+		},
+		Content: []waBinary.Node{{
+			Tag:   "group_update",
+			Attrs: waBinary.Attrs{"call-id": "GROUP", "call-creator": creator},
+			Content: []waBinary.Node{{
+				Tag: "group_info",
+				Attrs: waBinary.Attrs{
+					"call-id": "GROUP", "call-creator": creator,
+					"transaction-id": transactionID, "connected-limit": "32",
+					"media": "audio", "rekey": "1",
+				},
+			}},
+		}},
+	}
+}
+
+func TestUnansweredGroupInviteStartsNoMedia(t *testing.T) {
+	eng, call, _, buf, _ := testGroupInvite()
+	m := eng.calls["GROUP"]
+	m.hasGroupEpoch = true
+	m.groupRawEpoch = make([]byte, 32)
+	// A relay without a usable endpoint: past the answer gate, groupRelayData is the
+	// next prerequisite, so the test sees the gate open without dialling a relay.
+	m.groupUpdate = &groupCallUpdate{CallID: "GROUP", Relay: &groupCallRelay{}}
+
+	eng.maybeStartMedia("GROUP")
+	if m.started || !strings.Contains(buf.String(), "group media waits for Answer") {
+		t.Fatalf("unanswered invite: started=%v, log:\n%s", m.started, buf)
+	}
+	buf.Reset()
+	if err := call.Answer(); err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	if strings.Contains(buf.String(), "waits for Answer") ||
+		!strings.Contains(buf.String(), "group media is waiting for an authoritative relay") {
+		t.Fatalf("answered invite did not pass the answer gate, log:\n%s", buf)
+	}
+}
+
+func TestOutgoingGroupCallMediaSkipsAnswerGate(t *testing.T) {
+	eng, _, _, buf, _ := testGroupInvite()
+	m := eng.calls["GROUP"]
+	m.direction = CallDirectionOutgoing
+	m.hasGroupEpoch = true
+	m.groupRawEpoch = make([]byte, 32)
+	m.groupUpdate = &groupCallUpdate{CallID: "GROUP", Relay: &groupCallRelay{}}
+
+	eng.maybeStartMedia("GROUP")
+	if strings.Contains(buf.String(), "waits for Answer") ||
+		!strings.Contains(buf.String(), "group media is waiting for an authoritative relay") {
+		t.Fatalf("outgoing group call met the answer gate, log:\n%s", buf)
+	}
+}
+
+func TestUnansweredGroupInviteSendsNoRekey(t *testing.T) {
+	eng, call, creator, buf, sent := testGroupInvite()
+
+	eng.onUnknownCallEvent(rekeyGroupUpdate(creator, "2"))
+	if state, _ := call.GroupState(); state.TransactionID != 2 {
+		t.Fatalf("roster transaction = %d, want 2 (the update still applies)", state.TransactionID)
+	}
+	if len(*sent) != 0 || strings.Contains(buf.String(), "group rekey fanout failed") ||
+		!strings.Contains(buf.String(), "group rekey request deferred until Answer") {
+		t.Fatalf("unanswered invite: %d nodes sent, log:\n%s", len(*sent), buf)
+	}
+
+	if err := call.Answer(); err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	buf.Reset()
+	// The roster has no other connected device, so the fanout that now runs stops
+	// with its own error before it encrypts anything.
+	eng.onUnknownCallEvent(rekeyGroupUpdate(creator, "3"))
+	if !strings.Contains(buf.String(), "group rekey has no remote connected devices") {
+		t.Fatalf("answered invite did not fan out the requested epoch, log:\n%s", buf)
+	}
+}
+
+func TestGroupRekeyRequestedBeforeAnswerFansOutAtAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		group bool
+	}{
+		{"group invite", true},
+		// The caller adds someone while the 1:1 call still rings at us.
+		{"1:1 call that turns group while ringing", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, call, creator, buf, sent := testGroupInvite()
+			eng.calls["GROUP"].group = tc.group
+			eng.onUnknownCallEvent(rekeyGroupUpdate(creator, "2"))
+			eng.onUnknownCallEvent(rekeyGroupUpdate(creator, "3"))
+			m := eng.calls["GROUP"]
+			if len(*sent) != 0 || m.pendingRekey == nil || m.pendingRekey.TransactionID != 3 ||
+				strings.Contains(buf.String(), "group rekey has no remote connected devices") {
+				t.Fatalf("unanswered call: %d nodes sent, pending %+v, log:\n%s", len(*sent), m.pendingRekey, buf)
+			}
+
+			buf.Reset()
+			if err := call.Answer(); err != nil {
+				t.Fatalf("Answer: %v", err)
+			}
+			// The roster has no other connected device, so the fanout of the kept request
+			// stops with its own error before it encrypts anything.
+			if m.pendingRekey != nil || strings.Count(buf.String(), "group rekey has no remote connected devices") != 1 {
+				t.Fatalf("Answer did not fan out the request once, pending %+v, log:\n%s", m.pendingRekey, buf)
+			}
+		})
+	}
+}
+
+func TestOutgoingGroupCallFansOutRekey(t *testing.T) {
+	eng, _, creator, buf, _ := testGroupInvite()
+	eng.calls["GROUP"].direction = CallDirectionOutgoing
+
+	eng.onUnknownCallEvent(rekeyGroupUpdate(creator, "2"))
+	if strings.Contains(buf.String(), "deferred until Answer") ||
+		!strings.Contains(buf.String(), "group rekey has no remote connected devices") {
+		t.Fatalf("outgoing group call skipped the fanout, log:\n%s", buf)
+	}
+}
+
+func TestAnsweredDirectCallThatTurnsGroupFansOutRekey(t *testing.T) {
+	// A 1:1 call becomes a group call in place when the peer adds someone
+	// (applyGroupUpdate sets group); Answer's 1:1 branch already answered it.
+	eng, call, creator, buf, _ := testGroupInvite()
+	eng.calls["GROUP"].group = false
+	if err := call.Answer(); err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+
+	eng.onUnknownCallEvent(rekeyGroupUpdate(creator, "2"))
+	if !eng.calls["GROUP"].group || strings.Contains(buf.String(), "deferred until Answer") ||
+		!strings.Contains(buf.String(), "group rekey has no remote connected devices") {
+		t.Fatalf("escalated 1:1 call skipped the fanout, log:\n%s", buf)
 	}
 }

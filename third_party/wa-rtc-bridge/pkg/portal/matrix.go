@@ -54,13 +54,15 @@ func (h *Hub) forgetDevice(user id.UserID) {
 	delete(h.devices, user)
 }
 
-// joinCall joins room's call as user's call device with video's mode, marked for the
-// startup sweep from before the join; the caller unmarks it once the call is hung up.
+// joinCall joins room's call as user's call device with video's mode, for callers (nil:
+// any human, bridge.Matrix.WithCallers), marked for the startup sweep from before the
+// join; the caller unmarks it once the call is hung up.
 // The call is the core's own, so its optional interfaces (bridge.VideoSource,
 // bridge.VideoTarget) stay visible to bridge.Connect (m7-plan D37). A join refused for
 // an unknown device creates the device and joins once more.
 func (h *Hub) joinCall(ctx context.Context, l *login, room id.RoomID, user id.UserID, device id.DeviceID,
-	video bridge.VideoMode, log zerolog.Logger) (call bridge.MatrixCall, unmark func(), err error) {
+	video bridge.VideoMode, callers func(id.UserID) bool, log zerolog.Logger) (call bridge.MatrixCall, unmark func(),
+	err error) {
 	unmark = h.mark(l, marker{Room: room, User: user, Device: device})
 	for retried := false; ; retried = true {
 		cli, err := h.callClient(ctx, user, device)
@@ -68,7 +70,7 @@ func (h *Hub) joinCall(ctx context.Context, l *login, room id.RoomID, user id.Us
 			unmark()
 			return nil, nil, err
 		}
-		call, err := h.join(ctx, cli, room, video, log)
+		call, err := h.join(ctx, cli, room, video, callers, log)
 		if err == nil {
 			return call, unmark, nil
 		}
@@ -82,10 +84,12 @@ func (h *Hub) joinCall(ctx context.Context, l *login, room id.RoomID, user id.Us
 	}
 }
 
-// ensurePowerLevels gives the portal callLevels, as the bot, if it has stricter ones (a
-// portal from before the fork, never resynced): the same entries PowerLevels adds to new
-// portals. It keeps every other key of the event.
-func (h *Hub) ensurePowerLevels(ctx context.Context, room id.RoomID, log zerolog.Logger) error {
+// ensurePowerLevels gives the portal levels (Room.levels), as the bot, if it has stricter
+// ones: in a DM portal callLevels, the same entries PowerLevels adds to new portals (a
+// portal from before the fork, never resynced); in a group portal groupLevels, which
+// stay there for good (m8-plan D57). It keeps every other key of the event.
+func (h *Hub) ensurePowerLevels(ctx context.Context, room id.RoomID, levels map[event.Type]int,
+	log zerolog.Logger) error {
 	cli := h.d.NewClient(h.d.Bot)
 	var content map[string]any
 	if err := cli.StateEvent(ctx, room, event.StatePowerLevels, "", &content); err != nil {
@@ -104,7 +108,7 @@ func (h *Hub) ensurePowerLevels(ctx context.Context, room id.RoomID, log zerolog
 		events = map[string]any{}
 	}
 	var fixed []string
-	for t, level := range callLevels {
+	for t, level := range levels {
 		if pl.GetEventLevel(t) > level {
 			events[t.Type] = level
 			fixed = append(fixed, t.Type)

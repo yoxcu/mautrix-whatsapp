@@ -78,7 +78,8 @@ type sendTest struct {
 
 func newSendTest(t *testing.T, video bool) *sendTest {
 	var logs bytes.Buffer
-	l, f := newFakeCallLeg(&fakeCall{video: video}, zerolog.New(&logs))
+	// Synced: the stanza goroutine logs while the test's own callbacks (a roster) may.
+	l, f := newFakeCallLeg(&fakeCall{video: video}, zerolog.New(zerolog.SyncWriter(&logs)))
 	clk := &media.FakeClock{}
 	clk.Advance(time.Hour) // the sender's zero times mean "none yet"
 	l.clk = clk

@@ -1,12 +1,14 @@
 package portal
 
 import (
+	"slices"
 	"time"
 
 	up "go.mau.fi/util/configupgrade"
+	"maunium.net/go/mautrix/id"
 )
 
-// Config is the network.calls section of mautrix-whatsapp's config (m5-plan §2).
+// Config is the network.calls section of mautrix-whatsapp's config (m5-plan §2, m8-plan D65).
 type Config struct {
 	// Enabled bridges 1:1 voice and video calls; false is upstream behaviour (New returns nil).
 	Enabled bool `yaml:"enabled"`
@@ -17,6 +19,19 @@ type Config struct {
 	// RingRecipientPulse is how long the bot stays in the call, from Synapse's answer to
 	// its join; 0 = DefaultRingRecipientPulse.
 	RingRecipientPulse time.Duration `yaml:"ring_recipient_pulse"`
+	// GroupCalls switches on group calls in group portals (m8-plan D65).
+	GroupCalls GroupCalls `yaml:"group_calls"`
+}
+
+// GroupCalls is who may call WhatsApp groups from their group portals, and how far
+// (m8-plan D65): `call` there, the call button's hint and the call power levels.
+type GroupCalls struct {
+	// Users are the Matrix users whose logins may; empty = none, and group portals behave
+	// as without calls.
+	Users []id.UserID `yaml:"users"`
+	// Multi allows groups with 2 to 31 other members too (a WhatsApp group call); false
+	// = only groups with one other member, called 1:1 (D51).
+	Multi bool `yaml:"multi"`
 }
 
 // DefaultRingRecipientPulse is ExampleConfig's ring_recipient_pulse (a test keeps the two
@@ -40,6 +55,16 @@ calls:
     # How long the bot stays in the call, as a duration (1.5s, 2s). Measured from Synapse's answer to its join, so its
     # join and leave never reach Element X in the same sync (EC would then never see the bot and hang up at 90 s again).
     ring_recipient_pulse: 1.5s
+    # WhatsApp group calls from group portals: "!wa call" in a group portal rings you, and your answer calls the
+    # group on WhatsApp as a voice call. Not in group portals shared with another Matrix user's login or with a relay.
+    group_calls:
+        # The Matrix users whose logins may call their groups, e.g. ["@you:example.com"]. Empty = nobody: group
+        # portals stay as they are. A group portal's first call allows call memberships and call declines there
+        # for good (its power levels), which enables Element's call buttons in it.
+        users: []
+        # false = only groups with one other member, called 1:1. true = groups with up to 31 other members too:
+        # every member's phone rings.
+        multi: false
 `
 
 // UpgradeConfig copies the calls block from an existing config into the new one; the
@@ -50,10 +75,15 @@ func UpgradeConfig(h up.Helper) {
 	// A duration string only: yaml.v3 refuses an integer for a time.Duration, so one is
 	// dropped (the base's value stays) instead of stopping the bridge at startup.
 	h.Copy(up.Str, "calls", "ring_recipient_pulse")
+	h.Copy(up.List, "calls", "group_calls", "users")
+	h.Copy(up.Bool, "calls", "group_calls", "multi")
 	if h.GetBaseNode("calls") != nil { // the blank line above the block; yaml drops it otherwise
 		h.AddSpaceBeforeComment("calls")
 	}
 }
+
+// groupCalls reports whether user's logins may use group calls (D65).
+func (c Config) groupCalls(user id.UserID) bool { return slices.Contains(c.GroupCalls.Users, user) }
 
 // pulse is the configured pulse, defaulted.
 func (c Config) pulse() time.Duration {

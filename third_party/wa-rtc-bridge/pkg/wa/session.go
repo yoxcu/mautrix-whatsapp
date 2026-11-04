@@ -9,10 +9,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/purpshell/meowcaller"
+	"github.com/purpshell/meowcaller/signaling"
 	"github.com/rs/zerolog"
 	"go.mau.fi/whatsmeow"
 	waBinary "go.mau.fi/whatsmeow/binary"
@@ -29,10 +32,12 @@ const MaxOfferAge = 45 * time.Second
 // labelTimeout bounds Label's store lookups.
 const labelTimeout = 5 * time.Second
 
-// Session is one linked WhatsApp device with meowcaller attached.
+// Session is one linked WhatsApp device with meowcaller attached (Attach), or only
+// watched (Observe: Calls is nil).
 type Session struct {
 	WA    *whatsmeow.Client
 	Calls *meowcaller.Client
+	dial  dialer // Calls, the seam of Dial, DialGroup and GroupCallTargets; nil after Observe
 	log   zerolog.Logger
 	// signalling is the level of the offer and accept lines; see SetSignallingLevel.
 	signalling zerolog.Level
@@ -46,28 +51,53 @@ type Session struct {
 // meowcaller only logs that). Attach registers its own event handler and then
 // meowcaller's, so attach before registering handlers that may return false: whatsmeow
 // stops dispatching an event at the first one that does. It does not touch
-// store.DeviceProps; whoever pairs the device owns those globals.
+// store.DeviceProps; whoever pairs the device owns those globals. meowcaller names every
+// JID in its log lines and errors by LogJID (m8-plan D56).
 func Attach(cli *whatsmeow.Client, log zerolog.Logger) (*Session, error) {
 	if cli.IsConnected() {
 		return nil, errors.New("attach the call layer before connecting to WhatsApp")
 	}
-	s := &Session{WA: cli, log: log, signalling: zerolog.DebugLevel, offers: make(map[string]time.Time)}
-	// Registered before meowcaller's handler, so it runs first (whatsmeow dispatches in
-	// registration order) and the timestamp is known when OnIncomingCall fires.
-	cli.AddEventHandler(s.preHandle)
-	s.Calls = meowcaller.NewClient(cli, meowcaller.WithLogger(log.With().Str("mod", "meowcaller").Logger()))
+	// preHandle is registered before meowcaller's handler, so it runs first (whatsmeow
+	// dispatches in registration order) and the timestamp is known when OnIncomingCall fires.
+	s := newSession(cli, log, zerolog.DebugLevel)
+	// zerolog evaluates a field whatever the level: LogJID returns at once for a LID and
+	// reads the store only for a phone number.
+	logJID := func(j types.JID) string { return s.LogJID(cli.BackgroundEventCtx, j) }
+	s.Calls = meowcaller.NewClient(cli, meowcaller.WithLogger(log.With().Str("mod", "meowcaller").Logger()),
+		meowcaller.WithJIDFormatter(logJID))
+	s.dial = s.Calls
 	return s, nil
 }
 
+// Observe is a Session that only watches (wa-test -watch, m8-plan S0c): preHandle logs
+// every call stanza at Info, and no meowcaller client is attached, so the device sends
+// nothing of its own for a call; whatsmeow still acks each stanza. Calls is nil, so
+// OnIncomingCall and Dial are not for it. As with Attach, register it before handlers
+// that may return false.
+func Observe(cli *whatsmeow.Client, log zerolog.Logger) *Session {
+	return newSession(cli, log, zerolog.InfoLevel)
+}
+
+// newSession is Attach's and Observe's Session, without meowcaller, its preHandle
+// registered on cli; signalling is the level of the signalling lines.
+func newSession(cli *whatsmeow.Client, log zerolog.Logger, signalling zerolog.Level) *Session {
+	s := &Session{WA: cli, log: log, signalling: signalling, offers: make(map[string]time.Time)}
+	cli.AddEventHandler(s.preHandle)
+	return s
+}
+
 // SetSignallingLevel sets the level of the lines for every offer and accept stanza, from
-// any device (Debug after Attach; wa-test shows them). Call it before connecting.
+// any device, and for the stanzas meowcaller handles silently (Debug after Attach;
+// wa-test shows them). Call it before connecting.
 func (s *Session) SetSignallingLevel(level zerolog.Level) { s.signalling = level }
 
 // preHandle runs before meowcaller for every event. It records offer timestamps and the
 // caller's LID↔PN mapping, and logs the call stanzas meowcaller does not explain: which
-// device accepted, rejected or ended a call, and an offer's ended-shaped attributes. The
-// devices are named by LogJID.
+// device accepted, rejected or ended a call, an offer's ended-shaped attributes and its
+// group roster's counts, a group call's notice, and the rest by kind. Devices and
+// creators are named by LogJID, groups masked (m8-plan D56); never a roster's numbers.
 func (s *Session) preHandle(evt any) {
+	ctx := s.WA.BackgroundEventCtx
 	switch e := evt.(type) {
 	case *events.CallOffer:
 		s.mu.Lock()
@@ -84,21 +114,123 @@ func (s *Session) preHandle(evt any) {
 		// An ended-shaped offer (another device answered or declined) carries these;
 		// meowcaller logs it with its call ID only.
 		ended, reason := nodeAttr(e.Data, "is_call_ended"), nodeAttr(e.Data, "terminate_reason")
-		s.log.WithLevel(s.signalling).Str("call_id", e.CallID).Str("from", s.LogJID(s.WA.BackgroundEventCtx, e.From)).
-			Str("is_call_ended", ended).Str("terminate_reason", reason).Msg("whatsapp call offer")
+		ev := s.callLine(ctx, s.log.WithLevel(s.signalling), e.BasicCallMeta, e.Data, true).
+			Str("is_call_ended", ended).Str("terminate_reason", reason)
+		stanzaDetails(ev, e.Data).Msg("whatsapp call offer")
+	case *events.CallOfferNotice:
+		// A group call started (m8-plan D54, D56); mautrix-whatsapp posts its notice.
+		s.callLine(ctx, s.log.Info(), e.BasicCallMeta, e.Data, true).Str("media", e.Media).Str("type", e.Type).
+			Msg("whatsapp call notice")
 	case *events.CallAccept:
-		s.log.WithLevel(s.signalling).Str("call_id", e.CallID).Str("from", s.LogJID(s.WA.BackgroundEventCtx, e.From)).
+		s.callLine(ctx, s.log.WithLevel(s.signalling), e.BasicCallMeta, e.Data, false).
 			Msg("whatsapp call accepted by a device")
 	// Diagnostics only: meowcaller logs a reject without its reason, and ends the call
 	// on a reject or terminate from any of the peer's devices (meowcaller #25, #39).
 	case *events.CallReject:
-		s.log.Info().Str("call_id", e.CallID).Str("from", s.LogJID(s.WA.BackgroundEventCtx, e.From)).
-			Str("reason", nodeAttr(e.Data, "reason")).
+		s.callLine(ctx, s.log.Info(), e.BasicCallMeta, e.Data, false).Str("reason", nodeAttr(e.Data, "reason")).
 			Msg("whatsapp call rejected by a peer device")
 	case *events.CallTerminate:
-		s.log.Info().Str("call_id", e.CallID).Str("from", s.LogJID(s.WA.BackgroundEventCtx, e.From)).Str("reason", e.Reason).
+		s.callLine(ctx, s.log.Info(), e.BasicCallMeta, e.Data, false).Str("reason", e.Reason).
 			Msg("whatsapp call terminated by a peer device")
+	// meowcaller handles these silently; with it attached, the group control stanzas
+	// (group_update, enc_rekey, …) never reach whatsmeow's events.
+	case *events.CallPreAccept:
+		s.stanzaLine(ctx, "preaccept", e.BasicCallMeta, e.Data)
+	case *events.CallTransport:
+		s.stanzaLine(ctx, "transport", e.BasicCallMeta, e.Data)
+	case *events.CallRelayLatency:
+		s.stanzaLine(ctx, "relaylatency", e.BasicCallMeta, e.Data)
+	case *events.UnknownCallEvent:
+		kids := e.Node.GetChildren()
+		if len(kids) != 1 {
+			s.log.WithLevel(s.signalling).Str("from", s.LogJID(ctx, e.Node.AttrGetter().OptionalJIDOrEmpty("from"))).
+				Int("children", len(kids)).Msg("whatsapp call stanza")
+			return
+		}
+		child := &kids[0]
+		ag, cag := e.Node.AttrGetter(), child.AttrGetter()
+		s.stanzaLine(ctx, child.Tag, types.BasicCallMeta{From: ag.OptionalJIDOrEmpty("from"),
+			CallCreator: cag.OptionalJIDOrEmpty("call-creator"), CallID: cag.OptionalString("call-id"),
+			GroupJID: cag.OptionalJIDOrEmpty("group-jid")}, child)
 	}
+}
+
+// callLine adds what every call stanza line names: the call ID, the sending device and,
+// if creator, the call's creator by LogJID, and the group masked, from the stanza or
+// its <group_info>, when it names one.
+func (s *Session) callLine(ctx context.Context, ev *zerolog.Event, m types.BasicCallMeta, data *waBinary.Node, creator bool) *zerolog.Event {
+	ev = ev.Str("call_id", m.CallID).Str("from", s.LogJID(ctx, m.From))
+	if creator {
+		ev = ev.Str("creator", s.LogJID(ctx, m.CallCreator))
+	}
+	group := m.GroupJID
+	if info, ok := groupInfo(data); ok && group.IsEmpty() {
+		group = info.AttrGetter().OptionalJIDOrEmpty("group-jid")
+	}
+	if !group.IsEmpty() {
+		ev = ev.Str("group", s.LogJID(ctx, group))
+	}
+	return ev
+}
+
+// stanzaLine logs a call stanza of kind (its tag) that preHandle has no own line for.
+func (s *Session) stanzaLine(ctx context.Context, kind string, m types.BasicCallMeta, data *waBinary.Node) {
+	ev := s.callLine(ctx, s.log.WithLevel(s.signalling), m, data, true).Str("kind", kind)
+	stanzaDetails(ev, data).Msg("whatsapp call stanza")
+}
+
+// stanzaDetails adds what a group call's stanza carries, as counts and flags only:
+// whether it has a call key (<enc>), a <relay> and a <video> (a video call, as
+// meowcaller reads an offer), and its <group_info> roster: media, users, devices, users
+// by state, joinable. Never the roster's JIDs or user_pn (m8-plan D56).
+func stanzaDetails(ev *zerolog.Event, data *waBinary.Node) *zerolog.Event {
+	if data == nil {
+		return ev
+	}
+	_, enc := data.GetOptionalChildByTag("enc")
+	_, relay := data.GetOptionalChildByTag("relay")
+	ev = ev.Bool("enc", enc).Bool("relay", relay).Bool("video", signaling.OfferHasVideo(data))
+	info, ok := groupInfo(data)
+	ev = ev.Bool("group_info", ok)
+	if !ok {
+		return ev
+	}
+	users, devices, states := 0, 0, map[string]int{}
+	for _, u := range info.GetChildrenByTag("user") {
+		users++
+		devices += len(u.GetChildrenByTag("device"))
+		states[u.AttrGetter().OptionalString("state")]++
+	}
+	joinable := nodeAttr(data, "joinable") == "1" || info.AttrGetter().OptionalString("joinable") == "1"
+	return ev.Str("media", info.AttrGetter().OptionalString("media")).Int("users", users).Int("devices", devices).
+		Str("states", countsText(states)).Bool("joinable", joinable)
+}
+
+// countsText is a roster's members by state as the lines write them, sorted by state:
+// "connected:1,invited:2"; a member without one counts as "none".
+func countsText(states map[string]int) string {
+	byName := map[string]int{}
+	for k, n := range states {
+		byName[cmp.Or(k, "none")] += n
+	}
+	keys := make([]string, 0, len(byName))
+	for k := range byName {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	parts := make([]string, len(keys))
+	for i, k := range keys {
+		parts[i] = fmt.Sprintf("%s:%d", k, byName[k])
+	}
+	return strings.Join(parts, ",")
+}
+
+// groupInfo is data's <group_info> child, the roster of a group call's offer or update.
+func groupInfo(data *waBinary.Node) (waBinary.Node, bool) {
+	if data == nil {
+		return waBinary.Node{}, false
+	}
+	return data.GetOptionalChildByTag("group_info")
 }
 
 // OnIncomingCall registers the handler for fresh 1:1 offers; stale replayed offers and
@@ -108,21 +240,21 @@ func (s *Session) preHandle(evt any) {
 func (s *Session) OnIncomingCall(fn func(call *meowcaller.Call, offeredAt time.Time)) {
 	s.Calls.OnIncomingCall(func(call *meowcaller.Call) {
 		_, group := call.GroupState()
-		if at, ok := s.admit(call.ID(), s.LID(s.WA.BackgroundEventCtx, call.Peer()), group); ok {
+		if at, ok := s.admit(call.ID(), s.LogJID(s.WA.BackgroundEventCtx, call.Peer().ToNonAD()), group); ok {
 			fn(call, at)
 		}
 	})
 }
 
 // admit is OnIncomingCall's filter for an offer meowcaller surfaced: it consumes the
-// offer's timestamp and reports whether the offer is fresh and 1:1. peer is the caller's
-// LID, for the log.
-func (s *Session) admit(callID string, peer types.JID, group bool) (offeredAt time.Time, ok bool) {
+// offer's timestamp and reports whether the offer is fresh and 1:1. peer is the caller
+// by LogJID, for the log.
+func (s *Session) admit(callID, peer string, group bool) (offeredAt time.Time, ok bool) {
 	s.mu.Lock()
 	at, known := s.offers[callID]
 	delete(s.offers, callID)
 	s.mu.Unlock()
-	log := s.log.With().Str("call_id", callID).Str("peer", peer.String()).Logger()
+	log := s.log.With().Str("call_id", callID).Str("peer", peer).Logger()
 	if !known {
 		log.Warn().Msg("offer timestamp unknown; treating call as fresh")
 		at = time.Now()
@@ -170,17 +302,28 @@ func resolved(number string, resp []types.IsOnWhatsAppResponse) (types.JID, erro
 // is closed when the callee accepts, Done when the call ends unanswered (rejected, the
 // callee's terminate, refused by the server). meowcaller starts media at the offer ack,
 // while it still rings: the leg's source is pulled (silence until Play) from then on.
-// Dial fails if any one of the callee's devices cannot be keyed.
+// Dial fails if any one of the callee's devices cannot be keyed. meowcaller's error is
+// wrapped in the masking error (m8-plan D56): its text names no number or group.
 func (s *Session) Dial(ctx context.Context, jid types.JID, video bool, log zerolog.Logger) (*Leg, error) {
-	call, err := s.Calls.CallWithOptions(ctx, jid.String(), meowcaller.CallOptions{Video: video})
+	call, err := s.dial.CallWithOptions(ctx, jid.String(), meowcaller.CallOptions{Video: video})
+	if err != nil {
+		return nil, maskErr(fmt.Errorf("place call: %w", err))
+	}
+	leg, err := wired(call, false, log)
 	if err != nil {
 		return nil, fmt.Errorf("place call: %w", err)
 	}
+	return leg, nil
+}
+
+// wired is the Leg of a call we placed (a group call if group), or an error if WhatsApp
+// ended it already.
+func wired(call *meowcaller.Call, group bool, log zerolog.Logger) (*Leg, error) {
 	// meowcaller cannot take callbacks before the call starts, and OnEnd does not replay:
 	// an error ack between Call returning and the wiring ends the call unseen.
-	leg := NewLeg(call, DefaultRing, log.With().Str("call_id", call.ID()).Logger())
+	leg := wireLeg(call, DefaultRing, log.With().Str("call_id", call.ID()).Logger(), group)
 	if call.State() == meowcaller.CallPhaseEnded {
-		return nil, errors.New("place call: WhatsApp ended the call at once (probably refused the offer; reason lost)")
+		return nil, errors.New("WhatsApp ended the call at once (probably refused the offer; reason lost)")
 	}
 	return leg, nil
 }
@@ -194,9 +337,11 @@ func nodeAttr(data *waBinary.Node, name string) string {
 	return data.AttrGetter().OptionalString(name)
 }
 
-// LID is the peer jid as the call logs name it: never by its number (m5-plan §10). That
-// is jid without its device unless it is a phone-number JID (also a hosted device's,
-// @hosted), whose LID is looked up in the store; the empty JID if none is known.
+// LID is the account jid names, by its LID and without its device (m5-plan §10): jid
+// itself unless it is a phone-number JID (also a hosted device's, @hosted), whose LID is
+// looked up in the store; the empty JID if none is known. Any other JID, a group's too,
+// is kept as it is: LID is for comparing accounts (wa-test's -from); a line names a JID
+// by LogJID.
 func (s *Session) LID(ctx context.Context, jid types.JID) types.JID {
 	jid = jid.ToNonAD()
 	if !phoneNumberJID(jid) {
@@ -212,13 +357,24 @@ func (s *Session) LID(ctx context.Context, jid types.JID) types.JID {
 	return lid
 }
 
-// LogJID is jid (a device or a user) as the logs name it, never by its number (m5-plan
-// §10): a phone-number JID (phoneNumberJID) becomes its stored LID, with jid's device,
-// or, with no LID known, the number's logid.Hash ("pn-<hash>@s.whatsapp.net"). Other
-// JIDs (LIDs) are kept as they are.
+// callServer is the server of a call's own JID, <call ID>@call (the from of meowcaller's
+// group stanzas).
+const callServer = "call"
+
+// LogJID is jid (a device, a user, a group) as the logs name it, never by a number
+// (m5-plan §10, m8-plan D56); it is the one rule for every line that names a JID. A LID
+// (@lid, @hosted.lid) and a call's own JID are kept. A phone-number JID (phoneNumberJID)
+// becomes its stored LID, with jid's device, or, with no LID known, the number's
+// logid.Hash ("pn-<hash>@s.whatsapp.net"). Any other JID, a group's (an old-style group
+// ID starts with its creator's number) or one of a server not named here (c.us, …), is
+// logid.Mask of its text, as in an error that names it: "pn-<hash>@g.us", an old-style
+// ID "pn-<hash>-pn-<hash>@g.us" (its creation time is a digit run too).
 func (s *Session) LogJID(ctx context.Context, jid types.JID) string {
-	if !phoneNumberJID(jid) {
+	switch {
+	case jid.Server == types.HiddenUserServer, jid.Server == types.HostedLIDServer, jid.Server == callServer:
 		return jid.String()
+	case !phoneNumberJID(jid):
+		return logid.Mask(jid.String())
 	}
 	if lid := s.LID(ctx, jid); !lid.IsEmpty() {
 		lid.Device = jid.Device

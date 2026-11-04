@@ -403,7 +403,7 @@ func TestAdmit(t *testing.T) {
 		{"group", true, false, "ignoring group call offer"},
 		{"unknown", false, true, "offer timestamp unknown; treating call as fresh"},
 	} {
-		if _, ok := f.sess.admit(c.id, peerLID, c.group); ok != c.want {
+		if _, ok := f.sess.admit(c.id, peerLID.String(), c.group); ok != c.want {
 			t.Errorf("%s: admitted %v, want %v", c.id, ok, c.want)
 		}
 		if c.msg != "" && len(f.lines(t, c.msg)) != 1 {
@@ -562,4 +562,158 @@ func TestLabelText(t *testing.T) {
 			t.Errorf("%q %q: got %q, want %q", c.name, c.number, got, c.want)
 		}
 	}
+}
+
+// Group call fixtures (m8-plan §5.1): 15-digit LIDs, which must survive, and a fake
+// number and group IDs, which must never be logged; checked as exact strings.
+var (
+	memberLID  = types.JID{User: "123456789012345", Server: types.HiddenUserServer}
+	memberPN   = types.NewJID("4917312345678", types.DefaultUserServer)
+	oldGroup   = types.NewJID(memberPN.User+"-1600000000", types.GroupServer) // creator's number - creation time
+	newGroup   = types.NewJID("120363000000000001", types.GroupServer)
+	leakedText = []string{memberPN.User, "1600000000", newGroup.User}
+)
+
+// groupRoster is a <group_info> as a group offer or update carries it: us invited, the
+// creator connected with two devices, one member by phone number with its user_pn.
+func groupRoster(group types.JID) waBinary.Node {
+	dev := func(jid types.JID, pid string) waBinary.Node {
+		return waBinary.Node{Tag: "device", Attrs: waBinary.Attrs{"jid": jid, "pid": pid}}
+	}
+	return waBinary.Node{Tag: "group_info", Attrs: waBinary.Attrs{"transaction-id": "3", "media": "audio",
+		"connected-limit": "32", "joinable": "1", "group-jid": group}, Content: []waBinary.Node{
+		{Tag: "user", Attrs: waBinary.Attrs{"jid": peerLID, "state": "connected"},
+			Content: []waBinary.Node{dev(peerDev, "1"), dev(types.JID{User: peerLID.User, Device: 4, Server: peerLID.Server}, "2")}},
+		{Tag: "user", Attrs: waBinary.Attrs{"jid": ownLID.ToNonAD(), "state": "invited"}},
+		{Tag: "user", Attrs: waBinary.Attrs{"jid": memberPN, "user_pn": memberPN, "state": "invited"},
+			Content: []waBinary.Node{dev(types.NewADJID(memberPN.User, 0, 2), "")}},
+	}}
+}
+
+// noLeak fails if logs carry a fixture number or group ID.
+func noLeak(t *testing.T, logs []byte) {
+	t.Helper()
+	for _, s := range leakedText {
+		if bytes.Contains(logs, []byte(s)) {
+			t.Errorf("%q logged:\n%s", s, logs)
+		}
+	}
+}
+
+// LogJID masks a group's ID as logid.Mask masks it in a text; LID keeps a group as it
+// is (LID compares accounts, it names nothing in a log).
+func TestGroupLogJID(t *testing.T) {
+	f := newFixture(t, nil)
+	for _, c := range []struct {
+		name string
+		jid  types.JID
+		want string
+	}{
+		{"new-style group", newGroup, "pn-" + logid.Hash(newGroup.User) + "@g.us"},
+		{"old-style group", oldGroup, "pn-" + logid.Hash(memberPN.User) + "-pn-" + logid.Hash("1600000000") + "@g.us"},
+	} {
+		if got := f.sess.LogJID(context.Background(), c.jid); got != c.want {
+			t.Errorf("%s: LogJID %q, want %q", c.name, got, c.want)
+		}
+		if got := f.sess.LID(context.Background(), c.jid); got != c.jid {
+			t.Errorf("%s: LID %v, want the group as it is", c.name, got)
+		}
+		if got := logid.Mask("call to " + c.jid.String()); got != "call to "+c.want {
+			t.Errorf("%s: Mask %q differs from LogJID %q", c.name, got, c.want)
+		}
+		noLeak(t, []byte(f.sess.LogJID(context.Background(), c.jid)))
+	}
+	// The servers LogJID keeps (LIDs, a call's own JID) and one it does not know, which
+	// is masked as a text: one rule for every JID, -watch's call-log records included.
+	for _, c := range []struct {
+		name string
+		jid  types.JID
+		want string
+	}{
+		{"15-digit LID", memberLID, memberLID.String()},
+		{"hosted LID", types.JID{User: memberLID.User, Device: 99, Server: types.HostedLIDServer}, memberLID.User + ":99@hosted.lid"},
+		{"call", types.NewJID("C1234567890ABCDEF", callServer), "C1234567890ABCDEF@call"},
+		{"legacy number", types.NewJID(memberPN.User, types.LegacyUserServer), "pn-" + logid.Hash(memberPN.User) + "@c.us"},
+		{"empty", types.EmptyJID, ""},
+	} {
+		if got := f.sess.LogJID(context.Background(), c.jid); got != c.want {
+			t.Errorf("%s: LogJID %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// A group call's offer_notice gets an Info line in the bridge (m8-plan D56), the group
+// masked, the creator by LID, never the caller_pn; a full group offer's line counts its
+// roster. 1:1 lines keep their fields.
+func TestGroupCallLines(t *testing.T) {
+	f := newFixture(t, nil)
+	f.mem.lidPN[peerLID] = peerPN
+	f.receive(stanza("offer_notice", "C1", peerDev, waBinary.Attrs{"group-jid": oldGroup, "media": "video",
+		"type": "group", "caller_pn": memberPN}))
+	f.receive(f.offer(t, "C2", time.Now(), waBinary.Attrs{"joinable": "1"}, groupRoster(newGroup)))
+	f.receive(f.offer(t, "C3", time.Now(), nil, waBinary.Node{Tag: "video"})) // a 1:1 video call
+	masked := func(g types.JID) string { return f.sess.LogJID(context.Background(), g) }
+
+	if !hasLine(f.lines(t, "whatsapp call notice"), zerolog.InfoLevel, map[string]string{"from": peerDev.String(),
+		"creator": peerLID.String(), "group": masked(oldGroup), "media": "video", "type": "group"}) {
+		t.Errorf("no notice line in:\n%s", f.logs)
+	}
+	offers := map[any]map[string]any{}
+	for _, l := range f.lines(t, "whatsapp call offer") {
+		offers[l["call_id"]] = l
+	}
+	for id, want := range map[string]map[string]any{
+		"C2": {"level": "debug", "from": peerDev.String(), "creator": peerLID.String(), "group": masked(newGroup),
+			"group_info": true, "enc": true, "relay": false, "video": false, "media": "audio", "users": 3.0,
+			"devices": 3.0, "states": "connected:1,invited:2", "joinable": true},
+		"C3": {"level": "debug", "group_info": false, "enc": true, "video": true},
+	} {
+		for k, v := range want {
+			if offers[id][k] != v {
+				t.Errorf("offer %s line %s = %v, want %v (line %v)", id, k, offers[id][k], v, offers[id])
+			}
+		}
+	}
+	noLeak(t, f.logs.Bytes())
+}
+
+// Observe attaches no meowcaller client (no node handler hooked, Calls nil) and logs
+// every call stanza at Info: the ones meowcaller would swallow (group_update) by kind,
+// with their roster's counts. Nothing names a number or a group's ID.
+func TestObserve(t *testing.T) {
+	m := &memStore{}
+	cli := whatsmeow.NewClient(newDevice(ownJID, m), waLog.Noop)
+	cli.SynchronousAck = true
+	before := nodeHandlers(t, cli)
+	var logs bytes.Buffer
+	sess := Observe(cli, zerolog.New(&logs))
+	if after := nodeHandlers(t, cli); !reflect.DeepEqual(after, before) || sess.Calls != nil {
+		t.Fatalf("Observe hooked meowcaller: handlers changed %v, calls %v", !reflect.DeepEqual(after, before), sess.Calls)
+	}
+	f := &fixture{sess: sess, mem: m, logs: &logs}
+	update := stanza("group_update", "C1", types.NewJID("C1", "call"), waBinary.Attrs{"rekey": "1"})
+	update.Content = []waBinary.Node{{Tag: "group_update", Attrs: update.GetChildren()[0].Attrs,
+		Content: []waBinary.Node{groupRoster(oldGroup)}}}
+	f.receive(stanza("offer_notice", "C1", memberPN, waBinary.Attrs{"group-jid": oldGroup, "media": "audio", "type": "group"}))
+	f.receive(stanza("preaccept", "C1", peerDev, nil))
+	f.receive(update)
+	f.receive(stanza("enc_rekey", "C1", peerDev, nil))
+	f.receive(stanza("terminate", "C1", peerDev, waBinary.Attrs{"group-jid": oldGroup, "reason": "group_call_ended"}))
+
+	group := sess.LogJID(context.Background(), oldGroup)
+	for _, w := range []struct {
+		msg    string
+		fields map[string]string
+	}{
+		{"whatsapp call notice", map[string]string{"from": "pn-" + logid.Hash(memberPN.User) + "@s.whatsapp.net", "group": group, "media": "audio"}},
+		{"whatsapp call stanza", map[string]string{"kind": "preaccept", "from": peerDev.String()}},
+		{"whatsapp call stanza", map[string]string{"kind": "group_update", "from": "C1@call", "group": group, "media": "audio", "states": "connected:1,invited:2"}},
+		{"whatsapp call stanza", map[string]string{"kind": "enc_rekey", "creator": peerLID.String()}},
+		{"whatsapp call terminated by a peer device", map[string]string{"group": group, "reason": "group_call_ended"}},
+	} {
+		if !hasLine(f.lines(t, w.msg), zerolog.InfoLevel, w.fields) {
+			t.Errorf("no Info line %q with %v in:\n%s", w.msg, w.fields, &logs)
+		}
+	}
+	noLeak(t, logs.Bytes())
 }

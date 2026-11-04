@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -88,7 +89,9 @@ func TestConfig(t *testing.T) {
 	if err := yaml.Unmarshal([]byte(mawExample+ExampleConfig), &cfg); err != nil {
 		t.Fatal(err)
 	}
-	if want := (Config{RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse}); cfg.Calls != want {
+	want := Config{RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse,
+		GroupCalls: GroupCalls{Users: []id.UserID{}}} // the example's users: []
+	if !reflect.DeepEqual(cfg.Calls, want) {
 		t.Errorf("example config = %+v, want %+v", cfg.Calls, want)
 	}
 	if got := (Config{}).pulse(); got != DefaultRingRecipientPulse {
@@ -117,6 +120,10 @@ func TestConfig(t *testing.T) {
 		// so a typo in a tuning key cannot stop the bridge.
 		{"integer pulse", "calls:\n    enabled: true\n    ring_recipient_pulse: 2\n",
 			Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse}},
+		// m8-plan D65: the group switch is kept; a lone list item is one user.
+		{"group calls", "calls:\n    enabled: true\n    group_calls:\n        users: [\"@alice:hs\"]\n        multi: true\n",
+			Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse,
+				GroupCalls: GroupCalls{Users: []id.UserID{owner}, Multi: true}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := up.DoBytes([]byte(tc.old), upgrader)
@@ -130,7 +137,10 @@ func TestConfig(t *testing.T) {
 			if err := yaml.Unmarshal(out, &got); err != nil {
 				t.Fatal(err)
 			}
-			if got.Calls != tc.want || (strings.Contains(tc.old, "os_name") && got.OSName != "mine") {
+			if len(tc.want.GroupCalls.Users) == 0 {
+				tc.want.GroupCalls.Users = []id.UserID{} // the example's users: []
+			}
+			if !reflect.DeepEqual(got.Calls, tc.want) || (strings.Contains(tc.old, "os_name") && got.OSName != "mine") {
 				t.Errorf("upgraded = %+v (os_name %q), want %+v\n%s", got.Calls, got.OSName, tc.want, out)
 			}
 			if !strings.Contains(string(out), "\n\n# Bridge 1:1 WhatsApp voice and video calls") {
@@ -958,10 +968,11 @@ func TestJoinCallUnwrapped(t *testing.T) {
 	e := newEnv(t, Config{})
 	e.attach()
 	inner := &videoCall{}
-	e.h.join = func(context.Context, *mautrix.Client, id.RoomID, bridge.VideoMode, zerolog.Logger) (bridge.MatrixCall, error) {
+	e.h.join = func(context.Context, *mautrix.Client, id.RoomID, bridge.VideoMode, func(id.UserID) bool,
+		zerolog.Logger) (bridge.MatrixCall, error) {
 		return inner, nil
 	}
-	call, unmark, err := e.h.joinCall(t.Context(), e.l, roomA, ghostA, GhostDevice, bridge.VideoBridged, e.h.log)
+	call, unmark, err := e.h.joinCall(t.Context(), e.l, roomA, ghostA, GhostDevice, bridge.VideoBridged, nil, e.h.log)
 	if err != nil {
 		t.Fatal(err)
 	}

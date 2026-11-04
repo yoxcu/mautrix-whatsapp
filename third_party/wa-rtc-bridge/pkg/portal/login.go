@@ -20,8 +20,12 @@ import (
 type session interface {
 	Connected() bool
 	Dial(ctx context.Context, peer types.JID, video bool, log zerolog.Logger) (bridge.OutboundLeg, error)
+	// GroupCallTargets and DialGroup are wa.Session's (m8-plan D51): the members a call to
+	// group rings, read once at `!wa call`, and the voice call to them at the answer.
+	GroupCallTargets(ctx context.Context, group types.JID) ([]types.JID, error)
+	DialGroup(ctx context.Context, group types.JID, targets []types.JID, log zerolog.Logger) (bridge.OutboundLeg, error)
 	Label(ctx context.Context, peer types.JID) string  // names the contact in notices
-	LID(ctx context.Context, peer types.JID) types.JID // names the contact in logs (m5-plan §10)
+	LogJID(ctx context.Context, peer types.JID) string // names the contact in logs (m5-plan §10, m8-plan D56)
 }
 
 // login is one attached generation of a login: a WhatsApp client from LoadUserLogin
@@ -188,6 +192,22 @@ func (w waSession) Dial(ctx context.Context, peer types.JID, video bool, log zer
 	return leg, nil
 }
 
+func (w waSession) GroupCallTargets(ctx context.Context, group types.JID) ([]types.JID, error) {
+	return w.s.GroupCallTargets(ctx, group)
+}
+
+func (w waSession) DialGroup(ctx context.Context, group types.JID, targets []types.JID,
+	log zerolog.Logger) (bridge.OutboundLeg, error) {
+	leg, err := w.s.DialGroup(ctx, group, targets, log)
+	if err != nil {
+		return nil, err // as Dial's
+	}
+	return leg, nil
+}
+
 func (w waSession) Label(ctx context.Context, peer types.JID) string { return w.s.Label(ctx, peer, "") }
 
-func (w waSession) LID(ctx context.Context, peer types.JID) types.JID { return w.s.LID(ctx, peer) }
+// LogJID names the contact (the account, not the device) as wa.Session.LogJID does.
+func (w waSession) LogJID(ctx context.Context, peer types.JID) string {
+	return w.s.LogJID(ctx, peer.ToNonAD())
+}

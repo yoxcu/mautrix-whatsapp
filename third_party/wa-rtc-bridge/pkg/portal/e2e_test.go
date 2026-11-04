@@ -20,6 +20,9 @@ package portal
 //	                            bob's password for lk-test's first login, the
 //	                            wa-rtc-bridge binary and a directory for its sessions,
 //	                            logs and recordings
+//
+// TestE2EGroup (group_e2e_test.go, tests/m8/e2e.sh) also needs the second Matrix user,
+// alice: WA_RTC_E2E_SECOND_TOKEN and WA_RTC_E2E_SECOND_PASSWORD.
 
 import (
 	"bytes"
@@ -53,6 +56,7 @@ import (
 	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/internal/e2evideo"
 	"wa-rtc-bridge/pkg/lk"
+	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/matrix/rtc"
 	"wa-rtc-bridge/pkg/media"
 )
@@ -82,6 +86,11 @@ type e2eEnv struct {
 	rooms                         map[string]Room     // "A", "B" (migrated), "C" (not migrated)
 	rings                         map[id.EventID]bool // rings already seen
 	clip                          [][]byte            // the fake legs' camera: pkg/media's Main clip
+	groupCalls                    GroupCalls          // the hubs' group_calls (TestE2EGroup: bob, multi)
+	// second is alice, the second Matrix user (TestE2EGroup only), and her password for
+	// lk-test's first login.
+	second         *mautrix.Client
+	secondPassword string
 
 	mu     sync.Mutex
 	tapped []*event.Event // bob's call.member events as the appservice got them
@@ -95,29 +104,8 @@ type e2eHub struct {
 }
 
 func TestE2E(t *testing.T) {
-	get := func(k string) string {
-		v := os.Getenv(k)
-		if v == "" {
-			t.Skipf("%s not set: run /home/vscode/.cache/m0-local/tests/m5/e2e.sh", k)
-		}
-		return v
-	}
-	e := &e2eEnv{hs: get("WA_RTC_E2E_HS"), workdir: get("WA_RTC_E2E_WORKDIR"), lktest: get("WA_RTC_E2E_LKTEST"),
-		password: get("WA_RTC_E2E_HUMAN_PASSWORD"), logs: &syncBuffer{}, kv: &fakeKV{m: map[string]string{}},
-		res: &fakeResolver{rooms: map[id.RoomID]Room{}}, rooms: map[string]Room{}, rings: map[id.EventID]bool{},
-		clip: e2evideo.MainClip(t)}
-	console := zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: "15:04:05.000"}
-	e.log = zerolog.New(zerolog.MultiLevelWriter(console, e.logs)).With().Timestamp().Logger()
-	zerolog.DurationFieldUnit = time.Second
-	zerolog.TimeFieldFormat = time.RFC3339Nano
-	lk.SetSDKLogger(e.log.Level(zerolog.WarnLevel))
-	var err error
-	if e.reg, err = appservice.LoadRegistration(get("WA_RTC_E2E_AS_REGISTRATION")); err != nil {
-		t.Fatal(err)
-	}
-	e.human = e2eClient(t, e.hs, get("WA_RTC_E2E_HUMAN_TOKEN"))
-	e.startAppservice(t)
-	e.setupRooms(t)
+	e := newE2EEnv(t, e2eGetenv(t, "tests/m5/e2e.sh"))
+	e.setupRooms(t, "A", "B", "C")
 
 	hub := e.newHub(t, e.as.NewMautrixClient, nil, nil)
 	// M3's nine inbound scenarios as the ghost (pkg/bridge's e2e runs them in the
@@ -148,6 +136,39 @@ func TestE2E(t *testing.T) {
 	t.Run("command: !wa call, declined, rung out (E17)", func(t *testing.T) { e.testCommandUnanswered(t, hub) })
 	t.Run("command: refusals (E18)", func(t *testing.T) { e.testCommandRefused(t, hub) })
 	t.Run("kill, restart: sweep, next trigger works", func(t *testing.T) { e.testKillRestart(t, hub) })
+}
+
+// e2eGetenv is a getter of the environment that skips t for an unset variable, naming
+// the script that sets it.
+func e2eGetenv(t *testing.T, script string) func(string) string {
+	return func(k string) string {
+		v := os.Getenv(k)
+		if v == "" {
+			t.Skipf("%s not set: run /home/vscode/.cache/m0-local/%s", k, script)
+		}
+		return v
+	}
+}
+
+// newE2EEnv is a run against the harness with bob's client and the appservice listener
+// started, without rooms.
+func newE2EEnv(t *testing.T, get func(string) string) *e2eEnv {
+	e := &e2eEnv{hs: get("WA_RTC_E2E_HS"), workdir: get("WA_RTC_E2E_WORKDIR"), lktest: get("WA_RTC_E2E_LKTEST"),
+		password: get("WA_RTC_E2E_HUMAN_PASSWORD"), logs: &syncBuffer{}, kv: &fakeKV{m: map[string]string{}},
+		res: &fakeResolver{rooms: map[id.RoomID]Room{}}, rooms: map[string]Room{}, rings: map[id.EventID]bool{},
+		clip: e2evideo.MainClip(t)}
+	console := zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: "15:04:05.000"}
+	e.log = zerolog.New(zerolog.MultiLevelWriter(console, e.logs)).With().Timestamp().Logger()
+	zerolog.DurationFieldUnit = time.Second
+	zerolog.TimeFieldFormat = time.RFC3339Nano
+	lk.SetSDKLogger(e.log.Level(zerolog.WarnLevel))
+	var err error
+	if e.reg, err = appservice.LoadRegistration(get("WA_RTC_E2E_AS_REGISTRATION")); err != nil {
+		t.Fatal(err)
+	}
+	e.human = e2eClient(t, e.hs, get("WA_RTC_E2E_HUMAN_TOKEN"))
+	e.startAppservice(t)
+	return e
 }
 
 // startAppservice starts the appservice listener Synapse pushes to, with the event
@@ -199,13 +220,13 @@ func (e *e2eEnv) startAppservice(t *testing.T) {
 	}
 }
 
-// setupRooms creates three DM portals the way bridgev2 does for mautrix-whatsapp (A
-// and B with the call power levels PowerLevels adds, C from before the fork) and joins
-// their ghosts and bob.
-func (e *e2eEnv) setupRooms(t *testing.T) {
+// setupRooms creates DM portals the way bridgev2 does for mautrix-whatsapp (A and B
+// with the call power levels PowerLevels adds, C from before the fork) and joins their
+// ghosts and bob; TestE2E has all three.
+func (e *e2eEnv) setupRooms(t *testing.T, names ...string) {
 	ctx := t.Context()
 	run := time.Now().Unix()
-	for i, name := range []string{"A", "B", "C"} {
+	for i, name := range names {
 		ghost := id.NewUserID(fmt.Sprintf("whatsapp_e2e%d", i+1), e.botID.Homeserver())
 		if err := e.as.Intent(ghost).EnsureRegistered(ctx); err != nil {
 			t.Fatalf("register %s: %v", ghost, err)
@@ -261,7 +282,8 @@ func (e *e2eEnv) newHub(t *testing.T, newClient func(id.UserID) *mautrix.Client,
 	if kv == nil {
 		kv = e.kv
 	}
-	h := New(Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse},
+	h := New(Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse,
+		GroupCalls: e.groupCalls},
 		Deps{NewClient: newClient, Bot: e.botID, Resolver: e.res, KV: kv, HTTP: hc, CommandPrefix: "!wa"},
 		e.log.With().Str("component", "calls").Logger())
 	h.t.lateAnswer = e2eLateAnswer
@@ -1009,38 +1031,87 @@ func (d deadKV) Delete(ctx context.Context, key string) error {
 	return d.kv.Delete(ctx, key)
 }
 
-// e2eSession is a connected fake WhatsApp session whose Dial hands out e2eLegs.
+// e2eSession is a connected fake WhatsApp session whose Dial and DialGroup hand out
+// e2eLegs (a group's says e2eGroupHz, meowcaller's mix of its members).
 type e2eSession struct {
-	dials atomic.Int32
-	legs  chan *e2eLeg
-	clip  [][]byte // the legs' camera
+	dials       atomic.Int32 // Dial's and DialGroup's
+	rosterReads atomic.Int32 // GroupCallTargets'
+	legs        chan *e2eLeg
+	clip        [][]byte // the legs' camera
 
 	mu     sync.Mutex
-	videos []bool // Dial's video argument, per dial
+	dialed []e2eDial                 // per dial
+	groups map[types.JID][]types.JID // the groups' members, as GroupCallTargets reads them
+}
+
+// e2eDial is one dial: Dial's peer and video, or DialGroup's group and targets.
+type e2eDial struct {
+	peer    types.JID
+	video   bool
+	targets []types.JID // nil for Dial
 }
 
 func (s *e2eSession) Connected() bool { return true }
 
-func (s *e2eSession) Dial(_ context.Context, _ types.JID, video bool, _ zerolog.Logger) (bridge.OutboundLeg, error) {
-	s.mu.Lock()
-	s.videos = append(s.videos, video)
-	s.mu.Unlock()
-	s.dials.Add(1)
-	leg := newE2ELeg(s.clip)
-	s.legs <- leg
-	return leg, nil
+func (s *e2eSession) Dial(_ context.Context, peer types.JID, video bool, _ zerolog.Logger) (bridge.OutboundLeg, error) {
+	return s.dial(e2eDial{peer: peer, video: video}, newE2ELeg(s.clip)), nil
 }
 
-// dialVideos are Dial's video arguments from the n-th dial on.
+func (s *e2eSession) dial(d e2eDial, leg *e2eLeg) *e2eLeg {
+	s.mu.Lock()
+	s.dialed = append(s.dialed, d)
+	s.mu.Unlock()
+	s.dials.Add(1)
+	s.legs <- leg
+	return leg
+}
+
+// dialVideos are the dials' video arguments from the n-th dial on.
 func (s *e2eSession) dialVideos(n int) []bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return slices.Clone(s.videos[min(n, len(s.videos)):])
+	var out []bool
+	for _, d := range s.dialed[min(n, len(s.dialed)):] {
+		out = append(out, d.video)
+	}
+	return out
+}
+
+// lastDial is the newest dial.
+func (s *e2eSession) lastDial() e2eDial {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dialed[len(s.dialed)-1]
+}
+
+// GroupCallTargets are group's members as set in s.groups; an unknown group has none.
+func (s *e2eSession) GroupCallTargets(_ context.Context, group types.JID) ([]types.JID, error) {
+	s.rosterReads.Add(1)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.groups[group]), nil
+}
+
+// DialGroup hands out a leg whose far side says meowcaller's mix of three members.
+func (s *e2eSession) DialGroup(_ context.Context, group types.JID, targets []types.JID,
+	_ zerolog.Logger) (bridge.OutboundLeg, error) {
+	return s.dial(e2eDial{peer: group, targets: slices.Clone(targets)}, newE2ELegSaying(s.clip, e2eChord(e2eGroupHz...))), nil
 }
 
 func (s *e2eSession) Label(context.Context, types.JID) string { return e2eContact }
 
-func (s *e2eSession) LID(_ context.Context, peer types.JID) types.JID { return peer }
+// LogJID is wa.Session.LogJID's for a store that knows no LID: a LID as it is, a
+// phone-number JID by its hash, anything else (a group) masked.
+func (s *e2eSession) LogJID(_ context.Context, peer types.JID) string {
+	switch peer.Server {
+	case types.HiddenUserServer:
+		return peer.String()
+	case types.DefaultUserServer:
+		peer.User = "pn-" + logid.Hash(peer.User)
+		return peer.String()
+	}
+	return logid.Mask(peer.String())
+}
 
 func (s *e2eSession) dialled(t *testing.T, timeout time.Duration) *e2eLeg {
 	t.Helper()
@@ -1075,8 +1146,11 @@ type e2eLeg struct {
 	closed   bool
 }
 
-func newE2ELeg(clip [][]byte) *e2eLeg {
-	l := &e2eLeg{Source: e2evideo.NewSource(clip), say: media.NewClip(e2eSine(e2eWAHz), true),
+func newE2ELeg(clip [][]byte) *e2eLeg { return newE2ELegSaying(clip, e2eSine(e2eWAHz)) }
+
+// newE2ELegSaying is an e2eLeg whose far side says tone (one second, looped).
+func newE2ELegSaying(clip [][]byte, tone []float32) *e2eLeg {
+	l := &e2eLeg{Source: e2evideo.NewSource(clip), say: media.NewClip(tone, true),
 		ready: make(chan struct{}), accepted: make(chan struct{}), done: make(chan struct{}), stop: make(chan struct{})}
 	go l.pull()
 	return l
@@ -1180,9 +1254,11 @@ func (l *e2eLeg) pickUp() {
 	}
 }
 func (l *e2eLeg) Accepted() <-chan struct{} { return l.accepted }
-func (l *e2eLeg) Refused() bool             { return false }
 func (l *e2eLeg) Reject() error             { l.record("reject"); l.end("rejected"); return nil }
 func (l *e2eLeg) Ready() <-chan struct{}    { return l.ready }
+
+// Refused is wa.Leg's: WhatsApp's server refused the offer ("server:<code>").
+func (l *e2eLeg) Refused() bool { return strings.HasPrefix(l.EndReason(), "server:") }
 
 // Stats reports a second of inbound audio per call once answered, so the watchdog
 // stays quiet.
@@ -1266,22 +1342,32 @@ func (e *e2eEnv) decline(t *testing.T, room id.RoomID, notification id.EventID) 
 // step; it returns the state key and the event ID.
 func (e *e2eEnv) rawJoin(t *testing.T, room id.RoomID) (string, id.EventID) {
 	t.Helper()
-	svc, err := rtc.ServiceURL(t.Context(), e.human)
+	return e.rawJoinAs(t, e.human, room, "E2ERAW")
+}
+
+// rawJoinAs is rawJoin as cli's user on device.
+func (e *e2eEnv) rawJoinAs(t *testing.T, cli *mautrix.Client, room id.RoomID, device id.DeviceID) (string, id.EventID) {
+	t.Helper()
+	svc, err := rtc.ServiceURL(t.Context(), cli)
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := rtc.StateKey(e.human.UserID, "E2ERAW", "10")
-	resp, err := e.human.SendStateEvent(t.Context(), room, rtc.CallMemberEventType, key,
-		rtc.MemberContent(e.human.UserID, "E2ERAW", svc, room, rtc.IntentAudio))
+	key := rtc.StateKey(cli.UserID, device, "10")
+	resp, err := cli.SendStateEvent(t.Context(), room, rtc.CallMemberEventType, key,
+		rtc.MemberContent(cli.UserID, device, svc, room, rtc.IntentAudio))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { e.rawLeave(t, room, key) })
+	t.Cleanup(func() { e.rawLeaveAs(t, cli, room, key) })
 	return key, resp.EventID
 }
 
 func (e *e2eEnv) rawLeave(t *testing.T, room id.RoomID, key string) {
-	if _, err := e.human.SendStateEvent(context.Background(), room, rtc.CallMemberEventType, key, map[string]any{}); err != nil {
+	e.rawLeaveAs(t, e.human, room, key)
+}
+
+func (e *e2eEnv) rawLeaveAs(t *testing.T, cli *mautrix.Client, room id.RoomID, key string) {
+	if _, err := cli.SendStateEvent(context.Background(), room, rtc.CallMemberEventType, key, map[string]any{}); err != nil {
 		t.Error(err)
 	}
 }
@@ -1302,15 +1388,24 @@ func (e *e2eEnv) notify(t *testing.T, room id.RoomID, member id.EventID) id.Even
 // timeline is room's timeline since since, oldest first.
 func (e *e2eEnv) timeline(t *testing.T, room id.RoomID, since time.Time) []*event.Event {
 	t.Helper()
-	resp, err := e.human.Messages(t.Context(), room, "", "", mautrix.DirectionBackward, nil, 100)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var out []*event.Event
-	for _, evt := range resp.Chunk {
-		if evt.Timestamp >= since.UnixMilli() {
-			out = append(out, evt)
+	for from := ""; ; {
+		resp, err := e.human.Messages(t.Context(), room, from, "", mautrix.DirectionBackward, nil, 100)
+		if err != nil {
+			t.Fatal(err)
 		}
+		older := false
+		for _, evt := range resp.Chunk {
+			if evt.Timestamp >= since.UnixMilli() {
+				out = append(out, evt)
+			} else {
+				older = true
+			}
+		}
+		if older || len(resp.Chunk) == 0 || resp.End == "" {
+			break
+		}
+		from = resp.End
 	}
 	slices.Reverse(out)
 	return out
@@ -1468,15 +1563,22 @@ func (e *e2eEnv) lkTest(t *testing.T, dir string, dur time.Duration) *e2eLKTest 
 // lkTestAs is lkTest as whoever the login flags name.
 func (e *e2eEnv) lkTestAs(t *testing.T, dir string, dur time.Duration, login ...string) *e2eLKTest {
 	t.Helper()
+	return e.lkTestIn(t, e.rooms["A"].ID, e.password, e2eHumanHz, dir, dur, login...)
+}
+
+// lkTestIn is lk-test in room, publishing tone, as whoever the login flags name (password
+// for its first login).
+func (e *e2eEnv) lkTestIn(t *testing.T, room id.RoomID, password string, tone int, dir string, dur time.Duration,
+	login ...string) *e2eLKTest {
+	t.Helper()
 	logf, err := os.Create(filepath.Join(dir, "lk-test.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	args := append([]string{"lk-test"}, login...)
-	args = append(args, "-tone", fmt.Sprint(e2eHumanHz), "-max-duration", dur.String(), "-record-dir", dir,
-		string(e.rooms["A"].ID))
+	args = append(args, "-tone", fmt.Sprint(tone), "-max-duration", dur.String(), "-record-dir", dir, string(room))
 	cmd := exec.Command(e.lktest, args...)
-	cmd.Env = append(os.Environ(), "WA_RTC_PASSWORD="+e.password, "NO_COLOR=1")
+	cmd.Env = append(os.Environ(), "WA_RTC_PASSWORD="+password, "NO_COLOR=1")
 	cmd.Stdout, cmd.Stderr = logf, logf
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -1526,6 +1628,18 @@ func e2eSine(hz int) []float32 {
 	s := make([]float32, media.SampleRate)
 	for i := range s {
 		s[i] = 0.3 * float32(math.Sin(2*math.Pi*float64(hz)*float64(i)/media.SampleRate))
+	}
+	return s
+}
+
+// e2eChord is one second of 0.25 sines at each of hz, summed (meowcaller's mix of members
+// who each say one tone; peak 0.75 for three, no clipping).
+func e2eChord(hz ...int) []float32 {
+	s := make([]float32, media.SampleRate)
+	for _, f := range hz {
+		for i := range s {
+			s[i] += 0.25 * float32(math.Sin(2*math.Pi*float64(f)*float64(i)/media.SampleRate))
+		}
 	}
 	return s
 }

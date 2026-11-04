@@ -101,6 +101,12 @@ type sender struct {
 
 	ready, answered bool // meowcaller's OnReady; our answer or the callee's accept: open = both
 	refused         bool // RefuseVideo: the call never becomes video for us
+	// grouped: the call turned into a group call (m8-plan D59): it never becomes video
+	// for us and never gets our 0, which would turn the members' call to voice [I], also
+	// when refused. videoCall: the call was video at its media start and no 0 of ours
+	// made it voice, so the call announces our camera on at open, which grouped answers
+	// with our 6.
+	grouped, videoCall bool
 	// video: the call is video for us (the offer had video, we dialled video, we accepted
 	// the phone's switch); cleared by the phone's 0. Never meowcaller's IsVideo, which
 	// flips with either side's camera.
@@ -134,11 +140,23 @@ func (s *sender) on() bool { return s.announced == announcedOn || s.announced ==
 // refuse is RefuseVideo: the call takes no video (D21's voice).
 func (s *sender) refuse() { s.refused, s.video = true, false }
 
+// escalated is the call turning into a group call (m8-plan D59): it takes no video for
+// us from now on, and a camera we announced on is announced off (6, as any off), now or,
+// before open, at open; the idle timer stops. No 0 follows from here on (grouped).
+func (s *sender) escalated() step {
+	s.grouped, s.video = true, false
+	st := s.off("group_call")
+	st.stop = true
+	return st
+}
+
 // mediaReady is meowcaller's OnReady; offerVideo: the call was video when wired. A video
-// call that takes no video gets our 0 now, also before the answer (B7).
+// call that takes no video gets our 0 now, also before the answer (B7), unless it turned
+// into a group call (its 6 comes at open).
 func (s *sender) mediaReady(offerVideo bool) step {
-	s.ready = true
-	if s.refused && offerVideo {
+	s.ready, s.videoCall = true, offerVideo
+	if s.refused && offerVideo && !s.grouped {
+		s.videoCall = false
 		return step{stanza: stanzaMute, why: "refused"}
 	}
 	return s.opened()
@@ -155,9 +173,19 @@ func (s *sender) answer() step {
 
 // opened runs at both of open's events; it acts at the second. In a video call our
 // camera is announced on by the call itself: no stanza, unless an off arrived before
-// (then 6), and meowcaller waits for an IDR (its sender starts that way).
+// (then 6), and meowcaller waits for an IDR (its sender starts that way). A video call
+// that turned into a group call before gets our 6.
 func (s *sender) opened() step {
-	if !s.open() || !s.video {
+	switch {
+	case !s.open():
+		return step{}
+	case s.grouped:
+		if s.videoCall && s.announced == announcedNone {
+			s.announced = announcedOn
+			return s.off("group_call")
+		}
+		return step{}
+	case !s.video:
 		return step{}
 	}
 	s.needIDR = true
@@ -321,9 +349,16 @@ func (s *sender) sent(now time.Time, st cameraStanza, err error) (next step, log
 
 // accepted is our AcceptVideo of the phone's switch, at now. AcceptVideo sent 6 before
 // its 4 unless our camera was on for meowcaller; so the camera is announced off, and a
-// live camera turns on at once.
+// live camera turns on at once. In a call that turned into a group call meanwhile (the
+// Leg queued the AcceptVideo before) it stays off, with no 0.
 func (s *sender) accepted(now time.Time) step {
-	if s.refused {
+	switch {
+	case s.grouped:
+		if !s.on() {
+			s.announced = announcedOff
+		}
+		return step{}
+	case s.refused:
 		return step{stanza: stanzaMute, why: "refused"}
 	}
 	s.video = true
@@ -340,7 +375,7 @@ func (s *sender) accepted(now time.Time) step {
 // peerState is one of the phone's video states at now. On its 4 meowcaller has just sent
 // our 1 and enabled our sender (and fired the keyframe callback before this, so the IDR
 // wait starts here): a live camera in a video call takes it, a call that takes no video
-// gets our 0 (as accepted), anything else our 6 again. Its 0 [U, block 1e] makes the
+// gets our 0 (as accepted), anything else our 6 again, also a group call. Its 0 [U, block 1e] makes the
 // call voice for us: frames are dropped from now on, no stanza.
 func (s *sender) peerState(now time.Time, raw int) step {
 	switch raw {
@@ -355,7 +390,7 @@ func (s *sender) peerState(now time.Time, raw int) step {
 			}
 			return step{arm: true}
 		}
-		if s.refused {
+		if s.refused && !s.grouped {
 			return step{stanza: stanzaMute, why: "refused"}
 		}
 		s.announced = announcedOn // meowcaller's 1

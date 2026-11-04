@@ -431,12 +431,50 @@ func TestOpenMatrixJoinCallPrepares(t *testing.T) {
 	}
 }
 
-// IsService answers from the RoomInfo at JoinCall.
-func TestMatrixIsService(t *testing.T) {
+// For answers from the RoomInfo at JoinCall: never Self or a service member (what
+// IsService answered), every other user without callers.
+func TestMatrixFor(t *testing.T) {
 	c := newMatrixCall(&mautrix.Client{UserID: self}, "!room:hs",
 		&rtc.RoomInfo{Members: []id.UserID{alice}, Service: []id.UserID{"@whatsappbot:hs"}}, fakeMembership{&order{}}, VideoBridged, zerolog.Nop())
-	if !c.IsService("@whatsappbot:hs") || c.IsService(alice) || c.IsService(self) {
-		t.Error("IsService does not match RoomInfo.Service")
+	c.setCallers(nil)
+	if c.For("@whatsappbot:hs") || !c.For(alice) || c.For(self) || !c.For("@bob:hs") {
+		t.Error("For does not match RoomInfo.Service and Self")
+	}
+	if !slices.Equal(c.members, []id.UserID{alice}) {
+		t.Errorf("ring members %v", c.members)
+	}
+}
+
+// With callers (m8-plan D46) the call is for them only: another human is not rung (the
+// ring's members) and For refuses them; Self and the service members stay refused.
+func TestMatrixForCallers(t *testing.T) {
+	const bob = id.UserID("@bob:hs")
+	info := &rtc.RoomInfo{Members: []id.UserID{alice, bob}, Service: []id.UserID{"@whatsappbot:hs"}}
+	c := newMatrixCall(&mautrix.Client{UserID: self}, "!room:hs", info, fakeMembership{&order{}}, VideoBridged, zerolog.Nop())
+	c.setCallers(func(u id.UserID) bool { return u == bob || u == "@whatsappbot:hs" || u == self })
+	if !c.For(bob) || c.For(alice) || c.For("@whatsappbot:hs") || c.For(self) {
+		t.Error("For does not follow the callers")
+	}
+	if !slices.Equal(c.members, []id.UserID{bob}) || !slices.Equal(info.Members, []id.UserID{alice, bob}) {
+		t.Errorf("ring members %v, room info %v", c.members, info.Members)
+	}
+	m := OpenMatrix(&mautrix.Client{UserID: self}, "!room:hs", &http.Client{}, zerolog.Nop())
+	if w := m.WithCallers(func(id.UserID) bool { return true }); w == m || w.callers == nil || m.callers != nil ||
+		w.room != m.room {
+		t.Error("WithCallers changed its receiver or lost the room")
+	}
+	if m.WithCallers(nil).callers != nil {
+		t.Error("WithCallers(nil)")
+	}
+
+	// The ring mentions whom For takes, also if the room's members named the bot or us.
+	info = &rtc.RoomInfo{Members: []id.UserID{bob, "@whatsappbot:hs", self}, Service: []id.UserID{"@whatsappbot:hs"}}
+	for _, callers := range []func(id.UserID) bool{nil, func(id.UserID) bool { return true }} {
+		c = newMatrixCall(&mautrix.Client{UserID: self}, "!room:hs", info, fakeMembership{&order{}}, VideoBridged, zerolog.Nop())
+		c.setCallers(callers)
+		if !slices.Equal(c.members, []id.UserID{bob}) {
+			t.Errorf("callers %v: ring members %v", callers != nil, c.members)
+		}
 	}
 }
 
