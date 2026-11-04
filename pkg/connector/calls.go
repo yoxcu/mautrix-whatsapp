@@ -63,7 +63,7 @@ func upgradeCallsConfig(h up.Helper) {
 
 // initCalls makes the call hub at the end of Init, after Matrix.Init and before Start:
 // the Matrix event handlers must be registered before the appservice starts (the
-// EventProcessor's handler map has no lock), and so must the calls command (the command
+// EventProcessor's handler map has no lock), and so must the calls commands (the command
 // processor's map has none either). Bridge.Background is not known yet here (RunOnce sets
 // it after Init), so attachCalls and onCallEvent check it.
 func (wa *WhatsAppConnector) initCalls() {
@@ -96,12 +96,12 @@ func (wa *WhatsAppConnector) initCalls() {
 	for _, t := range wa.calls.EventTypes() {
 		mc.EventProcessor.On(t, wa.onCallEvent)
 	}
-	// Only with calls enabled: off is upstream, which has no such command.
-	wa.Bridge.Commands.(*commands.Processor).AddHandlers(cmdCalls)
+	// Only with calls enabled: off is upstream, which has no such commands.
+	wa.Bridge.Commands.(*commands.Processor).AddHandlers(cmdCalls, cmdCall)
 	wa.Bridge.Log.Info().Msg("calls enabled")
 }
 
-// HelpSectionCalls is the calls command's help section, after upstream's "Group invites".
+// HelpSectionCalls is the calls commands' help section, after upstream's "Group invites".
 var HelpSectionCalls = commands.HelpSection{Name: "Calls", Order: 26}
 
 // cmdCalls shows or changes the sender's call setting (m6-plan D21: off, voice or video,
@@ -117,6 +117,25 @@ var cmdCalls = &commands.FullHandler{
 		Args:        portal.CommandArgs,
 	},
 	RequiresLogin: true,
+}
+
+// cmdCall calls the portal's contact as a WhatsApp voice call (m7-plan D42): the
+// contact's ghost rings the room with a voice ring, and the owner's answer dials. It is
+// the voice call Element Web has no button for in a portal. No Requires flag: the hub's
+// one lookup decides who may (the portal's owner) and where (a DM portal), with its own
+// texts, also outside portals. The hub replies nothing when the ring went out.
+var cmdCall = &commands.FullHandler{
+	Func: func(ce *commands.Event) {
+		if reply := ce.Bridge.Network.(*WhatsAppConnector).calls.CallCommand(ce.Ctx, ce.RoomID, ce.User.MXID,
+			ce.Args); reply != "" {
+			ce.Reply(reply)
+		}
+	},
+	Name: portal.CallCommandName,
+	Help: commands.HelpMeta{
+		Section:     HelpSectionCalls,
+		Description: portal.CallCommandHelp,
+	},
 }
 
 // onCallEvent is the hub's Matrix event handler; inert in push-only runs (RunOnce).

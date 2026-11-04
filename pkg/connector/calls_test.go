@@ -246,31 +246,43 @@ func (b *fakeBot) SendMessage(_ context.Context, _ id.RoomID, _ event.Type, cont
 	return &mautrix.RespSendEvent{EventID: "$reply"}, nil
 }
 
-// TestCallsCommand: the calls command is registered with calls enabled only (its help
-// line in the bridge's style), and its replies are the hub's, with the value stored in the
-// real bridge DB through kvAdapter.
-func TestCallsCommand(t *testing.T) {
-	ctx := context.Background()
-	user := func(wa *WhatsAppConnector) *bridgev2.User {
-		return &bridgev2.User{User: &database.User{MXID: "@bob:example.com", ManagementRoom: "!mgmt:example.com"},
-			Bridge: wa.Bridge}
-	}
-	const helpLine = "**calls** [off/voice/video] - Show or change how your WhatsApp calls are bridged: off, voice or " +
-		"video (the default).\n"
+// testUser is bob, a Matrix user without a login.
+func testUser(wa *WhatsAppConnector) *bridgev2.User {
+	return &bridgev2.User{User: &database.User{MXID: "@bob:example.com", ManagementRoom: "!mgmt:example.com"},
+		Bridge: wa.Bridge}
+}
+
+// TestCallsHelp: the calls commands are registered with calls enabled only, in their
+// own help section, each line in the bridge's style.
+func TestCallsHelp(t *testing.T) {
+	const section = "#### Calls\n" +
+		"**call** - Call this chat's contact on WhatsApp as a voice call: you get a voice ring here; answer it and " +
+		"WhatsApp rings the contact. For a video call, use the video call button.\n" +
+		"**calls** [off/voice/video] - Show or change how your WhatsApp calls are bridged: off, voice or " +
+		"video (the default).\n\n"
 	for _, enabled := range []bool{false, true} {
 		wa, _, _ := testConnector(t, portal.Config{Enabled: enabled}, false)
-		u := user(wa)
+		u := testUser(wa)
 		help := commands.FormatHelp(&commands.Event{Bridge: wa.Bridge, Processor: wa.Bridge.Commands.(*commands.Processor),
 			User: u, RoomID: u.ManagementRoom})
-		if got := strings.Contains(help, "#### Calls\n"+helpLine); got != enabled {
-			t.Errorf("calls enabled %v: the help has the calls line: %v\n%s", enabled, got, help)
+		if got := strings.Contains(help, section); got != enabled {
+			t.Errorf("calls enabled %v: the help has the calls section: %v\n%s", enabled, got, help)
+		}
+		if !enabled && strings.Contains(help, "#### Calls") {
+			t.Errorf("calls disabled: the help has a calls section\n%s", help)
 		}
 	}
+}
+
+// TestCallsCommand: the calls command's replies are the hub's, with the value stored in
+// the real bridge DB through kvAdapter.
+func TestCallsCommand(t *testing.T) {
+	ctx := context.Background()
 
 	wa, _, _ := testConnector(t, portal.Config{Enabled: true}, false)
 	bot := &fakeBot{}
 	log := zerolog.Nop()
-	u := user(wa)
+	u := testUser(wa)
 	ce := &commands.Event{Bot: bot, Bridge: wa.Bridge, User: u, Ctx: ctx, RoomID: u.ManagementRoom,
 		OrigRoomID: u.ManagementRoom, Command: "calls", Log: &log}
 	cmdCalls.Run(ce) // bob has no login
@@ -292,6 +304,44 @@ func TestCallsCommand(t *testing.T) {
 	}
 	if v, err := wa.Bridge.DB.KV.GetWithError(ctx, "wa_rtc_calls_setting:@bob:example.com"); v != "voice" || err != nil {
 		t.Errorf("stored %q, %v", v, err)
+	}
+}
+
+// TestCallCommand: the call command has no Requires flag, so a user without a login
+// reaches the hub, which answers outside a DM portal with its own text; the reply is the
+// hub's, and an empty one (the ring went out) is not sent. The hub's own tests cover the
+// rest (pkg/portal callcommand_test.go).
+func TestCallCommand(t *testing.T) {
+	ctx := context.Background()
+	wa, _, logs := testConnector(t, portal.Config{Enabled: true}, false)
+	bot := &fakeBot{}
+	log := zerolog.Nop()
+	u := testUser(wa)
+	run := func(room id.RoomID, args ...string) {
+		cmdCall.Run(&commands.Event{Bot: bot, Bridge: wa.Bridge, User: u, Ctx: ctx, RoomID: room, OrigRoomID: room,
+			Command: "call", Args: args, Log: &log})
+	}
+	run(u.ManagementRoom)
+	run("!dm:example.com")
+	run("!dm:example.com", "video")
+	want := []string{"`!wa call` works only in a chat with one WhatsApp contact",
+		"`!wa call` works only in a chat with one WhatsApp contact", "Usage: `!wa call`"}
+	for i := range want {
+		want[i] = format.RenderMarkdown(want[i], true, false).Body
+	}
+	if !slices.Equal(bot.replies, want) {
+		t.Errorf("replies\n%q\nwant\n%q", bot.replies, want)
+	}
+	if got := logs.lines(t, "call command refused"); len(got) != len(want) {
+		t.Errorf("%d refusals logged, want %d: %q", len(got), len(want), got)
+	}
+
+	// The reply "" (here a nil hub's) sends nothing.
+	wa, _, _ = testConnector(t, portal.Config{}, false)
+	bot.replies = nil
+	run("!dm:example.com")
+	if len(bot.replies) != 0 {
+		t.Errorf("replies %q, want none", bot.replies)
 	}
 }
 
