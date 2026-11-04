@@ -103,7 +103,7 @@ func TestE2ELKTestCamera(t *testing.T) {
 	pub.SetMuted(true)
 	time.Sleep(3 * time.Second)
 	pub.SetMuted(false)
-	time.Sleep(3 * time.Second)
+	time.Sleep(4 * time.Second) // lk-test's request 2-3 s after the unmute, answered
 	pub.Unpublish(t)
 	time.Sleep(2 * time.Second)
 	if err := cmd.Process.Signal(os.Interrupt); err != nil {
@@ -131,12 +131,11 @@ func TestE2ELKTestCamera(t *testing.T) {
 		t.Errorf("the first key frame is none of the layers: %q", first)
 	}
 	t.Logf("first key frame %dx%d, %d ms after the subscribe", field(first, "width"), field(first, "height"), field(first, "after_ms"))
-	// A PLI within the SFU's PLI throttle of the layer's last one (MEDIUM: 1 s; its own
-	// at an unmute, when lk-test asks right after it) is dropped there; pkg/lk sends it
-	// again after pliRetry (m7-plan row S10).
+	// Every request is the browser's to answer: lk-test does not ask inside the SFU's
+	// PLI throttle after an unmute (cameraAskQuiet), so pkg/lk's first PLI reaches it.
 	answers, plied := lines("remote camera: key frame for our request"), 0
 	for _, l := range answers {
-		if field(l, "after_ms") > int((pliRetry+time.Second/2).Milliseconds()) || field(l, "width") != 640 {
+		if field(l, "after_ms") > 1000 || field(l, "width") != 640 {
 			t.Errorf("answer: %q", l)
 		}
 		if strings.Contains(l, " pli=true") {

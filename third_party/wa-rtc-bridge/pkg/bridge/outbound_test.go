@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/matrix/rtc"
 	"wa-rtc-bridge/pkg/media"
 )
@@ -149,6 +150,11 @@ func TestOutboundNobodyJoined(t *testing.T) {
 			r.dialOut(options(), nil, nil)
 			r.rang(t)
 			r.events <- decline(alice, notif)
+		}},
+		{"declined by an ID with a number", "declined by @pn-" + logid.Hash("4917312345678") + ":hs", func(r *run) {
+			r.dialOut(options(), nil, nil)
+			r.rang(t)
+			r.events <- decline("@4917312345678:hs", notif) // the reason is logged (call over)
 		}},
 		{"ring timeout", "nobody joined within 50ms", func(r *run) {
 			o := options()

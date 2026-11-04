@@ -94,7 +94,7 @@ func (in *inbound) declined(by id.UserID) {
 	if rerr := in.leg.Reject(); rerr != nil {
 		err = fmt.Errorf("rejecting the WhatsApp call: %w", rerr)
 	}
-	in.end(Declined, "declined by "+string(by), err)
+	in.end(Declined, "declined by "+logid.Mask(string(by)), err)
 }
 
 func (in *inbound) timedOut() {

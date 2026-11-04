@@ -305,7 +305,9 @@ func (e *e2eEnv) testCameraInbound(t *testing.T) {
 // checkE1 (m7-plan E1): the first unit an IDR with SPS+PPS ≤ 1.5 s after the publisher's
 // first frame; Constrained Baseline 3.1, 640×360, decoding with -xerror; the frame rate
 // within 10 % of the publisher's; every MEDIUM frame through, in order, at its RTP time
-// (the deltas the publisher's); publisher → Capture median ≤ 300 ms.
+// (the deltas the publisher's); publisher → Capture median ≤ 300 ms. The RTP times
+// cannot tell the layers apart (one clock, and LOW and MEDIUM both at 20 fps), nor can the
+// shape (the stage scales LOW up): the bot's key frame sizes do, as in E2.
 func (e *e2eEnv) checkE1(t *testing.T, c *e2eRun, pub *e2evideo.Publisher) {
 	cap := &c.wa.capture
 	e2evideo.Wait(t, "the first unit at the Capture", 5*time.Second, func() bool { return len(cap.Units()) > 0 })
@@ -323,6 +325,11 @@ func (e *e2eEnv) checkE1(t *testing.T, c *e2eRun, pub *e2evideo.Publisher) {
 
 	// After the first second (the SFU may start on another layer, review row S6).
 	from, to := first.At.Add(time.Second), first.At.Add(10*time.Second)
+	sizes := c.sizes(first.At.Add(1500 * time.Millisecond))
+	t.Logf("key frame sizes at the bot per second, from the first second on: %v", sizes)
+	if len(sizes) == 0 || slices.ContainsFunc(sizes, func(s string) bool { return s != "640x360" }) {
+		t.Errorf("key frame sizes %v, want 640x360 only (MEDIUM, D23)", sizes)
+	}
 	writes := slices.DeleteFunc(pub.Writes(medium), func(w e2evideo.PubWrite) bool { return w.At.Before(from.Add(-time.Second)) })
 	got, want := e2eRate(capTimes(units), from, to), e2eRate(pubTimes(writes), from, to)
 	t.Logf("frame rate %.1f at the Capture, %.1f at the publisher (MEDIUM)", got, want)
@@ -814,8 +821,10 @@ func e2eSilent(x []float32, hz int) (longest time.Duration, endsWith bool) {
 
 // testCameraReconnect (E11): Simulate(NodeFailure) on the bot's LiveKit room mid-call:
 // the SDK restarts without OnRestarting and pkg/lk re-asserts its subscriptions (D35).
-// The audio both ways and the camera are back within 5 s, our camera state is never
-// touched meanwhile, at most one PLI goes out, and the VP8 stage keeps its process.
+// The restart happened (a reconnect counted, the re-assert logged, and the bot's
+// microphone republished: lk-test records it as a second track; a resume keeps the
+// track). The audio both ways and the camera are back within 5 s, our camera state is
+// never touched meanwhile, at most one PLI goes out, and the VP8 stage keeps its process.
 func (e *e2eEnv) testCameraReconnect(t *testing.T) {
 	c := e.startVideo(t, 60*time.Second, VideoCall)
 	e.waitRing(t, c.start)
@@ -858,6 +867,13 @@ func (e *e2eEnv) testCameraReconnect(t *testing.T) {
 	// The bot's audio at lk-test: one recording per track it got (the bot republishes
 	// its microphone after the restart).
 	files, _ := filepath.Glob(filepath.Join(dir, "rx-*.wav"))
+	reconnects := c.reconnectsSince(trigger)
+	reasserted := len(e.matrixLines("subscriptions re-asserted", trigger))
+	t.Logf("the restart: %d reconnects, %d re-asserts, %d recordings at lk-test", reconnects, reasserted, len(files))
+	if reconnects < 1 || reasserted < 1 || len(files) < 2 {
+		t.Errorf("the restart: %d reconnects, %d re-asserts, %d recordings at lk-test; want ≥ 1, ≥ 1, ≥ 2 (the "+
+			"microphone republished: no SDK restart, so D35 untested)", reconnects, reasserted, len(files))
+	}
 	var gaps []string
 	for i, f := range files {
 		rec, err := media.ReadWAVFile(f)
@@ -872,9 +888,6 @@ func (e *e2eEnv) testCameraReconnect(t *testing.T) {
 		}
 	}
 	t.Logf("lk-test's recordings: %s", strings.Join(gaps, "; "))
-	if len(files) == 0 {
-		t.Error("lk-test recorded nothing")
-	}
 	if line := c.callOver(); line["transcode_starts"] != 1.0 {
 		t.Errorf("call over: transcode_starts %v, want 1 (the process kept)", line["transcode_starts"])
 	}
@@ -920,7 +933,8 @@ func (e *e2eEnv) testCameraMemberResent(t *testing.T) {
 
 // testCameraPublishedMuted (E13): a camera published muted before the call (its first
 // subscription would get padding only) turns nothing on and is not forwarded; unmuted it
-// is; unpublished, our camera goes off, and the SFU's six 8×8 key frames start no process.
+// is; unpublished, our camera goes off, and the SFU's six 8×8 key frames reach the bot
+// (dropped by pkg/lk's minimum size, else the filter is not tested) and start no process.
 func (e *e2eEnv) testCameraPublishedMuted(t *testing.T) {
 	pub := e.publish(t, e2eCamera, e2evideo.PublishOptions{Muted: true})
 	c, key := e.startCamera(t, VideoCall)
@@ -957,6 +971,10 @@ func (e *e2eEnv) testCameraPublishedMuted(t *testing.T) {
 	late := len(cap.UnitsSince(off.Add(200 * time.Millisecond)))
 	t.Logf("unpublished: off %v after it, %d units after the off, %d new processes, camera stats %+v",
 		off.Sub(gone).Round(time.Millisecond), late, vp8.Starts, cam)
+	if cam.Dropped < 6 {
+		t.Errorf("after the unpublish: %d frames dropped, want the SFU's six 8x8 key frames (none came: the "+
+			"minimum size untested)", cam.Dropped)
+	}
 	if late > 0 || vp8.Starts != 0 || slices.ContainsFunc(c.sizes(gone), func(s string) bool { return s != "640x360" }) {
 		t.Errorf("after the unpublish: %d units, %d new processes, sizes %v; want none, none, 640x360 only", late,
 			vp8.Starts, c.sizes(gone))

@@ -79,7 +79,7 @@ func (c *outbound) firstJoin(now time.Time) {
 // declined: the human declined our ring before anyone joined; nothing was dialled.
 func (c *outbound) declined(by id.UserID) {
 	c.log.Info().Str("user", logid.Mask(string(by))).Msg("ring declined: not dialling WhatsApp")
-	c.end(CallerGone, "declined by "+string(by), nil)
+	c.end(CallerGone, "declined by "+logid.Mask(string(by)), nil)
 }
 
 func (c *outbound) timedOut() {

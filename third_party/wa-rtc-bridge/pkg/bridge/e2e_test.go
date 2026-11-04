@@ -1314,6 +1314,20 @@ func (c *e2eRun) statsSince(from, to time.Time) (cam lk.CameraStats, vp8 transco
 	return cam, vp8, switches
 }
 
+// reconnectsSince sums the LiveKit room's reconnects (a resume or a restart) of the
+// intervals that ended at or after from.
+func (c *e2eRun) reconnectsSince(from time.Time) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, st := range c.stats {
+		if !st.at.Before(from) {
+			n += st.s.Matrix.LK.Reconnects
+		}
+	}
+	return n
+}
+
 // sizes are the camera's newest key frame size of each interval that ended at or after
 // from and has one, oldest first.
 func (c *e2eRun) sizes(from time.Time) []string {

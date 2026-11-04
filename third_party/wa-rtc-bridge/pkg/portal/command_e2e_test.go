@@ -100,7 +100,9 @@ func (e *e2eEnv) testVideoTrigger(t *testing.T, x *e2eHub) {
 
 // e2eRingbackThenAccept checks bob's recording of the ghost's track: the ringback's
 // 425 Hz bursts and none of the callee's 440 Hz before the callee's audio starts, then
-// the callee. It returns where the callee starts.
+// the callee. The ringback loops (1 s on, 4 s off): every 5 s before the callee holds a
+// burst, so one that plays once fails once the recording before the accept is longer
+// than a period. It returns where the callee starts.
 func e2eRingbackThenAccept(t *testing.T, rec []float32) time.Duration {
 	t.Helper()
 	const block = 200 * time.Millisecond // whole periods of both tones
@@ -137,6 +139,20 @@ func e2eRingbackThenAccept(t *testing.T, rec []float32) time.Duration {
 	if rang*int(block/time.Millisecond) < 600 || early > 0 {
 		t.Errorf("before the accept: %v of ringback (want ≥ 0.6 s), %d blocks of the callee's tone (want 0)",
 			time.Duration(rang)*block, early)
+	}
+	period := int(5 * time.Second / block)
+	for i := 0; i+period <= at; i++ {
+		n := 0
+		for _, r := range ring[i : i+period] {
+			if r {
+				n++
+			}
+		}
+		if time.Duration(n)*block < 600*time.Millisecond {
+			t.Errorf("%v of ringback in the 5 s from %v into the recording, want ≥ 0.6 s (one burst a period)",
+				time.Duration(n)*block, time.Duration(i)*block)
+			break
+		}
 	}
 	return time.Duration(at) * block
 }
