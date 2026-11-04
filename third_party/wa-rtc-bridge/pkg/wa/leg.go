@@ -30,7 +30,6 @@ func (c RingConfig) new() *media.Ring {
 // its video stanzas.
 type Leg struct {
 	call     control
-	mc       *meowcaller.Call // the wired call; nil in tests
 	log      zerolog.Logger
 	rx       *media.Ring
 	tx       media.Switch
@@ -70,6 +69,7 @@ type control interface {
 	AcceptVideo() error
 	SetVideoEnabled(enabled bool) error
 	StopVideo() error
+	StartVideo() error
 	RequestPeerKeyframe() error
 	SendVideoWithDuration(accessUnit []byte, duration time.Duration) error
 }
@@ -89,7 +89,6 @@ var (
 // announces our camera off sendIdle after the answer, D40).
 func NewLeg(call *meowcaller.Call, rx RingConfig, log zerolog.Logger) *Leg {
 	l := newLeg(call, rx, log)
-	l.mc = call
 	call.Receive(sinkAdapter{l.rx})
 	// Once only: Player.Play closes the previous source. Play switches upstream instead.
 	call.Play(l.src)
@@ -142,12 +141,6 @@ func (l *Leg) mediaReady(now time.Time) {
 		l.sendEvent(func(s *sender) step { return s.mediaReady(video) })
 	})
 }
-
-// Call is the wired meowcaller call, for wa-test's -start-video probe only (IsVideo,
-// StartVideo and its StopVideo; m7-plan S9 removes it). Every callback, every frame and
-// every other video stanza belongs to the Leg (m6-plan D19); meowcaller keeps one slot
-// per callback, so registering one here replaces the Leg's.
-func (l *Leg) Call() *meowcaller.Call { return l.mc }
 
 // Answer accepts the (ringing, inbound) call; once it returned nil our camera may be
 // sent (D29's open).

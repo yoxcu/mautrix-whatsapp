@@ -192,7 +192,7 @@ func TestInboundVideo(t *testing.T) {
 			States: 1, Upgrades: 1, KeyframeRequests: 4}
 		w.tx = media.VideoTxStats{Frames: 20, Taken: 15, Errors: 1, DroppedBeforeAnswer: 1, DroppedOff: 1,
 			DroppedGated: 1, DroppedWaitIDR: 1, IDRs: 1, KeyframeRequests: 2, MaxKeyframeWait: 120 * time.Millisecond,
-			CameraOn: 1, CameraOff: 1}
+			CameraOn: 1, CameraOff: 1, CameraUpgradeSent: 2, CameraUpgradeAccepted: 1, CameraUpgradeDeclined: 1}
 		r.call.stats.LK.OurCamera = lk.VideoStats{Published: true, Bound: true, Frames: 28, DroppedKey: 1, DroppedOff: 1,
 			DroppedOverflow: 1, Errors: 1, SPSInserted: 1, KeyframeRequests: 3, Subscribed: true}
 		r.call.stats.LK.RemoteCameras = lk.CameraStats{Frames: 22, KeyFrames: 2, Dropped: 1, PLIs: 2, W: 640, H: 360}
@@ -221,7 +221,8 @@ func TestInboundVideo(t *testing.T) {
 			"tx_video_frames": 20.0, "tx_video_taken": 15.0, "tx_video_errors": 1.0, "tx_video_dropped_before_answer": 1.0,
 			"tx_video_dropped_off": 1.0, "tx_video_dropped_gated": 1.0, "tx_video_dropped_voice": 0.0,
 			"tx_video_dropped_wait_idr": 1.0, "tx_video_dropped_queue": 0.0, "tx_keyframe_requests": 2.0,
-			"tx_keyframe_max_ms": 120.0, "camera_on": 1.0, "camera_off": 1.0, "mx_camera_frames": 22.0,
+			"tx_keyframe_max_ms": 120.0, "camera_on": 1.0, "camera_off": 1.0, "camera_upgrade_sent": 2.0,
+			"camera_upgrade_accepted": 1.0, "camera_upgrade_declined": 1.0, "mx_camera_frames": 22.0,
 			"mx_camera_dropped": 1.0, "mx_plis": 2.0, "mx_camera_switches": 1.0, "mx_camera_size": "640x360",
 			"transcode_frames": 20.0, "transcode_starts": 1.0, "transcode_dropped": 2.0, "transcode_idr_deferred": 1.0,
 			"transcode_idr_late": 0.0} {

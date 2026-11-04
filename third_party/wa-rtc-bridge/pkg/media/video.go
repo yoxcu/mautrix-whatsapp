@@ -136,7 +136,7 @@ type VideoTxStats struct {
 	// Dropped by the target itself, so that a handed frame is a packetized one (D30).
 	DroppedBeforeAnswer int // before the answer
 	DroppedOff          int // while the source says our camera is off
-	DroppedGated        int // while our camera-on announcement is on its way
+	DroppedGated        int // while our camera-on announcement or our switch to video is on its way
 	DroppedVoice        int // in a voice call
 	DroppedWaitIDR      int // while the far side waits for an IDR
 	DroppedQueue        int // the queue was full
@@ -147,6 +147,9 @@ type VideoTxStats struct {
 	// that ended it.
 	MaxKeyframeWait     time.Duration
 	CameraOn, CameraOff int // our camera announced on, off
+	// Our switches to video in a voice call (state 11, m7-plan D31) and the far side's
+	// answers to them: accepted (4 or 1), declined (5 or 8).
+	CameraUpgradeSent, CameraUpgradeAccepted, CameraUpgradeDeclined int
 }
 
 // Add sums b into s; MaxKeyframeWait is the longer of the two.
@@ -166,6 +169,9 @@ func (s *VideoTxStats) Add(b VideoTxStats) {
 	s.MaxKeyframeWait = max(s.MaxKeyframeWait, b.MaxKeyframeWait)
 	s.CameraOn += b.CameraOn
 	s.CameraOff += b.CameraOff
+	s.CameraUpgradeSent += b.CameraUpgradeSent
+	s.CameraUpgradeAccepted += b.CameraUpgradeAccepted
+	s.CameraUpgradeDeclined += b.CameraUpgradeDeclined
 }
 
 // Kept is what a source's next take starts from: the fields kept across takes, with

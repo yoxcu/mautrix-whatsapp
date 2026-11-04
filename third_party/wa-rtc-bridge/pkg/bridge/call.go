@@ -395,6 +395,8 @@ func (r *callState) over() {
 			Int("tx_video_dropped_wait_idr", tx.DroppedWaitIDR).Int("tx_video_dropped_queue", tx.DroppedQueue).
 			Int("tx_keyframe_requests", tx.KeyframeRequests).Int64("tx_keyframe_max_ms", tx.MaxKeyframeWait.Milliseconds()).
 			Int("camera_on", tx.CameraOn).Int("camera_off", tx.CameraOff).
+			Int("camera_upgrade_sent", tx.CameraUpgradeSent).Int("camera_upgrade_accepted", tx.CameraUpgradeAccepted).
+			Int("camera_upgrade_declined", tx.CameraUpgradeDeclined).
 			Int("mx_camera_frames", mx.Frames).Int("mx_camera_dropped", mx.Dropped).Int("mx_plis", mx.PLIs).
 			Int("mx_camera_switches", v.switches).Str("mx_camera_size", fmt.Sprintf("%dx%d", mx.W, mx.H)).
 			Int("transcode_frames", vp8.Frames).Int("transcode_starts", vp8.Starts).Int("transcode_dropped", vp8.Dropped).

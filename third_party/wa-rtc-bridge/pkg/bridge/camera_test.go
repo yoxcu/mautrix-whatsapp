@@ -134,9 +134,14 @@ func vp8Pub(sid string) lk.CameraEvent {
 
 // matrixCall forwards the picker's camera to the stage once a sink is set, and is the
 // only one that tells the sink our camera state: nothing at wiring, false when the
-// forwarded camera goes with no other one, true when one is forwarded again.
+// forwarded camera goes with no other one, true when one is forwarded again. The call is
+// a voice call (VideoBridged): our camera goes to the WhatsApp leg there too, which asks
+// the phone to switch to video (m7-plan D31); only VideoNone forwards nothing.
 func TestMatrixCameraForwarding(t *testing.T) {
 	c, l, s, o, logs := cameraCall(t)
+	if c.mode != VideoBridged {
+		t.Fatalf("mode %s, want a voice call", c.mode)
+	}
 	sink := &frames{}
 	c.onCamera(vp8Pub("A")) // before the sink: subscribed at once (D23)
 	settled(t, o, []string{"subscribe A"}, sink, nil)
