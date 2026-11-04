@@ -373,6 +373,40 @@ func TestLateAnswer(t *testing.T) {
 	}
 }
 
+// Your phone answered the call while it rang in the portal (m5-plan R1): the ghost
+// leaves as for a caller who hung up, its notice says where the call went, nothing is
+// sent to WhatsApp, and your join that arrives afterwards is refused as a late answer:
+// no call of the call your phone took, no call back.
+func TestAnsweredElsewhere(t *testing.T) {
+	e := newEnv(t, Config{})
+	e.attach()
+	leg := e.incoming(e.l, "CALL1", peerA, false)
+	e.ghostJoined(t)
+	waitFor(t, "the ring", func() bool { return len(e.hs.sent(roomA, rtc.NotificationType)) == 1 })
+	leg.end(bridge.AnsweredElsewhere)
+	e.waitCallOver(roomA)
+	if c := e.ghostState(roomA, ghostA); len(c) != 0 {
+		t.Errorf("the ghost's call.member %v, want it left", c)
+	}
+	if got := e.hs.notices(roomA, ghostA); !slices.Equal(got, []string{"WhatsApp call from " + label + " answered on another device"}) {
+		t.Errorf("ghost notices %q", got)
+	}
+	if got := leg.calls(); len(got) != 0 {
+		t.Errorf("WhatsApp leg calls %q, want none", got)
+	}
+
+	trig := e.ownerJoins(roomA)
+	n := notification(roomA, owner, trig.ID)
+	e.h.OnEvent(t.Context(), n)
+	waitFor(t, "two declines", func() bool { return len(e.hs.declines(roomA, n.ID)) == 2 })
+	waitFor(t, "the notice", func() bool { return len(e.hs.notices(roomA, bot)) == 1 })
+	if got := e.hs.notices(roomA, bot)[0]; got != noticeCallEnded.text {
+		t.Errorf("bot notice %q", got)
+	}
+	e.noDial(t)
+	e.noNumbers(t)
+}
+
 func TestAnswerableUntil(t *testing.T) {
 	h := New(Config{Enabled: true}, Deps{}, zerolog.Nop())
 	now := time.Now()

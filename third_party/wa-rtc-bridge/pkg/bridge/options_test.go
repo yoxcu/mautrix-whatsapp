@@ -383,22 +383,24 @@ func TestEndNoticeKinds(t *testing.T) {
 		dir      direction
 		st       *callState
 		res      Result
+		reason   string
 		answered bool
 		want     string
 	}{
-		{in, in.callState, Answered, true, "end_answered"},
-		{in, in.callState, Declined, false, "declined"},
-		{in, in.callState, Failed, false, "failed"},
-		{in, in.callState, Missed, false, "missed"},
-		{in, in.callState, CallerGone, false, "missed"},
-		{out, out.callState, Answered, true, "end_answered"},
-		{out, out.callState, Declined, false, "declined"},
-		{out, out.callState, Missed, false, "missed"},
-		{out, out.callState, Failed, false, "failed"},
-		{out, out.callState, CallerGone, false, "cancelled"},
-		{out, out.callState, Interrupted, false, "cancelled"},
+		{in, in.callState, Answered, "", true, "end_answered"},
+		{in, in.callState, Declined, "", false, "declined"},
+		{in, in.callState, Failed, "", false, "failed"},
+		{in, in.callState, Missed, "", false, "missed"},
+		{in, in.callState, CallerGone, "whatsapp: timeout", false, "missed"},
+		{in, in.callState, CallerGone, "whatsapp: " + AnsweredElsewhere, false, "answered_elsewhere"},
+		{out, out.callState, Answered, "", true, "end_answered"},
+		{out, out.callState, Declined, "", false, "declined"},
+		{out, out.callState, Missed, "", false, "missed"},
+		{out, out.callState, Failed, "", false, "failed"},
+		{out, out.callState, CallerGone, "", false, "cancelled"},
+		{out, out.callState, Interrupted, "", false, "cancelled"},
 	} {
-		c.st.out = Outcome{Result: c.res}
+		c.st.out = Outcome{Result: c.res, Reason: c.reason}
 		if c.answered {
 			c.st.out.Answered, c.st.out.Ended = time.Now(), time.Now()
 		}

@@ -693,6 +693,20 @@ func TestCallerGoneBeforeAnswer(t *testing.T) {
 	checkNotices(t, r, "Missed WhatsApp call from Alice (+491)")
 }
 
+// Your phone answered the call while it rang in Matrix (m5-plan R1): caller gone, the
+// ring and our membership end as for a caller who hung up, its own notice.
+func TestAnsweredElsewhere(t *testing.T) {
+	r := newRun().start(options())
+	r.rang(t)
+	r.wa.end(AnsweredElsewhere)
+	o := r.wait(t)
+
+	check(t, o, CallerGone, "whatsapp: "+AnsweredElsewhere)
+	checkCalls(t, "wa", r.wa.calls(), "play", "play nil")
+	checkCalls(t, "matrix", r.call.hungUp(), o.Reason)
+	checkNotices(t, r, "WhatsApp call from Alice (+491) answered on another device")
+}
+
 // A caller who hung up before we joined: no Matrix call at all.
 func TestCallerGoneBeforeJoin(t *testing.T) {
 	r := newRun()

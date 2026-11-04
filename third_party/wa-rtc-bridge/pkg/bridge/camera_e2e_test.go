@@ -997,9 +997,9 @@ func (e *e2eEnv) testCameraLeftRinging(t *testing.T) {
 	cap := &c.wa.capture
 	e2evideo.Wait(t, "units while it rings", 10*time.Second, func() bool { return len(cap.Units()) > 0 })
 	time.Sleep(2 * time.Second)
-	c.wa.end("answered on another device")
+	c.wa.end(AnsweredElsewhere)
 	out := c.wait(t, 15*time.Second)
-	e2eCheck(t, out, CallerGone, "whatsapp: answered on another device")
+	e2eCheck(t, out, CallerGone, "whatsapp: "+AnsweredElsewhere)
 	e2eCalls(t, c.wa.calls(), "play nil")
 	unwired := c.wa.unwiredAt()
 	time.Sleep(2 * time.Second)

@@ -16,6 +16,11 @@ import (
 // call it has dropped.
 const answerGoneWait = time.Second
 
+// AnsweredElsewhere is an incoming WhatsApp leg's EndReason when another device of our
+// own account (your phone) answered the call while it rang here (m5-plan R1). The call
+// ends as CallerGone, with its own end notice.
+const AnsweredElsewhere = "answered on another device"
+
 // InboundLeg is an incoming WhatsApp call (*wa.Leg implements it).
 type InboundLeg interface {
 	WALeg
@@ -121,6 +126,8 @@ func (in *inbound) endNotice() (kind, text string) {
 			minSec(in.out.Ended.Sub(in.out.Answered)))
 	case in.out.Result == Declined:
 		return "declined", "Declined WhatsApp call from " + in.o.Peer
+	case in.out.Result == CallerGone && in.out.Reason == "whatsapp: "+AnsweredElsewhere:
+		return "answered_elsewhere", fmt.Sprintf("WhatsApp call from %s answered on another device", in.o.Peer)
 	case in.out.Result == Failed:
 		return "failed", fmt.Sprintf("WhatsApp call from %s failed: %s", in.o.Peer, in.out.Reason)
 	}

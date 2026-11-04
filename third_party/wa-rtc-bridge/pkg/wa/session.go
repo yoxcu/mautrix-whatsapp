@@ -19,6 +19,7 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 
+	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/logid"
 )
 
@@ -39,6 +40,7 @@ type Session struct {
 
 	mu     sync.Mutex
 	offers map[string]time.Time // call ID → offer timestamp, until OnIncomingCall consumes it
+	legs   map[string]*Leg      // incoming call ID → its leg (NewLeg), until it is done
 }
 
 // Attach attaches the call layer to cli, which must not be connected yet: meowcaller
@@ -51,7 +53,8 @@ func Attach(cli *whatsmeow.Client, log zerolog.Logger) (*Session, error) {
 	if cli.IsConnected() {
 		return nil, errors.New("attach the call layer before connecting to WhatsApp")
 	}
-	s := &Session{WA: cli, log: log, signalling: zerolog.DebugLevel, offers: make(map[string]time.Time)}
+	s := &Session{WA: cli, log: log, signalling: zerolog.DebugLevel, offers: make(map[string]time.Time),
+		legs: make(map[string]*Leg)}
 	// Registered before meowcaller's handler, so it runs first (whatsmeow dispatches in
 	// registration order) and the timestamp is known when OnIncomingCall fires.
 	cli.AddEventHandler(s.preHandle)
@@ -64,9 +67,10 @@ func Attach(cli *whatsmeow.Client, log zerolog.Logger) (*Session, error) {
 func (s *Session) SetSignallingLevel(level zerolog.Level) { s.signalling = level }
 
 // preHandle runs before meowcaller for every event. It records offer timestamps and the
-// caller's LID↔PN mapping, and logs the call stanzas meowcaller does not explain: which
-// device accepted, rejected or ended a call, and an offer's ended-shaped attributes. The
-// devices are named by LogJID.
+// caller's LID↔PN mapping, ends an incoming call that another device of our account
+// answered (acceptedElsewhere), and logs the call stanzas meowcaller does not explain:
+// which device accepted, rejected or ended a call, and an offer's ended-shaped
+// attributes. The devices are named by LogJID.
 func (s *Session) preHandle(evt any) {
 	switch e := evt.(type) {
 	case *events.CallOffer:
@@ -89,6 +93,7 @@ func (s *Session) preHandle(evt any) {
 	case *events.CallAccept:
 		s.log.WithLevel(s.signalling).Str("call_id", e.CallID).Str("from", s.LogJID(s.WA.BackgroundEventCtx, e.From)).
 			Msg("whatsapp call accepted by a device")
+		s.acceptedElsewhere(e.CallID, e.From)
 	// Diagnostics only: meowcaller logs a reject without its reason, and ends the call
 	// on a reject or terminate from any of the peer's devices (meowcaller #25, #39).
 	case *events.CallReject:
@@ -99,6 +104,61 @@ func (s *Session) preHandle(evt any) {
 		s.log.Info().Str("call_id", e.CallID).Str("from", s.LogJID(s.WA.BackgroundEventCtx, e.From)).Str("reason", e.Reason).
 			Msg("whatsapp call terminated by a peer device")
 	}
+}
+
+// acceptedElsewhere ends the incoming call callID as bridge.AnsweredElsewhere when from,
+// an accept's sender, is another device of our own account and the call still rings
+// here (m5-plan R1). Seen on morty (2026-11-04): your phone's answer reaches this
+// companion as that accept only, from <your LID>@lid (device 0); no terminate and no
+// ended-shaped offer follow, and meowcaller ignores accepts of incoming calls
+// (mc/engine.go:859-862), so the call would ring on in Matrix and a later join would
+// answer a call long over. Nothing is sent to WhatsApp (Leg.endElsewhere). An accept
+// from the caller, or from this device, changes nothing, nor does any accept after our
+// Answer.
+//
+// An own device's reject is left to meowcaller, which ends the call as "rejected" on a
+// reject from any device (mc/engine.go:962-975): a decline on your phone was never
+// observed, and a companion's auto-reject (meowcaller #25) would look the same.
+func (s *Session) acceptedElsewhere(callID string, from types.JID) {
+	if !s.ownOtherDevice(from) {
+		return
+	}
+	s.mu.Lock()
+	l := s.legs[callID]
+	s.mu.Unlock()
+	if l != nil && l.endElsewhere(bridge.AnsweredElsewhere) {
+		s.log.Info().Str("call_id", callID).Str("from", s.LogJID(s.WA.BackgroundEventCtx, from)).
+			Msg("whatsapp call answered on another device of this account: ended here, nothing sent")
+	}
+}
+
+// ownOtherDevice reports whether jid is a device of our own account, by its LID or its
+// phone-number JID, other than this one.
+func (s *Session) ownOtherDevice(jid types.JID) bool {
+	for _, own := range []types.JID{s.WA.Store.GetLID(), s.WA.Store.GetJID()} {
+		if !own.IsEmpty() && jid.User == own.User && jid.Server == own.Server && jid.Device != own.Device {
+			return true
+		}
+	}
+	return false
+}
+
+// NewLeg wires an incoming call (from OnIncomingCall's fn, before anything answers it)
+// as a Leg, which the session ends if another device of our account answers the call
+// while it rings (acceptedElsewhere).
+func (s *Session) NewLeg(call *meowcaller.Call, rx RingConfig, log zerolog.Logger) *Leg {
+	l := wireLeg(call, rx, log)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, old := range s.legs {
+		select {
+		case <-old.Done():
+			delete(s.legs, id)
+		default:
+		}
+	}
+	s.legs[call.ID()] = l
+	return l
 }
 
 // OnIncomingCall registers the handler for fresh 1:1 offers; stale replayed offers and
@@ -178,7 +238,7 @@ func (s *Session) Dial(ctx context.Context, jid types.JID, video bool, log zerol
 	}
 	// meowcaller cannot take callbacks before the call starts, and OnEnd does not replay:
 	// an error ack between Call returning and the wiring ends the call unseen.
-	leg := NewLeg(call, DefaultRing, log.With().Str("call_id", call.ID()).Logger())
+	leg := wireLeg(call, DefaultRing, log.With().Str("call_id", call.ID()).Logger())
 	if call.State() == meowcaller.CallPhaseEnded {
 		return nil, errors.New("place call: WhatsApp ended the call at once (probably refused the offer; reason lost)")
 	}

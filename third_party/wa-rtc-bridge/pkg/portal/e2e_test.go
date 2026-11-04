@@ -127,6 +127,9 @@ func TestE2E(t *testing.T) {
 	t.Run("inbound: unmigrated power levels fixed", func(t *testing.T) { e.testUnmigrated(t, hub) })
 	t.Run("inbound: ring timeout", func(t *testing.T) { e.testInboundRingTimeout(t, hub) })
 	t.Run("inbound: caller gone", func(t *testing.T) { e.testInboundCallerGone(t, hub) })
+	t.Run("inbound: answered on another device, a later join refused", func(t *testing.T) {
+		e.testInboundAnsweredElsewhere(t, hub)
+	})
 	t.Run("inbound: everyone left (raw membership)", func(t *testing.T) { e.testInboundEveryoneLeft(t, hub) })
 	t.Run("inbound: caller hangs up after the answer", func(t *testing.T) { e.testInboundCallerGoneAfterAnswer(t, hub) })
 	t.Run("inbound: late answer refused; you already in the call when the next one comes", func(t *testing.T) {
@@ -411,6 +414,43 @@ func (e *e2eEnv) testInboundCallerGone(t *testing.T, x *e2eHub) {
 	}
 	e.checkLeft(t, room.ID, room.Ghost, GhostDevice)
 	e.checkNotices(t, room.ID, room.Ghost, start, "Missed WhatsApp call from "+e2eContact)
+	time.Sleep(e2ePause)
+}
+
+// testInboundAnsweredElsewhere (m5-plan R1, morty 2026-11-04): your phone answers the
+// call while it rings in the portal, so the WhatsApp leg ends as answered elsewhere: the
+// ghost leaves (the ring stops), its notice says so, nothing reaches WhatsApp, and bob's
+// join right after is refused by the bot as a late answer: the ghost does not join and
+// nothing is dialled.
+func (e *e2eEnv) testInboundAnsweredElsewhere(t *testing.T, x *e2eHub) {
+	room := e.rooms["A"]
+	start := time.Now()
+	dials := x.sess.dials.Load()
+	leg := x.offer(t, "E2E-IN-ELSEWHERE", room.Peer, false)
+	e.waitRing(t, start)
+	leg.end(bridge.AnsweredElsewhere)
+	x.idle(t, room.ID, 15*time.Second)
+	if got := leg.calls(); !slices.Equal(got, []string{"play nil"}) {
+		t.Errorf("WhatsApp leg calls %q", got)
+	}
+	e.checkLeft(t, room.ID, room.Ghost, GhostDevice)
+	e.checkNotices(t, room.ID, room.Ghost, start, "WhatsApp call from "+e2eContact+" answered on another device")
+
+	key, _ := e.rawJoin(t, room.ID) // within e2eLateAnswer
+	e2eWaitFor(t, "the refusal notice", 10*time.Second, func() bool {
+		return len(e.notices(t, room.ID, e.botID, start)) > 0
+	})
+	if got := e.notices(t, room.ID, e.botID, start); !slices.Equal(got, []string{noticeCallEnded.text}) {
+		t.Errorf("bot notices %q", got)
+	}
+	time.Sleep(time.Second)
+	if c := e.stateContent(t, room.ID, rtc.CallMemberType, rtc.StateKey(room.Ghost, GhostDevice, "10")); len(c) > 0 {
+		t.Error("the ghost joined for the late join")
+	}
+	if n := x.sess.dials.Load() - dials; n != 0 {
+		t.Errorf("dialled %d times", n)
+	}
+	e.rawLeave(t, room.ID, key)
 	time.Sleep(e2ePause)
 }
 

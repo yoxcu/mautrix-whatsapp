@@ -12,6 +12,7 @@ import (
 	"github.com/purpshell/meowcaller/rtp"
 	"github.com/rs/zerolog"
 
+	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/media"
 )
 
@@ -122,10 +123,11 @@ func (f *fakeCall) sent() []packet {
 	return slices.Clone(f.packets)
 }
 
-func (f *fakeCall) Answer() error { f.record("answer"); return nil }
-func (f *fakeCall) Reject() error { return f.finish("reject", "rejected") }
-func (f *fakeCall) Hangup() error { return f.finish("hangup", "hangup") }
-func (f *fakeCall) IsVideo() bool { return f.video }
+func (f *fakeCall) Answer() error            { f.record("answer"); return nil }
+func (f *fakeCall) Reject() error            { return f.finish("reject", "rejected") }
+func (f *fakeCall) Hangup() error            { return f.finish("hangup", "hangup") }
+func (f *fakeCall) EndLocally(reason string) { _ = f.finish("end locally", reason) }
+func (f *fakeCall) IsVideo() bool            { return f.video }
 func (f *fakeCall) AcceptVideo() error {
 	if f.acceptBlock != nil {
 		<-f.acceptBlock
@@ -273,7 +275,7 @@ func (f *fakeCall) finish(call, reason string) error {
 
 func newFakeLeg() (*Leg, *fakeCall) { return newFakeCallLeg(&fakeCall{}, zerolog.Nop()) }
 
-// newFakeCallLeg wires a Leg to f as NewLeg wires one to a *meowcaller.Call, whose media
+// newFakeCallLeg wires a Leg to f as wireLeg wires one to a *meowcaller.Call, whose media
 // has started.
 func newFakeCallLeg(f *fakeCall, log zerolog.Logger) (*Leg, *fakeCall) {
 	l := newLeg(f, DefaultRing, log)
@@ -310,12 +312,15 @@ func TestLegReject(t *testing.T) {
 		}
 	}
 
-	// The call already ended remotely: meowcaller reports nothing, the peer's reason stays.
+	// The call already ended remotely: nothing is sent (meowcaller would send a stray
+	// reject), the peer's reason stays.
 	l, f := newFakeLeg()
 	f.ended = true
-	l.finish("accepted_elsewhere")
-	_ = l.Reject()
-	if !isDone(l) || l.EndReason() != "accepted_elsewhere" {
+	l.finish("timeout")
+	if err := l.Reject(); err != nil || len(f.got()) != 0 {
+		t.Fatalf("Reject after the end: %v, calls %v", err, f.got())
+	}
+	if !isDone(l) || l.EndReason() != "timeout" {
 		t.Fatalf("after remote end: done %v, reason %q", isDone(l), l.EndReason())
 	}
 
@@ -325,6 +330,49 @@ func TestLegReject(t *testing.T) {
 	_ = l.Reject()
 	if !isDone(l) || l.EndReason() != "rejected" {
 		t.Fatalf("unreported end: done %v, reason %q", isDone(l), l.EndReason())
+	}
+}
+
+// Another device of our account answered the ringing call (m5-plan R1): the leg ends
+// with meowcaller's local end only, and afterwards nothing it does reaches meowcaller.
+// After our Answer, or once the call ended, it changes nothing.
+func TestLegEndElsewhere(t *testing.T) {
+	l, f := newFakeLeg()
+	if !l.endElsewhere(bridge.AnsweredElsewhere) {
+		t.Fatal("a ringing call was not ended")
+	}
+	if !isDone(l) || l.EndReason() != bridge.AnsweredElsewhere {
+		t.Fatalf("done %v, reason %q", isDone(l), l.EndReason())
+	}
+	if err := l.Answer(); !errors.Is(err, ErrEnded) {
+		t.Errorf("Answer after the end: %v, want ErrEnded", err)
+	}
+	if err := l.Reject(); err != nil {
+		t.Errorf("Reject after the end: %v", err)
+	}
+	l.Hangup("later")
+	if l.endElsewhere("again") {
+		t.Error("ended twice")
+	}
+	if calls := f.got(); !slices.Equal(calls, []string{"end locally"}) || l.EndReason() != bridge.AnsweredElsewhere {
+		t.Fatalf("calls %q, reason %q; want only meowcaller's local end", calls, l.EndReason())
+	}
+
+	l, f = newFakeLeg()
+	if err := l.Answer(); err != nil {
+		t.Fatal(err)
+	}
+	if l.endElsewhere(bridge.AnsweredElsewhere) || isDone(l) {
+		t.Fatal("ended a call we answered")
+	}
+	if calls := f.got(); !slices.Equal(calls, []string{"answer"}) {
+		t.Fatalf("calls %q", calls)
+	}
+
+	l, f = newFakeLeg()
+	l.finish("timeout")
+	if l.endElsewhere(bridge.AnsweredElsewhere) || l.EndReason() != "timeout" || len(f.got()) != 0 {
+		t.Fatalf("after the end: reason %q, calls %q", l.EndReason(), f.got())
 	}
 }
 

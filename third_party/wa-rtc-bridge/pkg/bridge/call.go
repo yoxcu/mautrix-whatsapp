@@ -173,8 +173,9 @@ const (
 	// WhatsApp ended the call unanswered).
 	Missed Result = "missed"
 	// CallerGone: the calling side gave up before the answer (inbound: the WhatsApp
-	// caller hung up; outbound: nobody joined, the ring was declined or the last human
-	// left while WhatsApp rang).
+	// caller hung up, or your own WhatsApp answered it elsewhere, AnsweredElsewhere;
+	// outbound: nobody joined, the ring was declined or the last human left while
+	// WhatsApp rang).
 	CallerGone Result = "caller gone"
 	// Failed: something failed before the answer (the Matrix side; outbound also the
 	// dial or WhatsApp refusing the offer). An incoming call is left ringing.

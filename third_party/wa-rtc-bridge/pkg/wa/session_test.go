@@ -3,10 +3,14 @@ package wa
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -30,6 +34,7 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 
+	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/logid"
 )
 
@@ -469,6 +474,130 @@ func hasLine(lines []map[string]any, level zerolog.Level, fields map[string]stri
 		}
 	}
 	return false
+}
+
+// sends records what our whatsmeow client sends: whatsmeow logs every node to its
+// "Send" logger before it writes the frame, and the fixture's client gets a socket that
+// takes the frame and drops it (no connection), so nothing escapes and nothing is missed.
+type sends struct {
+	waLog.Logger
+	mu    sync.Mutex
+	nodes []string
+}
+
+func (r *sends) Debugf(msg string, args ...any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.nodes = append(r.nodes, fmt.Sprintf(msg, args...))
+}
+
+// take returns the <call> stanzas sent since the last take (not the transport <ack>s
+// whatsmeow sends for every stanza received) and forgets them.
+func (r *sends) take() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for _, n := range r.nodes {
+		if strings.HasPrefix(n, "<call") {
+			out = append(out, n)
+		}
+	}
+	r.nodes = nil
+	return out
+}
+
+// recordSends gives the fixture's (attached, unconnected) client the recording socket.
+func (f *fixture) recordSends(t *testing.T) *sends {
+	t.Helper()
+	r := &sends{Logger: waLog.Noop}
+	cli := f.sess.WA
+	unexported(t, cli, "sendLog").Set(reflect.ValueOf(waLog.Logger(r)))
+	block, err := aes.NewCipher(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns := &socket.NoiseSocket{}
+	unexported(t, ns, "fs").Set(reflect.ValueOf(socket.NewFrameSocket(waLog.Noop, nil))) // no conn: frames dropped
+	unexported(t, ns, "writeKey").Set(reflect.ValueOf(gcm))
+	unexported(t, cli, "socket").Set(reflect.ValueOf(ns))
+	return r
+}
+
+// m5-plan R1, seen on morty (2026-11-04): your phone's answer of a call ringing here
+// reaches this companion as an accept from your account's device 0, and nothing else
+// follows. The ringing leg ends as answered elsewhere and nothing at all is sent for the
+// call, then or after (the call is gone in meowcaller too); an accept from the caller,
+// from this device, or after our Answer changes nothing.
+func TestAcceptedElsewhere(t *testing.T) {
+	ownPhoneLID := types.JID{User: ownLID.User, Server: types.HiddenUserServer}
+	ownPhonePN := types.NewADJID(ownJID.User, 0, 0)
+	for _, c := range []struct {
+		name   string
+		from   types.JID
+		answer bool // we answer before the accept
+		ends   bool
+	}{
+		{"your phone, by LID", ownPhoneLID, false, true},
+		{"your phone, by phone number", ownPhonePN, false, true},
+		{"another companion of yours", types.JID{User: ownLID.User, Device: 7, Server: types.HiddenUserServer}, false, true},
+		{"the caller", peerDev, false, false},
+		{"this device", ownLID, false, false},
+		{"your phone after our answer", ownPhoneLID, true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFixture(t, nil)
+			sent := f.recordSends(t)
+			var leg *Leg
+			var call *meowcaller.Call
+			f.sess.OnIncomingCall(func(mc *meowcaller.Call, _ time.Time) {
+				call, leg = mc, f.sess.NewLeg(mc, DefaultRing, zerolog.Nop())
+			})
+			f.receive(f.offer(t, "C1", time.Now(), nil))
+			if leg == nil {
+				t.Fatalf("offer not surfaced:\n%s", f.logs)
+			}
+			// The recorder sees what is sent: meowcaller's eager preaccept.
+			if got := sent.take(); len(got) != 1 || !strings.Contains(got[0], "<preaccept") {
+				t.Fatalf("sent at the offer %q, want the preaccept", got)
+			}
+			if c.answer {
+				if err := leg.Answer(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.receive(stanza("accept", "C1", c.from, nil))
+			ended := len(f.lines(t, "whatsapp call answered on another device of this account: ended here, nothing sent")) == 1
+			if !c.ends {
+				if isDone(leg) || ended || call.State() == meowcaller.CallPhaseEnded {
+					t.Fatalf("ended (done %v, reason %q, phase %d)", isDone(leg), leg.EndReason(), call.State())
+				}
+				if got := sent.take(); len(got) != 0 {
+					t.Errorf("sent %q", got)
+				}
+				return
+			}
+			if !isDone(leg) || leg.EndReason() != bridge.AnsweredElsewhere || !ended {
+				t.Fatalf("done %v, reason %q, logged %v:\n%s", isDone(leg), leg.EndReason(), ended, f.logs)
+			}
+			if call.State() != meowcaller.CallPhaseEnded {
+				t.Errorf("meowcaller's call is %s, want ended", phaseName(call.State()))
+			}
+			// What the bridge may still do to the leg sends nothing either.
+			if err := leg.Answer(); !errors.Is(err, ErrEnded) {
+				t.Errorf("Answer: %v", err)
+			}
+			_ = leg.Reject()
+			leg.Hangup("teardown")
+			f.receive(stanza("accept", "C1", c.from, nil)) // a repeat
+			if got := sent.take(); len(got) != 0 {
+				t.Errorf("sent %q for a call your phone took, want nothing", got)
+			}
+		})
+	}
 }
 
 // The label prefers the store's name and number; the number as dialled stands in for an
