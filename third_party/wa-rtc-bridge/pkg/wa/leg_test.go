@@ -83,6 +83,7 @@ type fakeCall struct {
 	video       bool          // IsVideo
 	acceptErr   error         // AcceptVideo's
 	acceptBlock chan struct{} // non-nil: AcceptVideo waits until it is closed
+	stopBlock   chan struct{} // non-nil: StopVideo waits until it is closed, before it takes the lock
 	enableErr   error         // SetVideoEnabled(true)'s, read under mu
 	startErr    error         // StartVideo's, read under mu
 	keyframeErr error         // RequestPeerKeyframe's
@@ -150,6 +151,9 @@ func (f *fakeCall) SetVideoEnabled(enabled bool) error {
 	return nil
 }
 func (f *fakeCall) StopVideo() error {
+	if f.stopBlock != nil {
+		<-f.stopBlock
+	}
 	f.record("stop video")
 	f.mu.Lock()
 	defer f.mu.Unlock()

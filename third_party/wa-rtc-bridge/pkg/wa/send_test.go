@@ -73,11 +73,29 @@ type sendTest struct {
 	clk  *media.FakeClock
 	cam  *camera
 	rtp  uint32 // the next frame's
-	logs *bytes.Buffer
+	logs *syncBuffer
+}
+
+// syncBuffer is the Leg's log: the stanza goroutine and the test's own calls write it.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
 
 func newSendTest(t *testing.T, video bool) *sendTest {
-	var logs bytes.Buffer
+	var logs syncBuffer
 	l, f := newFakeCallLeg(&fakeCall{video: video}, zerolog.New(&logs))
 	clk := &media.FakeClock{}
 	clk.Advance(time.Hour) // the sender's zero times mean "none yet"
@@ -421,6 +439,32 @@ func TestSendPeerVoice(t *testing.T) {
 	}
 }
 
+// The phone cancels its own switch (its 8) before our AcceptVideo ran, which then fails
+// (meowcaller dropped the switch), or the accept fails by itself: the next frame decides
+// again, and our camera sends our 11.
+func TestSendPeerSwitchCancelled(t *testing.T) {
+	for _, cancel := range []bool{true, false} {
+		st := newSendTest(t, false)
+		st.open()
+		st.f.acceptErr = errors.New("meowcaller: no pending peer video upgrade")
+		block := make(chan struct{})
+		st.f.acceptBlock = block
+		st.l.videoState(meowcaller.VideoState{Upgrade: true, Raw: 11})
+		if cancel {
+			st.f.peer(8)
+		}
+		close(block)
+		st.settle()
+		st.frames(3)
+		if got, want := st.stanzas(), []string{"accept video", "start video"}; !slices.Equal(got, want) {
+			t.Errorf("cancelled %v: stanzas %v, want %v", cancel, got, want)
+		}
+		if tx := st.tx(); tx.CameraUpgradeSent != 1 || tx.DroppedGated != 3 {
+			t.Errorf("cancelled %v: tx %+v", cancel, tx)
+		}
+	}
+}
+
 // The phone switches a voice call to video, and our camera comes on with its camera-on
 // (wa-test's run B): the frames before our accept returned wait for it (gated) and ask
 // for no switch of ours (D30's order trap); after it our 1 at once and an IDR (no second
@@ -592,6 +636,68 @@ func TestSendUpgradeDeclined(t *testing.T) {
 		t.Errorf("off while our 11 waits: %v, want %v; packetized %s", got, want, st.keys(0))
 	}
 	if tx := st.tx(); tx.CameraOff != 1 || tx.DroppedOff != 2 {
+		t.Errorf("tx %+v", tx)
+	}
+}
+
+// Our camera goes off while our 11 waits, and the phone accepts it by itself after our
+// 6 (block 1d: its 4 ~0.6 s after the 11): the call is video for us. Latched at the 4,
+// meowcaller's 1 gets our 6 again; on again, our 1, never a second 11. An off and an on
+// inside that window send no second 11 either (an 11 into a call the phone made video is
+// untested): the frames stay gated until the phone's 4, and then our 1 goes out behind
+// the 6, also when the 4 overtakes a 6 that is still queued.
+func TestSendUpgradeAfterOff(t *testing.T) {
+	st := newSendTest(t, false)
+	st.open()
+	st.frames(2)
+	st.cam.sink.SetVideoActive(false)
+	st.settle()
+	st.f.peer4()
+	st.settle()
+	st.cam.sink.SetVideoActive(true)
+	st.frames(4)
+	want := []string{"start video", "stop video", "their 4: meowcaller's 1", "stop video", "video enabled true"}
+	if got := st.stanzas(); !slices.Equal(got, want) {
+		t.Errorf("off, the 4, on: %v, want %v", got, want)
+	}
+	if got := st.keys(0); got != "IPP" {
+		t.Errorf("packetized %s, want IPP", got)
+	}
+	if tx := st.tx(); tx.CameraUpgradeSent != 1 || tx.CameraUpgradeAccepted != 1 || tx.CameraOn != 1 || tx.CameraOff != 2 {
+		t.Errorf("tx %+v", tx)
+	}
+	if !strings.Contains(st.logs.String(), `"why":"phone_4"`) {
+		t.Errorf("no phone_4 off:\n%s", st.logs)
+	}
+
+	// Off and on before the phone's 4, which comes while our 6 is still queued.
+	st = newSendTest(t, false)
+	st.open()
+	st.frames(2)
+	block := make(chan struct{})
+	st.f.stopBlock = block
+	frame := func() { // no settle: the 6 is held
+		st.cam.frame(st.rtp)
+		st.rtp += 4500
+		st.clk.Advance(50 * time.Millisecond)
+	}
+	st.cam.sink.SetVideoActive(false)
+	st.cam.sink.SetVideoActive(true)
+	frame()
+	frame()
+	st.f.peer4()
+	frame() // queues our 1 behind the 6
+	close(block)
+	st.settle()
+	st.frames(3)
+	want = []string{"start video", "their 4: meowcaller's 1", "stop video", "video enabled true"}
+	if got := st.stanzas(); !slices.Equal(got, want) {
+		t.Errorf("off and on, then the 4: %v, want %v", got, want)
+	}
+	if got := st.keys(0); got != "IPP" {
+		t.Errorf("packetized %s, want IPP", got)
+	}
+	if tx := st.tx(); tx.CameraUpgradeSent != 1 || tx.CameraUpgradeAccepted != 1 || tx.CameraOn != 1 || tx.DroppedGated != 5 {
 		t.Errorf("tx %+v", tx)
 	}
 }
@@ -824,7 +930,7 @@ func TestSenderRows(t *testing.T) {
 		s := &sender{idle: sendIdle}
 		s.mediaReady(false)
 		s.answer()
-		if st := s.frame(t0, true, 0, false); st.stanza != stanzaUpgrade || st.hand || s.announced != upgrading {
+		if st := s.frame(t0, true, 0, false); st.stanza != stanzaUpgrade || st.hand || !s.asked {
 			t.Fatalf("voice call, first frame: %+v, %d", st, s.announced)
 		}
 		return s
@@ -844,7 +950,7 @@ func TestSenderRows(t *testing.T) {
 	if st := s.frame(t0, false, 0, false); st.stanza != noStanza || !s.peerUpgrade {
 		t.Errorf("glare, before the accept: %+v", st)
 	}
-	if st := s.accepted(t0); st != (step{}) || !s.video || s.announced != upgrading || s.peerUpgrade {
+	if st := s.accepted(t0); st != (step{}) || !s.video || !s.asked || s.peerUpgrade {
 		t.Errorf("glare, accepted: %+v, %+v", st, s)
 	}
 	if st := s.frame(t0, false, 0, false); st.hand || st.stanza != noStanza {
@@ -856,6 +962,28 @@ func TestSenderRows(t *testing.T) {
 	}
 	if st := s.frame(t0, true, 0, false); !st.hand {
 		t.Errorf("glare, the IDR after the 1: %+v", st)
+	}
+	// The phone's 1 to our 11 after our 6: the call is video, our camera stays off
+	// (meowcaller opened nothing), no stanza.
+	s = voice()
+	s.setActive(false)
+	if st := s.peerState(t0, 1); st.stanza != noStanza || !s.video || s.asked || s.announced != announcedOff ||
+		s.st.CameraUpgradeAccepted != 1 {
+		t.Errorf("the phone's 1 after our 6: %+v, %+v", st, s)
+	}
+	// The phone cancels its own switch (its 5 or 8): meowcaller drops it, and so does
+	// the Leg; the next frame sends our 11.
+	for _, raw := range []int{5, 8} {
+		s = &sender{idle: sendIdle}
+		s.mediaReady(false)
+		s.answer()
+		s.peerState(t0, 11)
+		if st := s.peerState(t0, raw); st != (step{}) || s.peerUpgrade || s.noUpgrade {
+			t.Errorf("the phone's 11, then its %d: %+v, %+v", raw, st, s)
+		}
+		if st := s.frame(t0, false, 0, false); st.stanza != stanzaUpgrade {
+			t.Errorf("after the phone's %d: %+v", raw, st)
+		}
 	}
 	// The phone's 1 or 5 while no 11 of ours waits: nothing.
 	s = &sender{idle: sendIdle}

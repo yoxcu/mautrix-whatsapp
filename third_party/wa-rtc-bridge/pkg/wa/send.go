@@ -64,12 +64,9 @@ type announcement int
 
 const (
 	announcedNone announcement = iota // nothing yet: before the answer, or a voice call
-	announcedOn                       // the video offer, our video dial, or our 1
+	announcedOn                       // the video offer, our video dial, our 1, or our 11 (D31)
 	announcedOff                      // our 6, or the 6 AcceptVideo sends before its 4
 	turningOn                         // our 1 is queued: frames are dropped until it returned
-	// upgrading: our 11 (D31) is queued or out; meowcaller gates our frames until the
-	// phone's 4 or 1, and so does the Leg.
-	upgrading
 )
 
 // cameraStanza is one of our camera stanzas; the Leg sends it on its stanza queue.
@@ -112,9 +109,15 @@ type sender struct {
 	// the phone's switch, the phone's 4 or 1 answered our 11); cleared by the phone's 0.
 	// Never meowcaller's IsVideo, which flips with either side's camera.
 	video bool
+	// asked: our 11 (D31) is queued or out and the phone has not answered it (its 4, 1, 5
+	// or 8) nor sent its 0; a failed 11 clears it, our 6 does not (the phone answers by
+	// itself, docs/m7.md block 1d, also after our 6). Meanwhile frames are gated and no
+	// second 11 goes out: an 11 into a call the phone already made video is untested.
+	asked bool
 	// peerUpgrade: the phone's own switch to video (its 3 or 11) waits for our
 	// AcceptVideo; meanwhile our camera sends no 11 of ours (D30's order trap) and its
-	// frames are gated. A failed accept leaves it set: no 11 of ours in that call.
+	// frames are gated. Cleared by the accept, a failed one and the phone's 5 or 8 (it
+	// cancelled its switch, and meowcaller drops it).
 	peerUpgrade bool
 	// noUpgrade: the phone declined our 11 (its 5 or 8) or turned the call to voice (its
 	// 0): no 11 again until the latch is set (and cleared).
@@ -142,10 +145,8 @@ func (s *sender) live(now time.Time) bool {
 	return !s.latch && !s.lastFrame.IsZero() && now.Sub(s.lastFrame) < s.idle
 }
 
-// on: we told WhatsApp our camera is on, or our 1 or our 11 is on its way.
-func (s *sender) on() bool {
-	return s.announced == announcedOn || s.announced == turningOn || s.announced == upgrading
-}
+// on: we told WhatsApp our camera is on (also by our 11), or our 1 is on its way.
+func (s *sender) on() bool { return s.announced == announcedOn || s.announced == turningOn }
 
 // refuse is RefuseVideo: the call takes no video (D21's voice).
 func (s *sender) refuse() { s.refused, s.video = true, false }
@@ -216,10 +217,10 @@ func (s *sender) frame(now time.Time, key bool, rtp uint32, full bool) step {
 		if !s.voiceLogged {
 			st.info, s.voiceLogged = "our camera is on in a voice call: not sent", true
 		}
-	case !s.video && (s.announced == upgrading || s.peerUpgrade || retry):
+	case s.asked || s.peerUpgrade || !s.video && retry: // our 11 or the phone's switch waits; glare: the phone's 1 opens it
 		dropped = &s.st.DroppedGated
 	case !s.video: // D31: our switch to video; the phone's 4 or 1 opens meowcaller's sender
-		s.announced = upgrading
+		s.announced, s.asked = announcedOn, true
 		st.stanza, st.why = stanzaUpgrade, "frame"
 		dropped = &s.st.DroppedGated
 	case s.announced == announcedOff && retry:
@@ -228,7 +229,7 @@ func (s *sender) frame(now time.Time, key bool, rtp uint32, full bool) step {
 		s.announced = turningOn
 		st.stanza, st.why = stanzaOn, "frame"
 		dropped = &s.st.DroppedGated
-	case s.announced == turningOn || s.announced == upgrading: // upgrading: both sides asked (glare), the phone's 1 opens it
+	case s.announced == turningOn:
 		dropped = &s.st.DroppedGated
 	case s.needIDR && !key:
 		dropped = &s.st.DroppedWaitIDR
@@ -324,8 +325,9 @@ func (s *sender) idleFired(now time.Time) step {
 // sent is the Leg's stanza st, returned at now with meowcaller's err; it reports whether
 // to log the error. After our 1, meowcaller waits for an IDR and fires no keyframe
 // callback: the Leg asks itself. After our 11 it waits for the phone's 4 or 1, whose
-// keyframe callback asks. A failed 1 or 11 leaves our camera off; a frame keyframeRetry
-// later tries again, and only the first failure of a call is logged (M6).
+// keyframe callback asks. A failed 1 or 11 leaves our camera off (meowcaller turns it off
+// again); a frame keyframeRetry later tries again, and only the first failure of a call
+// is logged (M6).
 func (s *sender) sent(now time.Time, st cameraStanza, err error) (next step, logErr bool) {
 	switch {
 	case err != nil:
@@ -336,16 +338,13 @@ func (s *sender) sent(now time.Time, st cameraStanza, err error) (next step, log
 	default:
 		s.st.CameraOff++
 	}
-	if !(st == stanzaOn && s.announced == turningOn || st == stanzaUpgrade && s.announced == upgrading) {
-		return step{}, err != nil // an off was queued after it, or the phone answered our 11 first
+	if !(st == stanzaOn && s.announced == turningOn || st == stanzaUpgrade && s.asked && err != nil) {
+		return step{}, err != nil // an off was queued after it; our 11 went out (the phone's answer opens our sender)
 	}
 	if err != nil {
-		s.announced, s.onFailed = announcedOff, now
+		s.announced, s.asked, s.onFailed = announcedOff, false, now
 		logErr, s.onLogged = !s.onLogged, true
 		return step{}, logErr
-	}
-	if st == stanzaUpgrade {
-		return step{}, false
 	}
 	s.announced = announcedOn
 	s.needIDR = true
@@ -355,9 +354,12 @@ func (s *sender) sent(now time.Time, st cameraStanza, err error) (next step, log
 
 // accepted is our AcceptVideo of the phone's switch, at now. AcceptVideo sent 6 before
 // its 4 unless our camera was on for meowcaller; so the camera is announced off, and a
-// live camera turns on at once.
+// live camera turns on at once. With our 11 out (glare) meowcaller still gates our
+// sender, until the phone's 1; after our 6 it does not, and the call is video now: our 11
+// waits for nothing.
 func (s *sender) accepted(now time.Time) step {
 	s.peerUpgrade = false
+	s.asked = s.asked && s.on()
 	if s.refused {
 		return step{stanza: stanzaMute, why: "refused"}
 	}
@@ -372,23 +374,32 @@ func (s *sender) accepted(now time.Time) step {
 	return step{stanza: stanzaOn, why: "accepted", arm: true}
 }
 
+// acceptFailed is our AcceptVideo of the phone's switch, failed (the phone cancelled it
+// first and meowcaller dropped it, mc/engine.go:271-275, or the stanza failed): the next
+// frame decides again.
+func (s *sender) acceptFailed() step {
+	s.peerUpgrade = false
+	return step{}
+}
+
 // peerState is one of the phone's video states at now. On its 4 meowcaller has just sent
 // our 1 and enabled our sender (and fired the keyframe callback before this, so the IDR
 // wait starts here): a live camera in a video call takes it, a call that takes no video
 // gets our 0 (as accepted), anything else our 6 again. Its 4 or 1 to our 11 makes the
-// call video for us (meowcaller opened our sender as above, D31). Its 5 or 8 declines
-// our 11 (meowcaller closed our sender). Its 3 or 11 is its own switch, which waits for
-// our AcceptVideo. Its 0 [U, block 1e] makes the call voice for us: frames are dropped
-// from now on, no stanza.
+// call video for us (meowcaller opened our sender as above, D31), also after our 6. Its
+// 5 or 8 declines our 11 (meowcaller closed our sender) and cancels its own switch. Its
+// 3 or 11 is its own switch, which waits for our AcceptVideo. Its 0 [U, block 1e] makes
+// the call voice for us: frames are dropped from now on, no stanza.
 func (s *sender) peerState(now time.Time, raw int) step {
 	switch raw {
 	case signaling.VideoStateUpgradeAccept, signaling.VideoStateEnabled:
-		if s.announced == upgrading {
+		if s.asked {
 			return s.upgraded(now, raw)
 		}
 	case signaling.VideoStateUpgradeReject, signaling.VideoStateUpgradeCancel:
-		if s.announced == upgrading {
-			s.announced, s.noUpgrade = announcedOff, true
+		s.peerUpgrade = false // meowcaller drops the phone's own switch too (mc/engine.go:1183-1184)
+		if s.asked {
+			s.announced, s.asked, s.noUpgrade = announcedOff, false, true
 			s.st.CameraUpgradeDeclined++
 			return step{info: "the contact declined our switch to video"}
 		}
@@ -413,26 +424,32 @@ func (s *sender) peerState(now time.Time, raw int) step {
 		s.announced = announcedOn // meowcaller's 1
 		return s.off("phone_4")
 	case signaling.VideoStateDisabled:
-		s.video, s.noUpgrade = false, true
+		s.video, s.asked, s.noUpgrade = false, false, true
 	}
 	return step{}
 }
 
-// upgraded is the phone's 4 or 1 (raw) to our 11, at now: the call is video for us and
-// our camera announced on (the 4 got meowcaller's 1); a camera that is no longer live
-// gets our 6.
+// upgraded is the phone's 4 or 1 (raw) to our 11, at now: the call is video for us.
+// Without our 6 since the 11 meowcaller opened our sender (the 4 with its 1): a live
+// camera takes it, one that is no longer live gets our 6. After our 6 (out or still
+// queued) our camera stays off: a live one turns on at its next frame (our 1, behind
+// the 6), and the 4's 1 of meowcaller gets our 6 again.
 func (s *sender) upgraded(now time.Time, raw int) step {
-	s.video, s.announced = true, announcedOn
+	s.video, s.asked = true, false
 	s.st.CameraUpgradeAccepted++
-	if !s.live(now) {
-		st := s.off(fmt.Sprintf("phone_%d", raw))
-		st.info = "the contact accepted our switch to video"
-		return st
+	var st step
+	switch live := s.live(now); {
+	case s.announced == announcedOn && live:
+		if s.needIDR {
+			s.waitFrom = now
+		}
+		st.arm = true
+	case s.announced == announcedOn || raw == signaling.VideoStateUpgradeAccept && !live:
+		s.announced = announcedOn // also meowcaller's 1 after our 6
+		st = s.off(fmt.Sprintf("phone_%d", raw))
 	}
-	if s.needIDR {
-		s.waitFrom = now
-	}
-	return step{arm: true, info: "the contact accepted our switch to video"}
+	st.info = "the contact accepted our switch to video"
+	return st
 }
 
 // take returns the counters since the previous take and resets them.

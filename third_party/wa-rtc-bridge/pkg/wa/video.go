@@ -175,6 +175,7 @@ func peerCameraOn(raw int) (on, known bool) {
 func (l *Leg) acceptUpgrade(now time.Time) {
 	if err := l.call.AcceptVideo(); err != nil {
 		l.log.Error().Err(err).Msg("accepting the peer's switch to video failed")
+		l.sendEvent(func(s *sender) step { return s.acceptFailed() })
 		return
 	}
 	l.vmu.Lock()
