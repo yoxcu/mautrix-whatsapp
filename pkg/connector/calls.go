@@ -259,8 +259,10 @@ func (r callResolver) Outbound(ctx context.Context, roomID id.RoomID, sender id.
 // status broadcast). One read of the logins in p, from the bridge DB, decides both
 // refusals: none of sender's is portal.ErrNoLogin (two of sender's: the first wins, as in
 // bridgev2's FindPreferredLogin), and then another Matrix user's login or a relay in p
-// is portal.ErrSharedPortal (D47). The login need not be connected: the hub says so.
-// The Room's Ghost is empty: the bot is a group call's identity (D45).
+// is portal.ErrSharedPortal (D47). The login need not be connected, nor loaded in
+// bridgev2's cache (a start, a re-login): the hub says "not connected" for it, after
+// D65's list, and a not-loaded login is the empty key, which the hub has none for. The
+// Room's Ghost is empty: the bot is a group call's identity (D45).
 func (r callResolver) group(ctx context.Context, p *bridgev2.Portal, sender id.UserID) (*portal.Room, portal.LoginKey, error) {
 	if p.MXID == "" || p.RoomType != database.RoomTypeDefault {
 		return nil, "", nil
@@ -291,14 +293,15 @@ func (r callResolver) group(ctx context.Context, p *bridgev2.Portal, sender id.U
 	case shared:
 		return nil, "", portal.ErrSharedPortal
 	}
+	room := &portal.Room{ID: p.MXID, Owner: own.UserMXID, Peer: chat, Name: p.Name}
 	ul := r.wa.Bridge.GetCachedUserLoginByID(own.ID)
 	if ul == nil {
 		r.wa.Bridge.Log.Debug().Str("component", "calls").Stringer("room_id", p.MXID).
 			Str("sender", logid.Mask(string(sender))).Str("login", logid.Hash(string(own.ID))).
 			Msg("Call in a group portal whose login is not loaded")
-		return nil, "", nil
+		return room, "", nil
 	}
-	return &portal.Room{ID: p.MXID, Owner: ul.UserMXID, Peer: chat, Name: p.Name}, portal.LoginKey(ul.ID), nil
+	return room, portal.LoginKey(ul.ID), nil
 }
 
 // room is p as a callable DM portal of ul, or nil: no portal, no Matrix room, not a DM,

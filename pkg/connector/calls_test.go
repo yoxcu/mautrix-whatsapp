@@ -668,7 +668,10 @@ func TestResolverOutbound(t *testing.T) {
 		{"relay", "!relay:example.com", bob, nil, "", portal.ErrSharedPortal},
 		{"community space", "!space:example.com", bob, nil, "", nil},
 		{"newsletter", "!news:example.com", bob, nil, "", nil},
-		{"login not loaded", "!dave:example.com", dave, nil, "", nil},
+		// The Room without a login key: the hub answers "not connected" (after D65's list).
+		{"login not loaded", "!dave:example.com", dave,
+			&portal.Room{ID: "!dave:example.com", Owner: dave, Peer: types.NewJID("120363000000000007", types.GroupServer),
+				Name: "Gamma group !dave:example.com"}, "", nil},
 		{"no portal", "!other:example.com", bob, nil, "", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -695,7 +698,8 @@ func TestResolverOutbound(t *testing.T) {
 // TestGroupCallCommandGlue: `!wa call` in group portals through the glue and the hub
 // (D65 first, then D47's and D60's replies; pkg/portal's tests cover the rest). Bob's
 // login is attached but not connected, so a call of his is refused with the hub's
-// not-connected text, not with D60's: the Resolver does not ask for a connected login.
+// not-connected text, not with D60's: the Resolver does not ask for a connected login,
+// nor for a loaded one (dave's).
 func TestGroupCallCommandGlue(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
@@ -717,6 +721,11 @@ func TestGroupCallCommandGlue(t *testing.T) {
 			"`!wa call` works only in a WhatsApp chat your account is in"},
 		{"listed, community space", []id.UserID{bob}, "!space:example.com", bob,
 			"`!wa call` works only in a WhatsApp chat's room (a contact's or a group's)"},
+		// A login bridgev2 has not loaded (yet): D65's reply first, then the hub's
+		// not-connected text, never the not-a-portal one.
+		{"not listed, login not loaded", nil, "!dave:example.com", dave,
+			"Group calls are not switched on for your account on this bridge."},
+		{"listed, login not loaded", []id.UserID{dave}, "!dave:example.com", dave, "WhatsApp is not connected"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newResolverFixture(t, portal.Config{Enabled: true, GroupCalls: portal.GroupCalls{Users: tc.users}})
