@@ -129,12 +129,12 @@ func TestRealMainClip(t *testing.T) {
 		t.Errorf("output IDRs at %v, want 0 and 60 among them", keys)
 	}
 	for i := 1; i < len(keys); i++ {
-		if keys[i]-keys[i-1] > 15 {
-			t.Errorf("output IDRs at %v: more than 15 frames apart", keys)
+		if keys[i]-keys[i-1] > gop {
+			t.Errorf("output IDRs at %v: more than %d frames apart", keys, gop)
 			break
 		}
 	}
-	if last := keys[len(keys)-1]; len(frames)-last > 15 {
+	if last := keys[len(keys)-1]; len(frames)-last > gop {
 		t.Errorf("output IDRs at %v", keys)
 	}
 	path := concat(t, frames, "rotated.h264")

@@ -13,7 +13,9 @@
 package rotate
 
 import (
+	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -36,6 +38,9 @@ var filters = [4]string{0: "", 1: "transpose=clock", 2: "hflip,vflip", 3: "trans
 // a key frame (the camera's rule, D17).
 const keyframeRetry = 500 * time.Millisecond
 
+// gop is the longest run of frames between our IDRs: ~3 s at the phone's ~16 fps.
+const gop = 48
+
 // aud is an access unit delimiter. Written after each access unit, it tells ffmpeg's
 // parser that the unit is complete, so it decodes it at once (2 ms instead of one frame
 // later, m6-plan §14.3).
@@ -44,16 +49,19 @@ var aud = []byte{0, 0, 0, 1, 9, 0xf0}
 // ffmpegArgs is the one ffmpeg command line (m6-plan §14.4), filter being one of
 // filters. Single-threaded with tiny probing, so a frame comes out ~2 ms after it went
 // in; every WhatsApp IDR becomes one of ours (-force_key_frames source), so a keyframe
-// request is answered the way M6a answers it, and -g 15 bounds the wait at ~1 s when the
+// request is answered the way M6a answers it, and -g 48 bounds the wait at ~3 s when the
 // phone ignores one; SPS+PPS before every IDR (repeat-headers); AVI, because its muxer
 // writes each frame at once as one sized chunk (raw H.264 would end a frame only when
-// the next one starts).
+// the next one starts). superfast at 1 Mbit/s, not M6's ultrafast at 300 kbit/s with an
+// IDR a second: the phone now sends up to 1280x720, where those starved each IDR and
+// pulsed blocky once a second (SSIM 0.80 against 0.96 at the same CPU, m7-plan block 5
+// V1); at M6's 320x212 CRF 23 stays far below the cap.
 func ffmpegArgs(filter string) []string {
 	return []string{"-hide_banner", "-loglevel", "error", "-threads", "1", "-probesize", "32",
 		"-analyzeduration", "0", "-f", "h264", "-i", "pipe:0",
 		"-vf", filter, "-fps_mode", "passthrough", "-force_key_frames", "source",
-		"-c:v", "libx264", "-threads", "1", "-profile:v", "baseline", "-preset", "ultrafast", "-tune", "zerolatency",
-		"-g", "15", "-bf", "0", "-crf", "23", "-maxrate", "300k", "-bufsize", "300k",
+		"-c:v", "libx264", "-threads", "1", "-profile:v", "baseline", "-preset", "superfast", "-tune", "zerolatency",
+		"-g", strconv.Itoa(gop), "-bf", "0", "-crf", "23", "-maxrate", "1000k", "-bufsize", "1000k",
 		"-x264-params", "repeat-headers=1", "-flush_packets", "1", "-f", "avi", "pipe:1"}
 }
 
@@ -250,10 +258,11 @@ func (s *Stage) started(gen uint64) {
 	if current {
 		s.st.Starts++
 	}
-	route := s.route
+	route, size := s.route, s.size
 	s.mu.Unlock()
 	if current { // the current generation's route is a rotation, that of one orientation
-		s.log.Info().Int("orientation", slices.Index(filters[:], route)).Str("filter", route).Msg("rotating video")
+		s.log.Info().Int("orientation", slices.Index(filters[:], route)).Str("filter", route).
+			Str("input_size", fmt.Sprintf("%dx%d", size[0], size[1])).Msg("rotating video")
 	}
 }
 

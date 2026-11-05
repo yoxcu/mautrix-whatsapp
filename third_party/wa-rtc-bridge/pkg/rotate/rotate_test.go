@@ -291,7 +291,8 @@ func TestRotate(t *testing.T) {
 	if st := h.Take(); st != (Stats{Frames: 30, Starts: 1}) {
 		t.Errorf("stats %+v", st)
 	}
-	if l := h.logs.lines("rotating video"); len(l) != 1 || l[0]["orientation"] != 1.0 || l[0]["filter"] != "transpose=clock" {
+	if l := h.logs.lines("rotating video"); len(l) != 1 || l[0]["orientation"] != 1.0 || l[0]["filter"] != "transpose=clock" ||
+		l[0]["input_size"] != "320x212" {
 		t.Errorf("rotating video lines %v", l)
 	}
 	if h.asked() != 0 {
