@@ -53,9 +53,9 @@ var aud = []byte{0, 0, 0, 1, 9, 0xf0}
 // phone ignores one; SPS+PPS before every IDR (repeat-headers); AVI, because its muxer
 // writes each frame at once as one sized chunk (raw H.264 would end a frame only when
 // the next one starts). superfast at 1 Mbit/s, not M6's ultrafast at 300 kbit/s with an
-// IDR a second: the phone now sends up to 1280x720, where those starved each IDR and
-// pulsed blocky once a second (SSIM 0.80 against 0.96 at the same CPU, m7-plan block 5
-// V1); at M6's 320x212 CRF 23 stays far below the cap.
+// IDR a second: the phone now steps up from 320x212 to 640x424 within ~30 s, where those
+// starved each IDR and pulsed blocky once a second (m7-plan Review notes, rotate stage);
+// at 320x212 CRF 23 stays far below the cap.
 func ffmpegArgs(filter string) []string {
 	return []string{"-hide_banner", "-loglevel", "error", "-threads", "1", "-probesize", "32",
 		"-analyzeduration", "0", "-f", "h264", "-i", "pipe:0",
