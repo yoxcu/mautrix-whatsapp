@@ -17,12 +17,17 @@
 package msgconv
 
 import (
+	"context"
+	"os/exec"
 	"strings"
 	"testing"
 
 	"go.mau.fi/util/exmime"
+	"go.mau.fi/util/lottie"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
+	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/event"
 )
 
@@ -109,6 +114,79 @@ func TestPrepareMediaMessage_Body(t *testing.T) {
 			isVoice := data.MSC3245Voice != nil
 			if hasPrefix := strings.HasPrefix(data.FileName, "Voice message"); hasPrefix != isVoice {
 				t.Errorf("voice flag is %t, but filename is %q", isVoice, data.FileName)
+			}
+		})
+	}
+}
+
+func TestConvertMediaMessage_CachedPartBody(t *testing.T) {
+	tests := []struct {
+		name     string
+		msg      MediaMessage
+		wantBody string
+	}{
+		{"NoCaption", &waE2E.ImageMessage{Mimetype: proto.String("image/jpeg")}, "image.jpg"},
+		{"NoCaptionOrMimetype", &waE2E.ImageMessage{}, "image.jpg"},
+		{"Caption", &waE2E.ImageMessage{Caption: proto.String("New caption")}, "New caption"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cached := &bridgev2.ConvertedMessagePart{
+				Type: event.EventMessage,
+				Content: &event.MessageEventContent{
+					MsgType:  event.MsgImage,
+					Body:     "Old caption",
+					FileName: "image.jpg",
+				},
+			}
+			mc := &MessageConverter{}
+			part, _ := mc.convertMediaMessage(context.Background(), test.msg, "photo", &types.MessageInfo{}, false, cached)
+			if part.Content.Body != test.wantBody || part.Content.FileName != "image.jpg" {
+				t.Errorf("unexpected body %q and filename %q, want body %q", part.Content.Body, part.Content.FileName, test.wantBody)
+			}
+		})
+	}
+}
+
+func TestConvertAnimatedSticker_Body(t *testing.T) {
+	// A converter that always fails, to check the error notice too.
+	lottie.SetPath("/nonexistent/lottieconverter")
+	t.Cleanup(func() {
+		path, _ := exec.LookPath("lottieconverter")
+		lottie.SetPath(path)
+	})
+	tests := []struct {
+		name      string
+		animation string
+		target    string
+		wantErr   bool
+		wantBody  string
+	}{
+		{"NoMetadata", `{}`, "disable", false, "sticker.json"},
+		{"Metadata", `{"metadata":{"customProps":{"accessibility-text":"Waving cat"}}}`, "disable", false, "Waving cat"},
+		{"FailedConversion", `{}`, "png", true, "sticker.png"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			data, err := PackAnimatedSticker([]byte(test.animation))
+			if err != nil {
+				t.Fatal(err)
+			}
+			media := prepareMediaMessage(&waE2E.StickerMessage{Mimetype: proto.String("application/was")})
+			media.TypeDescription = "sticker"
+			mc := &MessageConverter{AnimatedStickerConfig: AnimatedStickerConfig{Target: test.target}}
+			_, _, _, err = mc.convertAnimatedSticker(context.Background(), media, data)
+			if (err != nil) != test.wantErr {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if media.Body != test.wantBody {
+				t.Errorf("unexpected body: got %q, want %q", media.Body, test.wantBody)
+			}
+			if err != nil {
+				notice := mc.makeMediaFailure(context.Background(), media, nil, err).Content.Body
+				if strings.Contains(notice, "\n") {
+					t.Errorf("error notice has the file name as a caption: %q", notice)
+				}
 			}
 		})
 	}
