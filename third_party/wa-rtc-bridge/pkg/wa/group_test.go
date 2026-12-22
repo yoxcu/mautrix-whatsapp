@@ -430,6 +430,34 @@ func TestEscalationNeedsASecondMember(t *testing.T) {
 	noLeak(t, st.logs.Bytes())
 }
 
+// The core's watchdog limits (D58): a 1:1 call, also one whose roster names only the
+// contact, leaves them to the core; from the roster that names a second member on, also
+// once that member left, and for a group call we placed they are the group values.
+func TestSilenceLimits(t *testing.T) {
+	limits := func(what string, l *Leg, warn, noMedia time.Duration) {
+		t.Helper()
+		if w, n := l.SilenceLimits(); w != warn || n != noMedia {
+			t.Errorf("%s: %s, %s, want %s, %s", what, w, n, warn, noMedia)
+		}
+	}
+	roster := func(p ...meowcaller.GroupCallParticipant) meowcaller.GroupCallState {
+		return meowcaller.GroupCallState{Participants: p}
+	}
+	contact, third := participant(peerLID, peerPN, "connected", 1), participant(memberLID, memberPN, "invited")
+
+	l, _ := newFakeCallLeg(&fakeCall{}, zerolog.Nop())
+	limits("1:1 call", l, 0, 0)
+	l.groupState(roster(contact))
+	limits("the contact alone", l, 0, 0)
+	l.groupState(roster(contact, third))
+	limits("a second member", l, GroupSilenceWarn, GroupNoMediaTimeout)
+	l.groupState(roster(contact))
+	limits("the second member left", l, GroupSilenceWarn, GroupNoMediaTimeout)
+
+	var logs syncBuffer
+	limits("group call", groupLeg(t, &logs), GroupSilenceWarn, GroupNoMediaTimeout)
+}
+
 // After the escalation the call never gets our 0 (m8-plan D59: it would turn the
 // members' call to voice [I]): an escalation while a video call rings gets our 6 at the
 // open instead of nothing or a 0, also when the call was refused (VideoNone); a

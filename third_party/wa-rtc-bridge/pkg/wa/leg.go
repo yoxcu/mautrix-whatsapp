@@ -96,6 +96,7 @@ var (
 	_ bridge.VideoSource = (*Leg)(nil)
 	_ bridge.VideoTarget = (*Leg)(nil)
 	_ bridge.FarVideo    = (*Leg)(nil)
+	_ bridge.FarSilence  = (*Leg)(nil)
 )
 
 // wireLeg wires a call's audio, video and lifecycle, for both directions: Session.NewLeg

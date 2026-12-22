@@ -14,7 +14,6 @@ import (
 
 	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/matrix/rtc"
-	"wa-rtc-bridge/pkg/wa"
 )
 
 // offer is an incoming WhatsApp call as the hub sees it (wa.Session.OnIncomingCall
@@ -217,7 +216,6 @@ func (h *Hub) runOutbound(l *login, room Room, c *activeCall, p *pending, target
 	defer stopPulse()
 	o := bridge.CallOptions{Peer: room.label(ctx, l.sess), NoRing: p != nil, NoStartNotice: true,
 		RingTimeout: h.t.ring, Video: video, Log: log}
-	o.SilenceWarn, o.NoMediaTimeout = room.watchdog(targets)
 	pr := &portalRoom{h: h, l: l, room: room, log: log}
 	defer pr.unmarkCall() // before pulses.Wait, which may take the pulse's whole length
 	if h.cfg.RingRecipientWorkaround && p != nil {
@@ -248,19 +246,6 @@ func (h *Hub) runOutbound(l *login, room Room, c *activeCall, p *pending, target
 		return l.sess.Dial(ctx, room.Peer, video, log)
 	}
 	out = bridge.RunOutbound(ctx, dial, pr, c.events, o)
-}
-
-// watchdog is the SilenceWarn and NoMediaTimeout of an outgoing call in r to targets:
-// D58's group values for a WhatsApp group call (wa.IsGroupCall, DialGroup's rule), whose
-// mixer is silent while every member is muted; zero (the core's 1:1 defaults) otherwise,
-// also for D51's 1:1 call to a group's one other member, which keeps the 1:1 values that
-// catch meowcaller's silence bug. A DM portal's call has no roster (targets nil, outside
-// IsGroupCall's domain): r.group() decides it first.
-func (r Room) watchdog(targets []types.JID) (silenceWarn, noMedia time.Duration) {
-	if r.group() && wa.IsGroupCall(targets) {
-		return wa.GroupSilenceWarn, wa.GroupNoMediaTimeout
-	}
-	return 0, 0
 }
 
 // callOver frees the gate and the room after a call; p, an outgoing call's pending

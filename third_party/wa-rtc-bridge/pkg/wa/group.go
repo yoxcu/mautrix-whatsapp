@@ -26,8 +26,8 @@ type dialer interface {
 	GroupCallTargets(ctx context.Context, groupID string) ([]types.JID, error)
 }
 
-// GroupSilenceWarn and GroupNoMediaTimeout are a group call's bridge.CallOptions
-// SilenceWarn and NoMediaTimeout (m8-plan D58; a 1:1 call keeps the defaults):
+// GroupSilenceWarn and GroupNoMediaTimeout are a group call's SilenceLimits, instead of
+// bridge.CallOptions' SilenceWarn and NoMediaTimeout (m8-plan D58):
 // meowcaller's mixer writes nothing while every member is muted, and its relay has gaps
 // of 12-53 s; 120 s still ends a dead relay.
 const (
@@ -48,8 +48,8 @@ func (s *Session) GroupCallTargets(ctx context.Context, group types.JID) ([]type
 
 // IsGroupCall reports whether DialGroup places a WhatsApp group call to targets, not
 // Dial's 1:1 call to a single target (m8-plan D51): the one rule for that split, which
-// the bridge's `!wa call` stage check (D65's multi), its group watchdog (D58) and
-// wa-test's -dial-group read too. It is defined for a group's roster as GroupCallTargets
+// the bridge's `!wa call` stage check (D65's multi) and wa-test's -dial-group read
+// too. It is defined for a group's roster as GroupCallTargets
 // reads it: an empty one counts as a group call, which meowcaller refuses and the bridge
 // refuses before it (D51). A DM portal's call has no roster and is no group call by its
 // room, not by this rule.
@@ -148,6 +148,19 @@ func (l *Leg) Roster() Roster {
 	l.gmu.Lock()
 	defer l.gmu.Unlock()
 	return l.roster
+}
+
+// SilenceLimits are the group values for a group call we placed and for a 1:1 call the
+// contact turned into one (from that roster on), whose audio is meowcaller's mix; zero
+// for a 1:1 call, also D51's to a group's one other member, which keeps the caller's own
+// values that catch meowcaller's silence bug (m8-plan D58).
+func (l *Leg) SilenceLimits() (warn, noMedia time.Duration) {
+	l.gmu.Lock()
+	defer l.gmu.Unlock()
+	if l.group || l.turned {
+		return GroupSilenceWarn, GroupNoMediaTimeout
+	}
+	return 0, 0
 }
 
 // AcceptedBy is what closed Accepted (AcceptedByAccept, …), "" while it is open.

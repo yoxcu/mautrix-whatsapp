@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,6 +35,8 @@ type fakeWA struct {
 	rejectErr error
 	rxIn      int          // samples per Stats call
 	out       media.Source // AudioOut, the same every call
+	// limits is SilenceLimits' answer; nil = zero, the options' values.
+	limits func() (warn, noMedia time.Duration)
 
 	mu      sync.Mutex
 	log     []string // "answer", "reject", "hangup <reason>", "play", "play nil"
@@ -45,6 +48,13 @@ type fakeWA struct {
 func newFakeWA() *fakeWA {
 	return &fakeWA{ready: make(chan struct{}), accepted: make(chan struct{}), done: make(chan struct{}),
 		out: media.NewRing(0, 1)}
+}
+
+func (w *fakeWA) SilenceLimits() (warn, noMedia time.Duration) {
+	if w.limits == nil {
+		return 0, 0
+	}
+	return w.limits()
 }
 
 func (w *fakeWA) record(s string) {
@@ -826,6 +836,30 @@ func TestWatchdogNoMedia(t *testing.T) {
 	}
 	checkCalls(t, "wa", r.wa.calls(), "play", "answer", "hangup "+out.Reason)
 	checkCalls(t, "matrix", r.call.hungUp(), out.Reason)
+}
+
+// The far leg's limits, once it gives some (a 1:1 call that became a group call, m8-plan
+// D58), replace the options' in the running call, also for the silence already counted.
+func TestWatchdogFarLimits(t *testing.T) {
+	o := options()
+	o.StatsEvery, o.SilenceWarn, o.NoMediaTimeout = 5*time.Millisecond, 20*time.Millisecond, 200*time.Millisecond
+	r := newRun()
+	var checks atomic.Int32
+	r.wa.limits = func() (warn, noMedia time.Duration) {
+		if checks.Add(1) < 4 {
+			return 0, 0
+		}
+		return 300 * time.Millisecond, 400 * time.Millisecond
+	}
+	r.start(o)
+	r.rang(t)
+	r.events <- joined(alice, key1)
+	out := r.wait(t)
+
+	check(t, out, Answered, "watchdog: no WhatsApp audio for 400ms")
+	if d := out.Ended.Sub(out.Answered); d < 400*time.Millisecond {
+		t.Errorf("watchdog fired after %s", d)
+	}
 }
 
 // Inbound audio keeps the watchdog quiet; no watchdog before the answer either.

@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -39,6 +40,13 @@ type FarLeg interface {
 	Leg
 	Ready() <-chan struct{} // closed once the first inbound audio is decoded
 	Stats() (rx, tx media.RingStats)
+}
+
+// FarSilence is a FarLeg that says how long the far side may send no audio, which may
+// change during the call (a WhatsApp call that is or became a group call, m8-plan D58).
+// The watchdog asks at each check; zero values keep CallOptions'.
+type FarSilence interface {
+	SilenceLimits() (warn, noMedia time.Duration)
 }
 
 // VideoMode is what a call does with video on the Matrix side (m6-plan D12, D21). It is
@@ -707,7 +715,8 @@ func (r *callState) membersChanged(now time.Time) {
 }
 
 // watchdog hangs up when WhatsApp stops delivering audio (meowcaller's silent-inbound
-// bugs; design §5): a warning at SilenceWarn, the end at NoMediaTimeout.
+// bugs; design §5): a warning at SilenceWarn, the end at NoMediaTimeout, or at the far
+// leg's own limits (FarSilence).
 func (r *callState) watchdog(now time.Time, rx media.RingStats) {
 	if rx.In > 0 {
 		r.lastAudio = now
@@ -715,10 +724,15 @@ func (r *callState) watchdog(now time.Time, rx media.RingStats) {
 	}
 	silent := now.Sub(r.lastAudio)
 	r.totals.rxMaxGap = max(r.totals.rxMaxGap, silent)
+	warn, noMedia := r.o.SilenceWarn, r.o.NoMediaTimeout
+	if far, ok := r.far.(FarSilence); ok {
+		w, n := far.SilenceLimits()
+		warn, noMedia = cmp.Or(w, warn), cmp.Or(n, noMedia)
+	}
 	switch {
-	case silent >= r.o.NoMediaTimeout:
-		r.end(Answered, fmt.Sprintf("watchdog: no %s audio for %s", r.o.Network.Name, r.o.NoMediaTimeout), nil)
-	case silent >= r.o.SilenceWarn && !r.warned:
+	case silent >= noMedia:
+		r.end(Answered, fmt.Sprintf("watchdog: no %s audio for %s", r.o.Network.Name, noMedia), nil)
+	case silent >= warn && !r.warned:
 		r.warned = true
 		r.log.Warn().Float64("for_s", silent.Seconds()).Msg("no inbound audio from " + r.o.Network.Name)
 	}
