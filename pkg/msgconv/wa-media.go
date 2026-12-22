@@ -72,6 +72,10 @@ func (mc *MessageConverter) convertMediaMessage(
 	}
 	contextInfo = preparedMedia.ContextInfo
 	if cachedPart != nil && msg.GetDirectPath() == "" {
+		if preparedMedia.Body == preparedMedia.FileName && cachedPart.Content.FileName != "" {
+			// No caption: use the name of the original file, as the edit may not have enough info to generate the same one.
+			preparedMedia.Body = cachedPart.Content.FileName
+		}
 		cachedPart.Content.Body = preparedMedia.Body
 		cachedPart.Content.Format = preparedMedia.Format
 		cachedPart.Content.FormattedBody = preparedMedia.FormattedBody
@@ -88,7 +92,7 @@ func (mc *MessageConverter) convertMediaMessage(
 	if mc.DirectMedia {
 		if preparedMedia.Info.MimeType == "application/was" {
 			preparedMedia.Info.MimeType = "video/lottie+json"
-			preparedMedia.FileName = "sticker.json"
+			preparedMedia.renameFile("sticker.json")
 		}
 		preparedMedia.FillFileName()
 		var err error
@@ -216,6 +220,14 @@ func (pm *PreparedMedia) FillFileName() *PreparedMedia {
 		pm.FileName = strings.TrimPrefix(string(pm.MsgType), "m.") + exmime.ExtensionFromMimetype(pm.Info.MimeType)
 	}
 	return pm
+}
+
+// renameFile changes the file name, and also the body if it's a copy of the old file name rather than a caption.
+func (pm *PreparedMedia) renameFile(name string) {
+	if pm.Body != "" && pm.Body == pm.FileName {
+		pm.Body = name
+	}
+	pm.FileName = name
 }
 
 type MediaMessage interface {

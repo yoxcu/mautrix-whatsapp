@@ -300,7 +300,7 @@ func (mc *MessageConverter) extractAnimatedSticker(fileInfo *PreparedMedia, data
 	}
 	meta.ToMatrix(fileInfo.MessageEventContent)
 	fileInfo.Info.MimeType = "video/lottie+json"
-	fileInfo.FileName = "sticker.json"
+	fileInfo.renameFile("sticker.json")
 	return data, nil
 }
 
@@ -318,7 +318,7 @@ func (mc *MessageConverter) convertAnimatedSticker(ctx context.Context, fileInfo
 	}
 	input := bytes.NewReader(data)
 	fileInfo.Info.MimeType = "image/" + c.Target
-	fileInfo.FileName = "sticker." + c.Target
+	fileInfo.renameFile("sticker." + c.Target)
 	switch c.Target {
 	case "png":
 		var output bytes.Buffer
