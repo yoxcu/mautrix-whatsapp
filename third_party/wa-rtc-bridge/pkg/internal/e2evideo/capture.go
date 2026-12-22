@@ -19,7 +19,8 @@ const Gap = 5 * time.Second
 // and every SetVideoActive with its time, and asks for an IDR the way wa.Leg does: at
 // the first unit after an off or a Gap without units, unless that unit is an IDR. It is
 // not wa.Leg, whose send half (the open gate, D30's table, the retry, the idle rule)
-// pkg/wa's tests cover: it drops nothing, and asks once.
+// pkg/wa's tests cover: it drops nothing, and asks once. For a Signal call (SG6) it is
+// the peer: what sigleg sent it, and the camera states it was told.
 type Capture struct {
 	mu      sync.Mutex
 	request func() // VideoIn's requestKeyframe
@@ -63,9 +64,9 @@ func (c *Capture) WriteVideo(f media.VideoFrame) {
 	now := time.Now()
 	c.mu.Lock()
 	gap := len(c.units) == 0 || now.Sub(c.units[len(c.units)-1].At) >= Gap
-	ask := (c.off || gap) && !media.KeyFrame(f.AU)
+	ask := (c.off || gap) && !f.Key()
 	c.off = false
-	c.units = append(c.units, CapUnit{Unit: Unit{Data: f.AU, RTP: f.RTPTime, At: now}, In: f.At})
+	c.units = append(c.units, CapUnit{Unit: Unit{Codec: f.Codec, Data: f.AU, RTP: f.RTPTime, At: now}, In: f.At})
 	request := c.request
 	if ask && request != nil {
 		c.asks = append(c.asks, Ask{At: now})

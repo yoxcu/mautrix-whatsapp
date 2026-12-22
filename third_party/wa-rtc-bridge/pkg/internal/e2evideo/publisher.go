@@ -128,7 +128,7 @@ func PublishWith(t testing.TB, url, token string, o PublishOptions, log zerolog.
 	p.muted.Store(o.Muted)
 	var tracks []*lksdk.LocalTrack
 	for _, cl := range o.Layers {
-		l := &pubLayer{Layer: cl, clip: vp8Clip(t, cl.Width, cl.Height, cl.FPS, cl.Kbps), w: cl.Width, h: cl.Height}
+		l := &pubLayer{Layer: cl, clip: VP8Clip(t, cl.Width, cl.Height, cl.FPS, cl.Kbps), w: cl.Width, h: cl.Height}
 		tr, err := lksdk.NewLocalTrack(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000},
 			lksdk.WithSimulcast("camera", &livekit.VideoLayer{Quality: cl.Quality, Width: uint32(cl.Width),
 				Height: uint32(cl.Height), Bitrate: uint32(1000 * cl.Kbps)}),
@@ -241,7 +241,7 @@ func (p *Publisher) SetAspect(t testing.TB, w, h int) {
 	t.Helper()
 	for _, l := range p.layers {
 		nw := 2 * ((l.Height*w/h + 1) / 2)
-		clip := vp8Clip(t, nw, l.Height, l.FPS, l.Kbps)
+		clip := VP8Clip(t, nw, l.Height, l.FPS, l.Kbps)
 		l.mu.Lock()
 		l.next, l.nw, l.nh = clip, nw, l.Height
 		l.mu.Unlock()
@@ -328,16 +328,16 @@ func (p *Publisher) write(l *pubLayer) {
 	}
 }
 
-// clips are the VP8 clips encoded so far, by vp8Clip's arguments: each is encoded once
+// clips are the VP8 clips encoded so far, by VP8Clip's arguments: each is encoded once
 // per test binary.
 var clips = struct {
 	sync.Mutex
 	m map[[4]int][][]byte
 }{m: map[[4]int][][]byte{}}
 
-// vp8Clip encodes clipSeconds of ffmpeg's test pattern at w×h and fps as VP8 at kbps,
+// VP8Clip encodes clipSeconds of ffmpeg's test pattern at w×h and fps as VP8 at kbps,
 // with one key frame, the first.
-func vp8Clip(t testing.TB, w, h, fps, kbps int) [][]byte {
+func VP8Clip(t testing.TB, w, h, fps, kbps int) [][]byte {
 	t.Helper()
 	clips.Lock()
 	defer clips.Unlock()
@@ -381,6 +381,6 @@ func vp8Clip(t testing.TB, w, h, fps, kbps int) [][]byte {
 func Clips(t testing.TB, layers []Layer) {
 	t.Helper()
 	for _, l := range layers {
-		vp8Clip(t, l.Width, l.Height, l.FPS, l.Kbps)
+		VP8Clip(t, l.Width, l.Height, l.FPS, l.Kbps)
 	}
 }

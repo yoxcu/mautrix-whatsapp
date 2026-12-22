@@ -12,6 +12,7 @@ import (
 	"github.com/purpshell/meowcaller/rtp"
 	"github.com/rs/zerolog"
 
+	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/media"
 )
 
@@ -69,11 +70,12 @@ func TestAdaptersThroughRings(t *testing.T) {
 // goroutine and the frames from its writer, so the calls are recorded under a lock.
 //
 // It models meowcaller's video sender (m7-plan §6.1): active from the media start iff
-// the call is video (mc/engine_media.go:655-680), dropping everything while inactive and
-// every non-IDR while it waits for one (:1437-1444), an IDR that went out ends the wait
-// (:1494-1496), enable, disable and a keyframe request (:1500-1521, :868-873), our
-// stanzas (mc/engine.go:258-383) and the phone's 4 (:1166-1224). packets is what it
-// would packetize. pli and peer4 play the phone.
+// the call is video (mc/engine_media.go:655-680), dropping everything while inactive or
+// gated and every non-IDR while it waits for one (:1437-1444), an IDR that went out ends
+// the wait (:1494-1496), enable, disable and a keyframe request (:1500-1521, :868-873),
+// our stanzas (mc/engine.go:258-383; StartVideo gates until the phone's 4 or 1) and the
+// phone's 1, 4, 5 and 8 (:1166-1224). packets is what it would packetize. pli, peer4 and
+// peer play the phone.
 type fakeCall struct {
 	onEnd       func(reason string)
 	onKeyframe  func()                      // the Leg's OnVideoKeyframeRequest
@@ -81,14 +83,21 @@ type fakeCall struct {
 	sendErr     error
 	video       bool          // IsVideo
 	acceptErr   error         // AcceptVideo's
+	acceptBlock chan struct{} // non-nil: AcceptVideo waits until it is closed
+	stopBlock   chan struct{} // non-nil: StopVideo waits until it is closed, before it takes the lock
 	enableErr   error         // SetVideoEnabled(true)'s, read under mu
+	startErr    error         // StartVideo's, read under mu
 	keyframeErr error         // RequestPeerKeyframe's
 	block       chan struct{} // non-nil: SendVideoWithDuration waits until it is closed
+	endIn       chan struct{} // non-nil: EndLocally closes it on entry, then waits for endBlock
+	endBlock    chan struct{}
+	acceptSent  bool // meowcaller sent our <accept>: EndLocally refuses (mc's endLocally)
 
 	mu                                   sync.Mutex
 	ended                                bool
 	calls                                []string
 	localVideo, active, keyframeRequired bool
+	gate, sendGated                      bool // the engine's videoGate (our 11 waits), the sender's
 	packets                              []packet
 }
 
@@ -120,8 +129,26 @@ func (f *fakeCall) sent() []packet {
 func (f *fakeCall) Answer() error { f.record("answer"); return nil }
 func (f *fakeCall) Reject() error { return f.finish("reject", "rejected") }
 func (f *fakeCall) Hangup() error { return f.finish("hangup", "hangup") }
+func (f *fakeCall) EndLocally(reason string) bool {
+	f.record("end locally")
+	if f.endIn != nil {
+		close(f.endIn)
+		<-f.endBlock
+	}
+	f.mu.Lock()
+	refused := f.ended || f.acceptSent
+	f.ended = f.ended || !refused
+	f.mu.Unlock()
+	if !refused {
+		f.onEnd(reason)
+	}
+	return !refused
+}
 func (f *fakeCall) IsVideo() bool { return f.video }
 func (f *fakeCall) AcceptVideo() error {
+	if f.acceptBlock != nil {
+		<-f.acceptBlock
+	}
 	f.record("accept video")
 	return f.acceptErr
 }
@@ -129,9 +156,9 @@ func (f *fakeCall) SetVideoEnabled(enabled bool) error {
 	f.record(fmt.Sprintf("video enabled %v", enabled))
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.localVideo = enabled
+	f.localVideo, f.gate = enabled, false
 	if enabled {
-		f.enable()
+		f.enable(false)
 	} else {
 		f.disable()
 	}
@@ -143,11 +170,27 @@ func (f *fakeCall) SetVideoEnabled(enabled bool) error {
 	return nil
 }
 func (f *fakeCall) StopVideo() error {
+	if f.stopBlock != nil {
+		<-f.stopBlock
+	}
 	f.record("stop video")
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.localVideo = false
+	f.localVideo, f.gate = false, false
 	f.disable()
+	return nil
+}
+func (f *fakeCall) StartVideo() error {
+	f.record("start video")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.localVideo, f.gate = true, true
+	f.enable(true)
+	if f.startErr != nil { // the stanza failed: our camera off again (mc/engine.go:324-338)
+		f.localVideo, f.gate = false, false
+		f.disable()
+		return f.startErr
+	}
 	return nil
 }
 func (f *fakeCall) RequestPeerKeyframe() error {
@@ -165,7 +208,7 @@ func (f *fakeCall) SendVideoWithDuration(au []byte, d time.Duration) error {
 		return errors.New("meowcaller: call has no active video media")
 	}
 	key := rtp.AUHasIDR(au)
-	if !f.active || (f.keyframeRequired && !key) {
+	if !f.active || f.sendGated || (f.keyframeRequired && !key) {
 		return nil // dropped, silently
 	}
 	if key {
@@ -182,13 +225,13 @@ func (f *fakeCall) start() {
 	f.localVideo, f.active, f.keyframeRequired = f.video, f.video, true
 }
 
-func (f *fakeCall) enable() { // f.mu held
-	f.keyframeRequired = f.keyframeRequired || !f.active
-	f.active = true
+func (f *fakeCall) enable(gated bool) { // f.mu held
+	f.keyframeRequired = f.keyframeRequired || !f.active || f.sendGated && !gated
+	f.active, f.sendGated = true, gated
 }
 
 func (f *fakeCall) disable() { // f.mu held
-	f.active, f.keyframeRequired = false, true
+	f.active, f.sendGated, f.keyframeRequired = false, false, true
 }
 
 // pli is the phone's PLI for our video.
@@ -204,11 +247,35 @@ func (f *fakeCall) pli() {
 func (f *fakeCall) peer4() {
 	f.record("their 4: meowcaller's 1")
 	f.mu.Lock()
-	f.localVideo = true
-	f.enable()
+	f.localVideo, f.gate = true, false
+	f.enable(false)
 	f.mu.Unlock()
 	f.onKeyframe()
 	f.onState(meowcaller.VideoState{Raw: 4})
+}
+
+// peer is the phone's state raw, but 4 (peer4): its 1 opens our gated sender and asks
+// for a key frame, its 5 or 8 closes it; then the state is passed on.
+func (f *fakeCall) peer(raw int) {
+	f.mu.Lock()
+	gated := f.gate
+	switch raw {
+	case 1:
+		if f.localVideo && f.gate {
+			f.gate = false
+			f.enable(false)
+		}
+	case 5, 8:
+		if f.gate {
+			f.localVideo, f.gate = false, false
+			f.disable()
+		}
+	}
+	f.mu.Unlock()
+	if raw == 1 && gated && f.localVideo {
+		f.onKeyframe()
+	}
+	f.onState(meowcaller.VideoState{Raw: raw, Upgrade: raw == 3 || raw == 11})
 }
 
 func (f *fakeCall) finish(call, reason string) error {
@@ -225,7 +292,7 @@ func (f *fakeCall) finish(call, reason string) error {
 
 func newFakeLeg() (*Leg, *fakeCall) { return newFakeCallLeg(&fakeCall{}, zerolog.Nop()) }
 
-// newFakeCallLeg wires a Leg to f as NewLeg wires one to a *meowcaller.Call, whose media
+// newFakeCallLeg wires a Leg to f as wireLeg wires one to a *meowcaller.Call, whose media
 // has started.
 func newFakeCallLeg(f *fakeCall, log zerolog.Logger) (*Leg, *fakeCall) {
 	l := newLeg(f, DefaultRing, log)
@@ -262,12 +329,15 @@ func TestLegReject(t *testing.T) {
 		}
 	}
 
-	// The call already ended remotely: meowcaller reports nothing, the peer's reason stays.
+	// The call already ended remotely: nothing is sent (meowcaller would send a stray
+	// reject), the peer's reason stays.
 	l, f := newFakeLeg()
 	f.ended = true
-	l.finish("accepted_elsewhere")
-	_ = l.Reject()
-	if !isDone(l) || l.EndReason() != "accepted_elsewhere" {
+	l.finish("timeout")
+	if err := l.Reject(); err != nil || len(f.got()) != 0 {
+		t.Fatalf("Reject after the end: %v, calls %v", err, f.got())
+	}
+	if !isDone(l) || l.EndReason() != "timeout" {
 		t.Fatalf("after remote end: done %v, reason %q", isDone(l), l.EndReason())
 	}
 
@@ -277,6 +347,93 @@ func TestLegReject(t *testing.T) {
 	_ = l.Reject()
 	if !isDone(l) || l.EndReason() != "rejected" {
 		t.Fatalf("unreported end: done %v, reason %q", isDone(l), l.EndReason())
+	}
+}
+
+// Another device of our account answered the ringing call (m5-plan R1): the leg ends
+// with meowcaller's local end only, and afterwards nothing it does reaches meowcaller.
+// After our Answer it still ends while our <accept> waits for the caller's <mute_v2>;
+// once meowcaller sent that accept, or once the call ended, it changes nothing.
+func TestLegEndElsewhere(t *testing.T) {
+	l, f := newFakeLeg()
+	if !l.endElsewhere(bridge.AnsweredElsewhere) {
+		t.Fatal("a ringing call was not ended")
+	}
+	if !isDone(l) || l.EndReason() != bridge.AnsweredElsewhere {
+		t.Fatalf("done %v, reason %q", isDone(l), l.EndReason())
+	}
+	if err := l.Answer(); !errors.Is(err, ErrEnded) {
+		t.Errorf("Answer after the end: %v, want ErrEnded", err)
+	}
+	if err := l.Reject(); err != nil {
+		t.Errorf("Reject after the end: %v", err)
+	}
+	l.Hangup("later")
+	if l.endElsewhere("again") {
+		t.Error("ended twice")
+	}
+	if calls := f.got(); !slices.Equal(calls, []string{"end locally"}) || l.EndReason() != bridge.AnsweredElsewhere {
+		t.Fatalf("calls %q, reason %q; want only meowcaller's local end", calls, l.EndReason())
+	}
+
+	// Answered, our <accept> not sent yet (AE-SF1): the call is not ours yet.
+	l, f = newFakeLeg()
+	if err := l.Answer(); err != nil {
+		t.Fatal(err)
+	}
+	if !l.endElsewhere(bridge.AnsweredElsewhere) || !isDone(l) || l.EndReason() != bridge.AnsweredElsewhere {
+		t.Fatalf("answered, accept pending: done %v, reason %q", isDone(l), l.EndReason())
+	}
+	if calls := f.got(); !slices.Equal(calls, []string{"answer", "end locally"}) {
+		t.Fatalf("calls %q", calls)
+	}
+
+	// Our <accept> went out: the call is answered here.
+	l, f = newFakeLeg()
+	if err := l.Answer(); err != nil {
+		t.Fatal(err)
+	}
+	f.acceptSent = true
+	if l.endElsewhere(bridge.AnsweredElsewhere) || isDone(l) {
+		t.Fatal("ended a call we accepted")
+	}
+	l.Hangup("bye") // still ours to end
+	if calls := f.got(); !slices.Equal(calls, []string{"answer", "end locally", "hangup"}) || l.EndReason() != "bye" {
+		t.Fatalf("calls %q, reason %q", calls, l.EndReason())
+	}
+
+	l, f = newFakeLeg()
+	l.finish("timeout")
+	if l.endElsewhere(bridge.AnsweredElsewhere) || l.EndReason() != "timeout" || len(f.got()) != 0 {
+		t.Fatalf("after the end: reason %q, calls %q", l.EndReason(), f.got())
+	}
+}
+
+// A decline in Element while the phone's accept is being handled (AE-SF3): Reject waits
+// for the local end, sends nothing, and returns with Done closed and the end's reason, so
+// the bridge sees answered elsewhere, not its decline.
+func TestLegRejectDuringEndElsewhere(t *testing.T) {
+	l, f := newFakeLeg()
+	f.endIn, f.endBlock = make(chan struct{}), make(chan struct{})
+	ended := make(chan bool)
+	go func() { ended <- l.endElsewhere(bridge.AnsweredElsewhere) }()
+	<-f.endIn
+	rejected := make(chan error)
+	go func() { rejected <- l.Reject() }()
+	select {
+	case err := <-rejected:
+		t.Fatalf("Reject returned (%v) while the local end ran", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(f.endBlock)
+	if !<-ended {
+		t.Fatal("not ended elsewhere")
+	}
+	if err := <-rejected; err != nil {
+		t.Fatal(err)
+	}
+	if !isDone(l) || l.EndReason() != bridge.AnsweredElsewhere || slices.Contains(f.got(), "reject") {
+		t.Fatalf("done %v, reason %q, calls %q", isDone(l), l.EndReason(), f.got())
 	}
 }
 

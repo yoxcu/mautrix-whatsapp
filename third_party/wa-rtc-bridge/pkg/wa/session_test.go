@@ -3,10 +3,14 @@ package wa
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -30,6 +34,7 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 
+	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/logid"
 )
 
@@ -155,13 +160,13 @@ type fixture struct {
 	sess *Session
 	mem  *memStore
 	peer *whatsmeow.Client
-	logs *bytes.Buffer
+	logs *syncBuffer
 }
 
 // newFixture attaches to a fresh unconnected client; before, if set, is registered first.
 func newFixture(t *testing.T, before whatsmeow.EventHandlerWithSuccessStatus) *fixture {
 	t.Helper()
-	f := &fixture{mem: &memStore{}, logs: &bytes.Buffer{}}
+	f := &fixture{mem: &memStore{}, logs: &syncBuffer{}}
 	dev := newDevice(ownJID, f.mem)
 	dev.LID = ownLID
 	cli := whatsmeow.NewClient(dev, waLog.Noop)
@@ -219,6 +224,17 @@ func stanza(tag, callID string, from types.JID, attrs waBinary.Attrs) *waBinary.
 // receive hands node to whatsmeow's call handler, as its receive loop would.
 func (f *fixture) receive(node *waBinary.Node) {
 	f.sess.WA.DangerousInternals().HandleCallEvent(context.Background(), node)
+}
+
+// receiveRaw hands node to the "call" node handler as whatsmeow's receive loop does: the
+// one meowcaller wrapped (Attach), which sees raw stanzas such as <mute_v2> first.
+func (f *fixture) receiveRaw(t *testing.T, node *waBinary.Node) {
+	t.Helper()
+	h := unexported(t, f.sess.WA, "nodeHandlers").MapIndex(reflect.ValueOf("call"))
+	if !h.IsValid() {
+		t.Fatal(`whatsmeow has no "call" node handler`)
+	}
+	h.Call([]reflect.Value{reflect.ValueOf(context.Background()), reflect.ValueOf(node)})
 }
 
 // lines returns the logged lines with message msg, decoded.
@@ -471,6 +487,190 @@ func hasLine(lines []map[string]any, level zerolog.Level, fields map[string]stri
 	return false
 }
 
+// sends records what our whatsmeow client sends: whatsmeow logs every node to its
+// "Send" logger before it writes the frame, and the fixture's client gets a socket that
+// takes the frame and drops it (no connection), so nothing escapes and nothing is missed.
+type sends struct {
+	waLog.Logger
+	mu    sync.Mutex
+	nodes []string
+}
+
+func (r *sends) Debugf(msg string, args ...any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.nodes = append(r.nodes, fmt.Sprintf(msg, args...))
+}
+
+// take returns the <call> stanzas sent since the last take (not the transport <ack>s
+// whatsmeow sends for every stanza received) and forgets them.
+func (r *sends) take() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for _, n := range r.nodes {
+		if strings.HasPrefix(n, "<call") {
+			out = append(out, n)
+		}
+	}
+	r.nodes = nil
+	return out
+}
+
+// recordSends gives the fixture's (attached, unconnected) client the recording socket.
+func (f *fixture) recordSends(t *testing.T) *sends {
+	t.Helper()
+	r := &sends{Logger: waLog.Noop}
+	cli := f.sess.WA
+	unexported(t, cli, "sendLog").Set(reflect.ValueOf(waLog.Logger(r)))
+	block, err := aes.NewCipher(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns := &socket.NoiseSocket{}
+	unexported(t, ns, "fs").Set(reflect.ValueOf(socket.NewFrameSocket(waLog.Noop, nil))) // no conn: frames dropped
+	unexported(t, ns, "writeKey").Set(reflect.ValueOf(gcm))
+	unexported(t, cli, "socket").Set(reflect.ValueOf(ns))
+	// meowcaller surfaces a group offer only once its preaccept went out; here the dropped
+	// frame is an error (the socket is closed), so its sender reports none.
+	send := unexported(t, unexported(t, f.sess.Calls, "eng").Interface(), "sendCallNode")
+	sent := send.Interface().(func(context.Context, waBinary.Node) error)
+	send.Set(reflect.ValueOf(func(ctx context.Context, n waBinary.Node) error {
+		_ = sent(ctx, n)
+		return nil
+	}))
+	return r
+}
+
+// m5-plan R1, seen on morty (2026-11-04): your phone's answer of a call ringing here
+// reaches this companion as an accept from your account's device 0, and nothing else
+// follows. The ringing leg ends as answered elsewhere and nothing at all is sent for the
+// call, then or after (the call is gone in meowcaller too), also when we answered but
+// our <accept> still waited for the caller's <mute_v2> (AE-SF1). A call nobody bridged
+// is dropped in meowcaller the same way (AE-SF2), a group call's full offer too (m8-plan
+// D52). An accept from the caller, from this
+// device, or after our <accept> went out changes nothing.
+func TestAcceptedElsewhere(t *testing.T) {
+	ownPhoneLID := types.JID{User: ownLID.User, Server: types.HiddenUserServer}
+	ownPhonePN := types.NewADJID(ownJID.User, 0, 0)
+	const endedLine = "whatsapp call answered on another device of this account: ended here, nothing sent"
+	const keptLine = "whatsapp call accepted on another device of this account after our accept: kept"
+	for _, c := range []struct {
+		name     string
+		from     types.JID
+		unwired  bool // OnIncomingCall's fn does not bridge the call
+		group    bool // a group call's full offer (never bridged, m8-plan D52)
+		answer   bool // we answer before the accept
+		muteV2   bool // then the caller's mute_v2: meowcaller sends our accept
+		ends     bool
+		keptLine bool
+	}{
+		{name: "your phone, by LID", from: ownPhoneLID, ends: true},
+		{name: "your phone, by phone number", from: ownPhonePN, ends: true},
+		{name: "another companion of yours", from: types.JID{User: ownLID.User, Device: 7, Server: types.HiddenUserServer}, ends: true},
+		{name: "the caller", from: peerDev},
+		{name: "this device", from: ownLID},
+		{name: "your phone after our answer, before our accept", from: ownPhoneLID, answer: true, ends: true},
+		{name: "your phone after our accept", from: ownPhoneLID, answer: true, muteV2: true, keptLine: true},
+		{name: "your phone, a call not bridged", from: ownPhoneLID, unwired: true, ends: true},
+		{name: "the caller, a call not bridged", from: peerDev, unwired: true},
+		{name: "your phone, a group call", from: ownPhoneLID, group: true, ends: true},
+		{name: "a member, a group call", from: peerDev, group: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFixture(t, nil)
+			sent := f.recordSends(t)
+			var leg *Leg
+			f.sess.OnIncomingCall(func(mc *meowcaller.Call, _ time.Time) {
+				if !c.unwired {
+					leg = f.sess.NewLeg(mc, DefaultRing, zerolog.Nop())
+				}
+			})
+			var extra []waBinary.Node
+			if c.group {
+				extra = append(extra, groupRoster(newGroup))
+			}
+			f.receive(f.offer(t, "C1", time.Now(), nil, extra...))
+			f.sess.mu.Lock()
+			in := f.sess.calls["C1"]
+			f.sess.mu.Unlock()
+			if in == nil {
+				t.Fatalf("offer not surfaced:\n%s", f.logs)
+			}
+			call := in.call
+			if _, got := call.GroupState(); got != c.group {
+				t.Fatalf("a group call: %v, want %v", got, c.group)
+			}
+			// The recorder sees what is sent: meowcaller's eager preaccept.
+			if got := sent.take(); len(got) != 1 || !strings.Contains(got[0], "<preaccept") {
+				t.Fatalf("sent at the offer %q, want the preaccept", got)
+			}
+			if c.answer {
+				if err := leg.Answer(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if c.muteV2 {
+				f.receiveRaw(t, stanza("mute_v2", "C1", peerDev, waBinary.Attrs{"mute-state": "0"}))
+				if got := sent.take(); len(got) != 1 || !strings.Contains(got[0], "<accept") {
+					t.Fatalf("sent at the mute_v2 %q, want our accept", got)
+				}
+			}
+			done := func() bool { return leg != nil && isDone(leg) }
+			f.receive(stanza("accept", "C1", c.from, nil))
+			ended := len(f.lines(t, endedLine)) == 1
+			if kept := len(f.lines(t, keptLine)) == 1; kept != c.keptLine {
+				t.Errorf("logged %q: %v, want %v", keptLine, kept, c.keptLine)
+			}
+			if !c.ends {
+				if done() || ended || call.State() == meowcaller.CallPhaseEnded {
+					t.Fatalf("ended (done %v, phase %d)", done(), call.State())
+				}
+				if got := sent.take(); len(got) != 0 {
+					t.Errorf("sent %q", got)
+				}
+				return
+			}
+			if !ended || !hasLine(f.lines(t, endedLine), zerolog.InfoLevel, nil) {
+				t.Fatalf("no Info line %q:\n%s", endedLine, f.logs)
+			}
+			if bytes.Contains(f.logs.Bytes(), []byte(ownJID.User)) {
+				t.Errorf("our number in the logs:\n%s", f.logs)
+			}
+			if call.State() != meowcaller.CallPhaseEnded {
+				t.Errorf("meowcaller's call is %s, want ended", phaseName(call.State()))
+			}
+			if leg != nil {
+				if !isDone(leg) || leg.EndReason() != bridge.AnsweredElsewhere {
+					t.Fatalf("done %v, reason %q:\n%s", isDone(leg), leg.EndReason(), f.logs)
+				}
+				// What the bridge may still do to the leg sends nothing either.
+				if err := leg.Answer(); !errors.Is(err, ErrEnded) {
+					t.Errorf("Answer: %v", err)
+				}
+				_ = leg.Reject()
+				leg.Hangup("teardown")
+			}
+			// The caller's first mute_v2 (an Answer's deferred accept), a repeat.
+			f.receiveRaw(t, stanza("mute_v2", "C1", peerDev, waBinary.Attrs{"mute-state": "0"}))
+			f.receive(stanza("accept", "C1", c.from, nil))
+			if got := sent.take(); len(got) != 0 {
+				t.Errorf("sent %q for a call your phone took, want nothing", got)
+			}
+			f.sess.mu.Lock()
+			tracked := len(f.sess.calls)
+			f.sess.mu.Unlock()
+			if tracked != 0 {
+				t.Errorf("%d calls still tracked after the end", tracked)
+			}
+		})
+	}
+}
+
 // The label prefers the store's name and number; the number as dialled stands in for an
 // unknown one (a LID without a known phone number), in run and wa-test -dial alike.
 func TestLabel(t *testing.T) {
@@ -578,7 +778,11 @@ var (
 // creator connected with two devices, one member by phone number with its user_pn.
 func groupRoster(group types.JID) waBinary.Node {
 	dev := func(jid types.JID, pid string) waBinary.Node {
-		return waBinary.Node{Tag: "device", Attrs: waBinary.Attrs{"jid": jid, "pid": pid}}
+		attrs := waBinary.Attrs{"jid": jid}
+		if pid != "" { // an invited device has none, and meowcaller refuses an empty one
+			attrs["pid"] = pid
+		}
+		return waBinary.Node{Tag: "device", Attrs: attrs}
 	}
 	return waBinary.Node{Tag: "group_info", Attrs: waBinary.Attrs{"transaction-id": "3", "media": "audio",
 		"connected-limit": "32", "joinable": "1", "group-jid": group}, Content: []waBinary.Node{
@@ -696,7 +900,7 @@ func TestObserve(t *testing.T) {
 	cli := whatsmeow.NewClient(newDevice(ownJID, m), waLog.Noop)
 	cli.SynchronousAck = true
 	before := nodeHandlers(t, cli)
-	var logs bytes.Buffer
+	var logs syncBuffer
 	sess := Observe(cli, zerolog.New(&logs))
 	if after := nodeHandlers(t, cli); !reflect.DeepEqual(after, before) || sess.Calls != nil {
 		t.Fatalf("Observe hooked meowcaller: handlers changed %v, calls %v", !reflect.DeepEqual(after, before), sess.Calls)

@@ -1,7 +1,7 @@
 # Vendored meowcaller
 
 - Upstream: https://github.com/purpshell/meowcaller at `c48c3e2a243c672c942cbf0c941d14161720d540` (MIT, see LICENSE).
-- Vendored from the source clone at `2302c6418a1eb67a3d9b763a564540d4530d159d`, upstream plus our commits on its `wa-rtc-bridge-m8` branch:
+- Vendored from the source clone at `af3a9f08cd9ac2ce148c3a425886e9a5519d079c`, upstream plus our commits on its `wa-rtc-bridge-m8` branch:
   - `b614031` Video: RTP timestamp on participant frames, RequestPeerKeyframe
   - `2394f30` Video: a state stanza without device_orientation reports -1
   - `43ca298` M8 S1a: an unanswered incoming group call starts no media and no rekey
@@ -14,6 +14,9 @@
   - `bc30c99` M8 S1 review: the group call bound is exported as two constants (DF2)
   - `92c73d8` M8 S2-S3 review: a group roster marks our own entry (Self)
   - `2302c64` M8 final review: only the upper group bound is exported (design-F8)
+  - `e32bd45` Call.EndLocally: end a call on this device without a stanza
+  - `ee95faf` Call.EndLocally: refuse once our accept went out; report whether it ended
+  - `af3a9f0` Merge branch 'wa-rtc-bridge' into wa-rtc-bridge-m8
 - Changes: imports `github.com/polymorfa/hypermeow` → `go.mau.fi/whatsmeow` (v0.0.0-20261026125351-1fbae988179a);
   examples, audio/malgo, docs, datasheets and diag browser tooling dropped.
 - Regenerate with `scripts/vendor-meowcaller.sh`; do not edit by hand. Fixes (PRs #26/#43/#49)

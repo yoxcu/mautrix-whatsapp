@@ -190,3 +190,38 @@ func TestReorderWindow(t *testing.T) {
 		}()
 	}
 }
+
+// Release gives the holes before a held packet up at once; the packets without a payload
+// before it go out with it, and what is in order after it.
+func TestReorderRelease(t *testing.T) {
+	r := NewReorder(60*time.Millisecond, 64)
+	empty := func(seq uint16) RTPPacket { return RTPPacket{Seq: seq} }
+	r.Push(pkt(65533), at(0))
+	if _, ok := r.FirstHeld(); ok {
+		t.Error("a packet held in order")
+	}
+	r.Push(empty(65535), at(1))
+	if _, ok := r.FirstHeld(); ok {
+		t.Error("a packet without a payload")
+	}
+	r.Push(pkt(1), at(2))
+	r.Push(pkt(2), at(3))
+	r.Push(pkt(4), at(4))
+	p, ok := r.FirstHeld()
+	if !ok || p.Seq != 1 {
+		t.Fatalf("%+v, %v", p, ok)
+	}
+	if got := seqs(r.Release(9, at(5))); got != "" {
+		t.Errorf("a packet not held: %s", got)
+	}
+	var got []string
+	for _, o := range r.Release(p.Seq, at(5)) {
+		got = append(got, fmt.Sprintf("%d(lost %d)", o.Seq, o.Lost))
+	}
+	if fmt.Sprint(got) != "[65535(lost 1) 1(lost 1) 2(lost 0)]" {
+		t.Errorf("released %v", got)
+	}
+	if got := seqs(r.Push(pkt(3), at(6))); got != "3 4" {
+		t.Errorf("then %s", got)
+	}
+}

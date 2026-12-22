@@ -27,12 +27,6 @@ const (
 	// leaveTimeout bounds the Matrix requests of a teardown; if they fail, the delayed
 	// leave removes us within rtc.DelayedLeave anyway.
 	leaveTimeout = 10 * time.Second
-
-	// Per-participant ring sizes (wa.DefaultRing's, which this package cannot import):
-	// they absorb LiveKit's 20 ms frames on one side and meowcaller's 60 ms pulls on the
-	// other, plus jitter.
-	participantPrefill = 100 * time.Millisecond
-	participantMax     = 300 * time.Millisecond
 )
 
 // MatrixRoom is the call room (standalone: the bot in the configured room; M5: the
@@ -54,9 +48,9 @@ type MatrixCall interface {
 	// with callers set (Matrix.WithCallers), only those.
 	For(user id.UserID) bool
 	// ConnectMedia joins the media (LiveKit) and publishes what Play sets. JoinCall stops
-	// at the membership, so the room can be rung while this takes its seconds. On an
-	// error Hangup undoes what was done.
-	ConnectMedia(ctx context.Context) error
+	// at the membership, so the room can be rung while this takes its seconds. codec is
+	// the far side's video (Network.Codec). On an error Hangup undoes what was done.
+	ConnectMedia(ctx context.Context, codec media.VideoCodec) error
 	// Ring rings the room's other members for lifetime and returns the notification's
 	// event ID ("" when there is nobody to ring).
 	Ring(ctx context.Context, lifetime time.Duration) (id.EventID, error)
@@ -71,11 +65,12 @@ type MatrixStats struct {
 	Membership rtc.MembershipStats
 	Rings      map[lk.RemoteTrack]media.RingStats // per-participant mixer input rings
 	Rotate     rotate.Stats                       // the camera's rotate stage (m6-plan §14); zero without a camera
-	Transcode  transcode.Stats                    // the VP8 stage toward WhatsApp (m7-plan D22); zero under VideoNone
+	Transcode  transcode.Stats                    // the transcoder toward an H.264 far side (m7-plan D22); zero for a VP8 one and under VideoNone
 	// CameraSwitches are the hand-overs of the forwarded Matrix camera to another one
 	// (D24: it muted, ended or left while another was on); an off between two cameras is
 	// none.
 	CameraSwitches int
+	CameraOn       bool // a Matrix camera is on now, also one not forwarded for its codec
 }
 
 // Matrix is the MatrixRoom of one client in one unencrypted room (D4); the client's
@@ -167,19 +162,20 @@ func (m *Matrix) JoinCall(ctx context.Context, video VideoMode) (MatrixCall, err
 // the call bridges no video, the remote cameras are reported from the join on and the
 // forwarded one is subscribed at once (m7-plan D23), behind the VP8 stage built here.
 // Call it once, on the call's goroutine.
-func (c *matrixCall) ConnectMedia(ctx context.Context) error {
+func (c *matrixCall) ConnectMedia(ctx context.Context, codec media.VideoCodec) error {
 	sctx, cancel := context.WithTimeout(ctx, sfuTimeout)
 	sfu, err := rtc.GetSFU(sctx, c.hc, c.cli, c.svc, c.room)
 	cancel()
 	if err != nil {
 		return fmt.Errorf("get a LiveKit token from lk-jwt: %w", err)
 	}
+	c.codec = codec
 	c.buildVP8()
 	room, err := lk.Join(ctx, c.lkOptions(sfu.URL, sfu.JWT))
 	if err != nil {
 		return err
 	}
-	c.lk = room
+	c.setRoom(room)
 	if c.mode != VideoNone {
 		c.camerasDone.Add(1)
 		go c.cameras()
@@ -191,13 +187,26 @@ func (c *matrixCall) ConnectMedia(ctx context.Context) error {
 	return nil
 }
 
-// buildVP8 builds the VP8 stage, unless the call bridges no video; ConnectMedia calls it
-// once, before the join, and Hangup closes it.
+// buildVP8 builds the VP8 stage for a far side that takes c.codec, unless the call bridges
+// no video; ConnectMedia calls it once, before the join, and Hangup closes it.
 func (c *matrixCall) buildVP8() {
-	if c.mode != VideoNone {
-		c.setVP8(transcode.New(c.toWA.WriteVideo, c.cameraKeyframe, c.cameraFailed,
+	switch {
+	case c.mode == VideoNone:
+	case c.codec == media.VP8:
+		c.setVP8(vp8Pass{out: c.toFar.WriteVideo, needKey: c.cameraKeyframe})
+	default:
+		c.setVP8(transcode.New(c.toFar.WriteVideo, c.cameraKeyframe, c.cameraFailed,
 			c.log.With().Str("mod", "transcode").Logger()))
 	}
+}
+
+// setRoom makes room the call's LiveKit room, under mu because cameraKeyframe reads it on
+// the far leg's goroutines, already during the join. The others that read it are the
+// call's own and those ConnectMedia starts after this.
+func (c *matrixCall) setRoom(room lkRoom) {
+	c.mu.Lock()
+	c.lk = room
+	c.mu.Unlock()
 }
 
 // lkOptions are the call's options for joining LiveKit at url with token. Unless the
@@ -230,7 +239,7 @@ func (c *matrixCall) loadVP8() vp8Stage {
 // camera's failure is testable offline).
 type publisher interface {
 	Publish(ctx context.Context, name string, src media.Source, clk media.Clock) error
-	PublishVideo(name string, requestKeyframe func()) (media.VideoSink, error)
+	PublishVideo(name string, codec media.VideoCodec, requestKeyframe func()) (media.VideoSink, error)
 }
 
 // publish publishes the microphone and then, for every call that bridges video, the
@@ -247,13 +256,13 @@ func (c *matrixCall) publish(ctx context.Context, room publisher) error {
 		c.log.Info().Msg("no camera track: this call bridges no video")
 		return nil // c.toMatrix keeps no sink: the far side's frames are dropped
 	}
-	cam, err := room.PublishVideo("wa-rtc-bridge camera", c.askFarSideKey)
+	cam, err := room.PublishVideo("wa-rtc-bridge camera", c.codec, c.askFarSideKey)
 	if err != nil {
 		c.log.Error().Err(err).Msg("camera track not published") // the call goes on audio-only
 		return nil
 	}
 	// Its requester is the camera's too: the stage asks only for its own needs, and
-	// LiveKit's requests reach WhatsApp the same way on both routes.
+	// LiveKit's requests reach the far side the same way on both routes.
 	c.rot = rotate.New(cam, c.askFarSideKey, c.log.With().Str("mod", "rotate").Logger())
 	c.toMatrix.Set(c.rot)
 	return nil
@@ -283,7 +292,8 @@ type lkRoom interface {
 	Superseded() bool
 	Take() lk.Stats
 	Close()
-	SubscribeCamera(sid string, out func(media.VP8Frame))
+	SubscribeCamera(sid string, out func(media.VideoFrame))
+	SetCameraLow(sid string, low bool)
 	PauseCamera(sid string)
 	CameraKeyframe(sid string)
 }
@@ -300,13 +310,15 @@ type matrixCall struct {
 	hc       *http.Client // for lk-jwt (ConnectMedia)
 	svc      string
 	mode     VideoMode // JoinCall's: the ring's intent (the membership's is in mem) and the camera
-	lk       lkRoom    // nil until ConnectMedia joined LiveKit; set before any concurrent use
-	rot      stage     // the camera's rotate stage; nil without a camera; set like lk
+	lk       lkRoom    // nil until ConnectMedia joined LiveKit; set under mu (setRoom)
+	rot      stage     // the camera's rotate stage; nil without a camera; the call's goroutine only
 	log      zerolog.Logger
 	mix      *media.Mixer
 	tx       media.Switch      // what our track publishes
 	toMatrix media.VideoSwitch // VideoIn (WhatsApp → Matrix): to our camera track once it is published
-	toWA     media.VideoSwitch // SendVideoTo's sink (Matrix → WhatsApp): the VP8 stage's picture and our camera state
+	toFar    media.VideoSwitch // SendVideoTo's sink (Matrix → far side): the VP8 stage's picture and our camera state
+
+	codec media.VideoCodec // ConnectMedia's, for our camera track and the VP8 stage
 
 	kick        chan struct{}  // wakes cameras (camera.go); holds one
 	stop        chan struct{}  // closed by Hangup: cameras returns
@@ -326,6 +338,7 @@ type matrixCall struct {
 	failed      bool                             // the VP8 stage failed: nothing is forwarded any more
 	off         bool                             // our camera is off for the sink: the forwarded one went, or failed
 	sink        bool                             // SendVideoTo set a sink: frames go to the stage
+	limit       func() int                       // the sink's SendLimit; nil = it has none (limitedSink)
 	fresh       bool                             // a new sink since cameras last ran, which knows no off yet
 	localReason string
 	reason      string
@@ -358,7 +371,7 @@ func (c *matrixCall) setCallers(callers func(id.UserID) bool) {
 
 // onAudio is lk.Options.OnAudio: a new ring in the mixer for every track start.
 func (c *matrixCall) onAudio(t lk.RemoteTrack) media.Sink {
-	r := media.NewRing(media.Samples(participantPrefill), media.Samples(participantMax))
+	r := media.NewRing(media.Samples(media.RingPrefill), media.Samples(media.RingMax))
 	p := participant{ring: r, remove: c.mix.Add(r)}
 	c.mu.Lock()
 	c.rings[t] = append(c.rings[t], p)
@@ -532,6 +545,7 @@ func (c *matrixCall) Stats() MatrixStats {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s.CameraSwitches, c.pick.switches = c.pick.switches, 0
+	s.CameraOn = c.pick.on()
 	for t, ps := range c.rings {
 		var sum media.RingStats
 		for _, p := range ps { // normally one

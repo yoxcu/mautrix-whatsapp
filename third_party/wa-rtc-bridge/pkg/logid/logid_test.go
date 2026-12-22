@@ -29,3 +29,39 @@ func TestMask(t *testing.T) {
 		}
 	}
 }
+
+func TestShortID(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"1a2b3c4d-0000-4000-8000-00000000abcd", "1a2b3c4d"},
+		{"1A2B3C4D-0000-4000-8000-00000000ABCD", "1a2b3c4d"},
+		{"PNI:1a2b3c4d-0000-4000-8000-00000000abcd", "PNI:1a2b3c4d"},
+		{"not-a-uuid", "not-a-uuid"},
+		{"1a2b3c4d-0000-4000-8000-00000000abc", "1a2b3c4d-0000-4000-8000-00000000abc"},
+		{"", ""},
+	} {
+		if got := ShortID(c.in); got != c.want {
+			t.Errorf("ShortID(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestMaskIDs(t *testing.T) {
+	pn := "pn-" + Hash("4900000000000")
+	for _, c := range []struct{ in, want string }{
+		// signalmeow's authed websocket logger: username = <ACI>.<device>.
+		{`{"username":"1a2b3c4d-0000-4000-8000-00000000abcd.2","message":"connected"}`,
+			`{"username":"1a2b3c4d.2","message":"connected"}`},
+		{"to PNI:1a2b3c4d-0000-4000-8000-00000000abcd and +4900000000000",
+			"to PNI:1a2b3c4d and +" + pn},
+		{"+4900000000000 called", "+" + pn + " called"},
+		// An all-digit short ID is masked like a number.
+		{"12345678-0000-4000-8000-00000000abcd", "pn-" + Hash("12345678")},
+		// Longer hex runs are not a UUID.
+		{"a1a2b3c4d-0000-4000-8000-0000abcdabcd", "a1a2b3c4d-0000-4000-8000-0000abcdabcd"},
+		{"plain line, call 0x5f1e, device 2", "plain line, call 0x5f1e, device 2"},
+	} {
+		if got := MaskIDs(c.in); got != c.want {
+			t.Errorf("MaskIDs(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}

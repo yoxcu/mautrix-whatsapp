@@ -7,10 +7,11 @@
 // it, after one empty chunk for every time step the input skipped (the muxer pads the
 // stream's time line, m7-plan D25). The input is either raw H.264 (rotate's: one access
 // unit up to each AUD, answered unchanged, each one step after the previous) or VP8 in
-// IVF (the transcode stage's: each frame at its pts, answered as one slice NAL unit
-// holding "<pts>" and then the frame's bytes; the slice is an IDR for the first frame,
-// and for a frame x264 would make one under the command's -force_key_frames: an odd pts
-// with "expr:" (the parity bit), a VP8 key frame with "source").
+// IVF, each frame at its pts: answered unchanged by "-c:v libvpx" (rotate's), else (the
+// transcode stage's) as one slice NAL unit holding "<pts>" and then the frame's bytes; the
+// slice is an IDR for the first frame, and for a frame x264 would make one under the
+// command's -force_key_frames: an odd pts with "expr:" (the parity bit), a VP8 key frame
+// with "source").
 //
 // Modes: "echo"; "drop=N" (frame N, from 1, gets no chunk, as a frame the decoder
 // dropped: its empty one comes only with the next frame's, as the muxer writes it when
@@ -134,7 +135,11 @@ func run(mode string, args []string) {
 	}
 	in := bufio.NewReader(os.Stdin)
 	if magic, _ := in.Peek(4); string(magic) == "DKIF" {
-		readIVF(in, keyRule(name, args), answer)
+		unit := h264Unit(keyRule(name, args))
+		if slices.Contains(args, "libvpx") {
+			unit = func(_ int, _ uint64, frame []byte) []byte { return frame }
+		}
+		readIVF(in, unit, answer)
 		return
 	}
 	var buf []byte
@@ -174,8 +179,20 @@ func keyRule(mode string, args []string) func(pts uint64, frame []byte) bool {
 	return func(uint64, []byte) bool { return false }
 }
 
-// readIVF answers each frame of an IVF stream at its time step (pts − the first pts).
-func readIVF(in *bufio.Reader, key func(pts uint64, frame []byte) bool, answer func(step uint64, unit []byte)) {
+// h264Unit is libx264's answer to frame i, an IDR by key.
+func h264Unit(key func(pts uint64, frame []byte) bool) func(i int, pts uint64, frame []byte) []byte {
+	return func(i int, pts uint64, frame []byte) []byte {
+		nal := byte(0x41)
+		if i == 0 || key(pts, frame) {
+			nal = 0x65
+		}
+		return append(fmt.Appendf([]byte{0, 0, 0, 1, nal}, "<%d>", pts), frame...)
+	}
+}
+
+// readIVF answers each frame of an IVF stream with its unit at its time step (pts − the
+// first pts).
+func readIVF(in *bufio.Reader, unit func(i int, pts uint64, frame []byte) []byte, answer func(step uint64, unit []byte)) {
 	hdr := make([]byte, 32)
 	if _, err := io.ReadFull(in, hdr); err != nil {
 		return
@@ -194,10 +211,6 @@ func readIVF(in *bufio.Reader, key func(pts uint64, frame []byte) bool, answer f
 		if i == 0 {
 			first = pts
 		}
-		nal := byte(0x41)
-		if i == 0 || key(pts, data) {
-			nal = 0x65
-		}
-		answer(pts-first, append(fmt.Appendf([]byte{0, 0, 0, 1, nal}, "<%d>", pts), data...))
+		answer(pts-first, unit(i, pts, data))
 	}
 }

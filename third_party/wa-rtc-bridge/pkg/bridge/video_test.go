@@ -151,7 +151,7 @@ func TestDisconnect(t *testing.T) {
 	if got, sends, _ := w.wired(); sends != 2 || got != nil {
 		t.Errorf("WhatsApp → Matrix after Disconnect: %d sends, sink %v", sends, got)
 	}
-	c.toWA.WriteVideo(media.VideoFrame{})
+	c.toFar.WriteVideo(media.VideoFrame{})
 	if sink.count() != 0 {
 		t.Error("Matrix → WhatsApp still wired after Disconnect")
 	}
@@ -166,7 +166,7 @@ func TestDisconnect(t *testing.T) {
 }
 
 // Inbound wires the video at setup, before the answer, and an unanswered call's leave
-// unwires it; answered, the stats carry WAVideo and WAVideoTx and the call over line the
+// unwires it; answered, the stats carry FarVideo and FarVideoTx and the call over line the
 // video fields, our camera's (m7-plan §5) with the Matrix camera's frames.
 func TestInboundVideo(t *testing.T) {
 	t.Run("unanswered", func(t *testing.T) {
@@ -192,7 +192,7 @@ func TestInboundVideo(t *testing.T) {
 			States: 1, Upgrades: 1, KeyframeRequests: 4}
 		w.tx = media.VideoTxStats{Frames: 20, Taken: 15, Errors: 1, DroppedBeforeAnswer: 1, DroppedOff: 1,
 			DroppedGated: 1, DroppedWaitIDR: 1, IDRs: 1, KeyframeRequests: 2, MaxKeyframeWait: 120 * time.Millisecond,
-			CameraOn: 1, CameraOff: 1}
+			CameraOn: 1, CameraOff: 1, CameraUpgradeSent: 2, CameraUpgradeAccepted: 1, CameraUpgradeDeclined: 1}
 		r.call.stats.LK.OurCamera = lk.VideoStats{Published: true, Bound: true, Frames: 28, DroppedKey: 1, DroppedOff: 1,
 			DroppedOverflow: 1, Errors: 1, SPSInserted: 1, KeyframeRequests: 3, Subscribed: true}
 		r.call.stats.LK.RemoteCameras = lk.CameraStats{Frames: 22, KeyFrames: 2, Dropped: 1, PLIs: 2, W: 640, H: 360}
@@ -209,8 +209,8 @@ func TestInboundVideo(t *testing.T) {
 		r.mu.Lock()
 		got := r.stats[len(r.stats)-1]
 		r.mu.Unlock()
-		if got.WAVideo != w.stats || got.WAVideoTx != w.tx {
-			t.Errorf("Stats.WAVideo = %+v, WAVideoTx = %+v", got.WAVideo, got.WAVideoTx)
+		if got.FarVideo != w.stats || got.FarVideoTx != w.tx {
+			t.Errorf("Stats.FarVideo = %+v, FarVideoTx = %+v", got.FarVideo, got.FarVideoTx)
 		}
 		line := logs.line("call over")
 		for key, want := range map[string]any{"lk_camera_published": true, "lk_camera_bound": true,
@@ -221,7 +221,8 @@ func TestInboundVideo(t *testing.T) {
 			"tx_video_frames": 20.0, "tx_video_taken": 15.0, "tx_video_errors": 1.0, "tx_video_dropped_before_answer": 1.0,
 			"tx_video_dropped_off": 1.0, "tx_video_dropped_gated": 1.0, "tx_video_dropped_voice": 0.0,
 			"tx_video_dropped_wait_idr": 1.0, "tx_video_dropped_queue": 0.0, "tx_keyframe_requests": 2.0,
-			"tx_keyframe_max_ms": 120.0, "camera_on": 1.0, "camera_off": 1.0, "mx_camera_frames": 22.0,
+			"tx_keyframe_max_ms": 120.0, "camera_on": 1.0, "camera_off": 1.0, "camera_upgrade_sent": 2.0,
+			"camera_upgrade_accepted": 1.0, "camera_upgrade_declined": 1.0, "mx_camera_frames": 22.0,
 			"mx_camera_dropped": 1.0, "mx_plis": 2.0, "mx_camera_switches": 1.0, "mx_camera_size": "640x360",
 			"transcode_frames": 20.0, "transcode_starts": 1.0, "transcode_dropped": 2.0, "transcode_idr_deferred": 1.0,
 			"transcode_idr_late": 0.0} {
@@ -340,7 +341,8 @@ func TestOutboundVideo(t *testing.T) {
 type fakePublisher struct {
 	audioErr, videoErr error
 	camera             frames
-	requester          func() // PublishVideo's
+	requester          func()           // PublishVideo's
+	codec              media.VideoCodec // likewise
 	videoCalls         int
 }
 
@@ -348,9 +350,9 @@ func (p *fakePublisher) Publish(context.Context, string, media.Source, media.Clo
 	return p.audioErr
 }
 
-func (p *fakePublisher) PublishVideo(_ string, requestKeyframe func()) (media.VideoSink, error) {
+func (p *fakePublisher) PublishVideo(_ string, codec media.VideoCodec, requestKeyframe func()) (media.VideoSink, error) {
 	p.videoCalls++
-	p.requester = requestKeyframe
+	p.requester, p.codec = requestKeyframe, codec
 	if p.videoErr != nil {
 		return nil, p.videoErr
 	}
@@ -381,6 +383,14 @@ func TestMatrixPublishCamera(t *testing.T) {
 	p.requester()
 	if requests != 1 {
 		t.Errorf("%d keyframe requests reached the WhatsApp side", requests)
+	}
+	for _, codec := range []media.VideoCodec{media.H264, media.VP8} { // the camera's codec is the far side's
+		c, _, _ := newTestCall(t, nil, nil)
+		c.codec = codec
+		if err := c.publish(context.Background(), p); err != nil || p.codec != codec {
+			t.Errorf("%s: err %v, the camera is %s", codec, err, p.codec)
+		}
+		c.Hangup("done")
 	}
 
 	var logs logBuf

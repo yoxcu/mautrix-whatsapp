@@ -3,6 +3,7 @@ package media
 import (
 	"math"
 	"testing"
+	"time"
 )
 
 func sine(n, off int, hz, amp float64) []float32 {
@@ -184,5 +185,42 @@ func TestOpusConceal(t *testing.T) {
 		if _, _, err := newDecoder(t).Conceal(n, nil, false); err == nil {
 			t.Errorf("Conceal(%d) accepted", n)
 		}
+	}
+}
+
+func TestOpusEncoderFrame(t *testing.T) {
+	for _, c := range []struct {
+		ms    int
+		ticks int
+	}{{20, 960}, {40, 1920}, {60, 2880}} {
+		enc, err := NewOpusEncoderFrame(32000, time.Duration(c.ms)*time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := Samples(time.Duration(c.ms) * time.Millisecond)
+		if enc.FrameSamples() != n {
+			t.Fatalf("%d ms: FrameSamples %d, want %d", c.ms, enc.FrameSamples(), n)
+		}
+		out := make([]byte, MaxOpusBytes)
+		for i := range 5 {
+			k, err := enc.Encode(sine(n, i*n, 440, 0.3), out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d := OpusPacketTicks48(out[:k]); d != c.ticks {
+				t.Fatalf("%d ms: packet of %d ticks, want %d", c.ms, d, c.ticks)
+			}
+		}
+		if _, err := enc.Encode(make([]float32, FrameSamples+1), out); err == nil {
+			t.Fatalf("%d ms: a wrong frame length was encoded", c.ms)
+		}
+	}
+	for _, d := range []time.Duration{0, 15 * time.Millisecond, 80 * time.Millisecond} {
+		if _, err := NewOpusEncoderFrame(32000, d); err == nil {
+			t.Errorf("frame %v accepted", d)
+		}
+	}
+	if enc, err := NewOpusEncoder(24000); err != nil || enc.FrameSamples() != FrameSamples {
+		t.Fatalf("NewOpusEncoder: %v, %v", enc, err)
 	}
 }

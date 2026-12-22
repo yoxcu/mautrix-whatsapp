@@ -60,39 +60,26 @@ func (l *Leg) VideoStats() (rx media.VideoRxStats, tx media.VideoTxStats) {
 // the peer's access units (owned by us) at now: it counts, logs the start and each
 // change of orientation and passes the frame on. Nothing here blocks.
 func (l *Leg) videoFrame(now time.Time, f meowcaller.ParticipantVideoFrame) {
-	key := media.KeyFrame(f.AccessUnit)
+	vf := media.VideoFrame{AU: f.AccessUnit, RTPTime: f.RTPTimestamp, At: now}
 	l.vmu.Lock()
 	s := &l.vrx
 	first := s.First.IsZero()
-	if first {
-		s.First = now
-	} else {
-		s.MaxGap = max(s.MaxGap, now.Sub(s.Last))
-	}
-	if key {
-		if s.FirstKey.IsZero() {
-			s.FirstKey = now
-		}
-		s.KeyFrames++
-	}
-	s.Last = now
-	s.Frames++
-	s.Bytes += len(f.AccessUnit)
 	s.RTPOrientation = f.Orientation
 	o := orientation(f.Orientation, s.StanzaOrientation)
 	turned := !first && o != s.Orientation
-	s.Orientation = o
+	vf.Orientation = o
+	s.Count(vf)
 	stanza := s.StanzaOrientation
 	l.vmu.Unlock()
 
 	if first {
-		l.log.Info().Uint32("ssrc", f.SSRC).Bool("key", key).Int("orientation", o).Msg("whatsapp video started")
+		l.log.Info().Uint32("ssrc", f.SSRC).Bool("key", vf.Key()).Int("orientation", o).Msg("whatsapp video started")
 	} else if turned {
 		l.log.Info().Int("orientation", o).Int("rtp", f.Orientation).Int("stanza", stanza).
 			Msg("whatsapp video orientation")
 	}
 	// Under the switch's lock: the sink sees no frame after escalated's Seal.
-	l.video.WriteVideo(media.VideoFrame{AU: f.AccessUnit, RTPTime: f.RTPTimestamp, At: now, Orientation: o})
+	l.video.WriteVideo(vf)
 }
 
 // turns maps WhatsApp's per-packet orientation value (0-3) to media.VideoFrame.Orientation's
@@ -126,9 +113,9 @@ func orientation(rtp, stanza int) int {
 }
 
 // videoState is meowcaller's OnVideoState, on whatsmeow's event goroutine, for each
-// <video> state stanza of the peer: it counts, passes the camera state on, queues the
-// acceptance of a switch to video and hands the state to our camera's sender (D30's 4
-// and 0 rows). It sends nothing itself.
+// <video> state stanza of the peer: it counts, hands the state to our camera's sender
+// (D30's rows for the phone's states), passes the camera state on and queues the
+// acceptance of a switch to video. It sends nothing itself.
 func (l *Leg) videoState(s meowcaller.VideoState) {
 	l.log.Info().Bool("active", s.Active).Bool("upgrade", s.Upgrade).Int("orientation", s.Orientation).
 		Int("raw", s.Raw).Msg("whatsapp peer video state")
@@ -143,6 +130,11 @@ func (l *Leg) videoState(s meowcaller.VideoState) {
 		l.vrx.CameraOff = true
 	}
 	l.vmu.Unlock()
+	// First our camera's sender: a source that turns its camera on at the peer's
+	// camera-on (wa-test's probe) must find the peer's switch pending, so that its frames
+	// wait for the accept and never ask for a switch of ours (D30's order trap).
+	now := l.clk.Now()
+	l.sendEvent(func(sn *sender) step { return sn.peerState(now, s.Raw) })
 	if known {
 		// Before any later frame: the sink sees the stanza's state ahead of the IDR that
 		// follows a camera-on.
@@ -151,8 +143,6 @@ func (l *Leg) videoState(s meowcaller.VideoState) {
 	if s.Upgrade {
 		l.stanzas.add(func() { l.acceptUpgrade(l.clk.Now()) })
 	}
-	now := l.clk.Now()
-	l.sendEvent(func(sn *sender) step { return sn.peerState(now, s.Raw) })
 }
 
 // peerCameraOn is what a state stanza from the peer says about its camera (D17): off for
@@ -183,6 +173,7 @@ func (l *Leg) acceptUpgrade(now time.Time) {
 	}
 	if err := l.call.AcceptVideo(); err != nil {
 		l.log.Error().Err(err).Msg("accepting the peer's switch to video failed")
+		l.sendEvent(func(s *sender) step { return s.acceptFailed() })
 		return
 	}
 	l.vmu.Lock()

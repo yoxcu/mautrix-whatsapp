@@ -38,7 +38,7 @@ func TestE2EReassertCamera(t *testing.T) {
 	_, token := sfu.room(t, "reassert-camera")
 	var mu sync.Mutex
 	var events []CameraEvent
-	var frames []media.VP8Frame
+	var frames []media.VideoFrame
 	bot, err := Join(t.Context(), Options{URL: sfu.url, Token: token("@bot:hs:BOT"), Log: sfu.log.With().Str("leg", "bot").Logger(),
 		OnCamera: func(ev CameraEvent) { mu.Lock(); events = append(events, ev); mu.Unlock() }})
 	if err != nil {
@@ -48,7 +48,7 @@ func TestE2EReassertCamera(t *testing.T) {
 	e2evideo.Publish(t, sfu.url, token("@human:hs:HUMAN"), sfu.log.With().Str("leg", "publisher").Logger())
 	locked := func(f func()) { mu.Lock(); defer mu.Unlock(); f() }
 	e2evideo.Wait(t, "the camera event", 10*time.Second, func() (ok bool) { locked(func() { ok = len(events) > 0 }); return })
-	bot.SubscribeCamera(events[0].SID, func(f media.VP8Frame) { locked(func() { frames = append(frames, f) }) })
+	bot.SubscribeCamera(events[0].SID, func(f media.VideoFrame) { locked(func() { frames = append(frames, f) }) })
 	e2evideo.Wait(t, "a second of frames", 10*time.Second, func() (ok bool) { locked(func() { ok = len(frames) >= 20 }); return })
 
 	trigger := time.Now()
@@ -67,26 +67,28 @@ func TestE2EReassertCamera(t *testing.T) {
 			gap, after = d, i
 		}
 	}
-	medium := slices.IndexFunc(frames[after:], func(f media.VP8Frame) bool { return f.Key && f.W == 640 && f.H == 360 })
+	medium := slices.IndexFunc(frames[after:], func(f media.VideoFrame) bool { w, h, key := f.Size(); return key && w == 640 && h == 360 })
+	w0, h0, _ := frames[0].Size()
+	wa, ha, keyed := frames[after].Size()
 	t.Logf("frames a second after the trigger %v; the first frame %dx%d; the longest gap %v, then a key frame %v %dx%d, "+
-		"MEDIUM %d frames later", perSecond, frames[0].W, frames[0].H, gap, frames[after].Key, frames[after].W, frames[after].H, medium)
+		"MEDIUM %d frames later", perSecond, w0, h0, gap, keyed, wa, ha, medium)
 	if s := back(perSecond, 15); s > e2eBack {
 		t.Errorf("the camera at the bot: back after %v, want ≤ %v", s, e2eBack)
 	}
-	if !frames[after].Key {
+	if !keyed {
 		t.Errorf("the first frame after the gap is no key frame")
 	}
 	// The SFU may start a new downtrack on the highest layer it has seen until MEDIUM's
 	// next key frame (its opportunistic allocation; m7-plan, review row S6).
 	if medium < 0 || frames[after+medium].At.Sub(frames[after].At) > time.Second+time.Second/2 ||
-		slices.ContainsFunc(frames[after+medium:], func(f media.VP8Frame) bool { return f.Key && f.W != 640 }) {
+		slices.ContainsFunc(frames[after+medium:], func(f media.VideoFrame) bool { w, _, key := f.Size(); return key && w != 640 }) {
 		t.Errorf("not MEDIUM within 1.5 s of the new reader's first frame, and from then on")
 	}
 	if len(events) != 1 {
 		t.Errorf("camera events %+v, want only the publication", events)
 	}
 	bot.mu.Lock()
-	cams := slices.DeleteFunc(slices.Clone(bot.readers), func(rd *reader) bool { _, ok := rd.stream.(*assembler); return !ok || rd.ended })
+	cams := slices.DeleteFunc(slices.Clone(bot.readers), func(rd *reader) bool { _, ok := rd.stream.(*media.VP8Assembler); return !ok || rd.ended })
 	bot.mu.Unlock()
 	if len(cams) != 1 {
 		t.Errorf("%d camera readers live at the end, want one", len(cams))

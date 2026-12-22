@@ -260,8 +260,8 @@ func (s *Stage) RequestIDR() {
 	s.want.Store(true)
 }
 
-// Write takes one frame of the forwarded camera; it never blocks.
-func (s *Stage) Write(f media.VP8Frame) {
+// Write takes one VP8 frame of the forwarded camera; it never blocks.
+func (s *Stage) Write(f media.VideoFrame) {
 	if s.write(f) {
 		s.needKey()
 	}
@@ -269,23 +269,24 @@ func (s *Stage) Write(f media.VP8Frame) {
 
 // write hands one frame to ffmpeg and reports whether to ask for a key frame (outside
 // the lock).
-func (s *Stage) write(f media.VP8Frame) (ask bool) {
+func (s *Stage) write(f media.VideoFrame) (ask bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
+	w, h, key := media.VP8KeyFrame(f.AU)
 	switch {
 	case s.closed || s.dead:
 		s.st.Dropped++
 		return false
-	case f.Key && (f.W == 0 || f.H == 0): // no box to fit (pkg/lk sizes every key frame)
+	case key && (w == 0 || h == 0): // no box to fit (pkg/lk drops such a key frame)
 		s.st.Dropped++
 		return false
-	case f.Key:
-		if s.box == ([2]int{}) || !s.k.letterbox && !sameAspect(s.box, f.W, f.H) {
+	case key:
+		if s.box == ([2]int{}) || !s.k.letterbox && !sameAspect(s.box, w, h) {
 			// A new process starts at this key frame, so its decoder needs no PLI.
 			s.bump()
-			s.box = fit(f.W, f.H)
-			s.spec, s.n = s.k.spec(s.box, f.W, f.H), 0
+			s.box = fit(w, h)
+			s.spec, s.n = s.k.spec(s.box, w, h), 0
 		}
 		s.waitKey = false
 	case s.waitKey:
@@ -296,7 +297,7 @@ func (s *Stage) write(f media.VP8Frame) (ask bool) {
 	// A process's first frame is an IDR anyway, and a flag on it would make every later
 	// frame one (D25); a dropped frame is never flagged.
 	first := s.n == 0
-	drop := s.k.decimate > 0 && !first && !f.Key && now.Before(s.due)
+	drop := s.k.decimate > 0 && !first && !key && now.Before(s.due)
 	flag := false
 	if s.want.Load() && !first && !drop {
 		if flag = now.Sub(s.lastIDR) >= minIDRGap; !flag && !s.deferred {
@@ -304,7 +305,7 @@ func (s *Stage) write(f media.VP8Frame) (ask bool) {
 			s.st.IDRDeferred++
 		}
 	}
-	in := ffpipe.Frame{Data: f.Data, RTPTime: f.RTPTime, At: f.At, PTS: s.k.pts(s.n, drop, flag)}
+	in := ffpipe.Frame{Data: f.AU, RTPTime: f.RTPTime, At: f.At, PTS: s.k.pts(s.n, drop, flag)}
 	if !s.pipe.Write(s.gen, s.spec, in) {
 		// The decoder must restart from a key frame: a gap would smear the picture.
 		s.st.Dropped++

@@ -97,7 +97,7 @@ func TestE2ECamera(t *testing.T) {
 		t.Fatal(err)
 	}
 	var requests atomic.Int32
-	sink, err := bot.PublishVideo("wa-rtc-bridge camera", func() { requests.Add(1) })
+	sink, err := bot.PublishVideo("wa-rtc-bridge camera", media.H264, func() { requests.Add(1) })
 	if err != nil {
 		t.Fatal(err)
 	}

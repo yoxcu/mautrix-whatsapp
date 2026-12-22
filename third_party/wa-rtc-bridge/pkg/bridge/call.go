@@ -26,22 +26,16 @@ const (
 	MaxCallDuration = 3*time.Hour + 50*time.Minute
 	// DefaultDialTimeout is how long an outgoing WhatsApp call rings unanswered. WhatsApp
 	// ends it first (M4a ring-out on morty: terminate reason "timeout" after ~46 s, which
-	// waEnded reads as missed), so this is only the fallback for a lost terminate.
+	// farEnded reads as missed), so this is only the fallback for a lost terminate.
 	DefaultDialTimeout = 60 * time.Second
-	// GroupSilenceWarn and GroupNoMediaTimeout are a WhatsApp group call's SilenceWarn
-	// and NoMediaTimeout (m8-plan D58; a 1:1 call keeps the defaults): meowcaller's mixer
-	// writes nothing while every member is muted, and its relay has gaps of 12-53 s; 120
-	// s still ends a dead relay.
-	GroupSilenceWarn    = 60 * time.Second
-	GroupNoMediaTimeout = 120 * time.Second
 
 	// noticeTimeout bounds each notice: they are best effort and must not hold up the call.
 	noticeTimeout = 5 * time.Second
 )
 
-// WALeg is what both directions need from the WhatsApp side (*wa.Leg implements it,
+// FarLeg is what both directions need from the far side (*wa.Leg implements it,
 // and InboundLeg and OutboundLeg).
-type WALeg interface {
+type FarLeg interface {
 	Leg
 	Ready() <-chan struct{} // closed once the first inbound audio is decoded
 	Stats() (rx, tx media.RingStats)
@@ -61,7 +55,7 @@ const (
 	// answerer's own camera on.
 	VideoCall
 	// VideoNone bridges no video: no camera track, the far side's frames are dropped, the
-	// far side is told (WAVideo.RefuseVideo), and no Matrix camera is subscribed for it
+	// far side is told (FarVideo.RefuseVideo), and no Matrix camera is subscribed for it
 	// (D21 "voice", m7-plan D33; and the bot's ring-recipient pulse, which has no
 	// WhatsApp leg).
 	VideoNone
@@ -108,9 +102,9 @@ func OutgoingVideo(intent rtc.Intent) VideoMode {
 
 // CallOptions configure RunInbound and RunOutbound; zero durations take the defaults.
 type CallOptions struct {
-	Peer           string        // the WhatsApp side for the notices, e.g. "Alice (+49…)"
+	Peer           string        // the far side for the notices, e.g. "Alice (+49…)"
 	RingTimeout    time.Duration // default MaxRingTimeout; also the notification lifetime
-	DialTimeout    time.Duration // outbound: how long WhatsApp rings; default DefaultDialTimeout
+	DialTimeout    time.Duration // outbound: how long the far side rings; default DefaultDialTimeout
 	SilenceWarn    time.Duration // default 10 s
 	NoMediaTimeout time.Duration // default 30 s
 	MaxDuration    time.Duration // default MaxCallDuration
@@ -137,6 +131,9 @@ type CallOptions struct {
 	// OnStats is called every StatsEvery with the interval's stats, and once more after
 	// the teardown with the rest; may be nil.
 	OnStats func(now time.Time, s Stats)
+	// Network is the far side's network, for the notices, reasons and log lines; the
+	// zero value is WhatsApp.
+	Network Network
 	Log     zerolog.Logger
 }
 
@@ -152,14 +149,15 @@ func (o *CallOptions) defaults() {
 	set(&o.NoMediaTimeout, 30*time.Second)
 	set(&o.MaxDuration, MaxCallDuration)
 	set(&o.StatsEvery, time.Second)
+	o.Network.defaults()
 }
 
 // Stats are one interval's counters of both legs.
 type Stats struct {
-	WARx, WATx media.RingStats    // zero before an outgoing call is dialled
-	WAVideo    media.VideoRxStats // zero unless the WhatsApp leg is a WAVideo
-	WAVideoTx  media.VideoTxStats // likewise
-	Matrix     MatrixStats        // zero before the Matrix call is joined
+	FarRx, FarTx media.RingStats    // zero before an outgoing call is dialled
+	FarVideo     media.VideoRxStats // zero unless the far leg is a FarVideo
+	FarVideoTx   media.VideoTxStats // likewise
+	Matrix       MatrixStats        // zero before the Matrix call is joined
 }
 
 // Result is how a call went. The values mean the same in both directions, relative to
@@ -179,8 +177,9 @@ const (
 	// WhatsApp ended the call unanswered).
 	Missed Result = "missed"
 	// CallerGone: the calling side gave up before the answer (inbound: the WhatsApp
-	// caller hung up; outbound: nobody joined, the ring was declined or the last human
-	// left while WhatsApp rang).
+	// caller hung up, or your own WhatsApp answered it elsewhere, AnsweredElsewhere;
+	// outbound: nobody joined, the ring was declined or the last human left while
+	// WhatsApp rang).
 	CallerGone Result = "caller gone"
 	// Failed: something failed before the answer (the Matrix side; outbound also the
 	// dial or WhatsApp refusing the offer). An incoming call is left ringing.
@@ -216,8 +215,8 @@ type direction interface {
 	firstJoin(now time.Time) // the first human is in the call: inbound answers, outbound dials
 	declined(by id.UserID)   // our ring was declined before anyone joined
 	timedOut()               // the pre-answer timer fired
-	waEnded()                // the WhatsApp leg ended before the answer
-	leave(reason string)     // teardown of an attached but unanswered WhatsApp leg
+	farEnded()               // the far leg ended before the answer
+	leave(reason string)     // teardown of an attached but unanswered far leg
 	endNotice() (kind, text string)
 }
 
@@ -232,10 +231,10 @@ type callState struct {
 	out  Outcome
 	dir  direction
 
-	wa       WALeg           // nil until attached (outbound: until dialled)
-	waVideo  WAVideo         // wa's video extras, if it has them
-	waDone   <-chan struct{} // wa's Done; nil while there is no leg
-	ready    <-chan struct{} // wa's Ready; nil while there is no leg and once seen
+	far      FarLeg          // nil until attached (outbound: until dialled)
+	farVideo FarVideo        // far's video extras, if it has them
+	farDone  <-chan struct{} // far's Done; nil while there is no leg
+	ready    <-chan struct{} // far's Ready; nil while there is no leg and once seen
 	accepted <-chan struct{} // outbound's accept; nil inbound and once seen
 
 	notification id.EventID                // our ring, "" if none was sent
@@ -282,7 +281,7 @@ type videoTotals struct {
 
 // add counts one interval's video stats.
 func (t *videoTotals) add(s Stats) {
-	v, l, rot := s.WAVideo, s.Matrix.LK.OurCamera, s.Matrix.Rotate
+	v, l, rot := s.FarVideo, s.Matrix.LK.OurCamera, s.Matrix.Rotate
 	t.frames += v.Frames
 	t.keyFrames += v.KeyFrames
 	t.maxGap = max(t.maxGap, v.MaxGap)
@@ -303,7 +302,7 @@ func (t *videoTotals) add(s Stats) {
 	t.mx.Add(s.Matrix.LK.RemoteCameras)
 	t.switches += s.Matrix.CameraSwitches
 	t.vp8.Add(s.Matrix.Transcode)
-	t.tx.Add(s.WAVideoTx)
+	t.tx.Add(s.FarVideoTx)
 }
 
 func newCallState(ctx context.Context, room MatrixRoom, o CallOptions, dir direction) *callState {
@@ -311,9 +310,9 @@ func newCallState(ctx context.Context, room MatrixRoom, o CallOptions, dir direc
 	return &callState{ctx: ctx, room: room, o: o, log: o.Log, dir: dir, members: map[string]rtc.CallMember{}}
 }
 
-// WAVideo is the WhatsApp leg's own video extras (wa.Leg), next to its VideoSource and
-// VideoTarget halves: no other leg has them (m7-plan D37). attach asserts it.
-type WAVideo interface {
+// FarVideo is a far leg's own video extras, next to its VideoSource and VideoTarget
+// halves; the Matrix leg has none (m7-plan D37). attach asserts it.
+type FarVideo interface {
 	// VideoStats are the counters since the previous call, received and sent; one taker
 	// per leg (the state machine, or wa-test).
 	VideoStats() (rx media.VideoRxStats, tx media.VideoTxStats)
@@ -322,13 +321,13 @@ type WAVideo interface {
 	RefuseVideo()
 }
 
-// attach makes leg the call's WhatsApp side; accepted is the callee's accept
+// attach makes leg the call's far side; accepted is the callee's accept
 // (outbound) or nil.
-func (r *callState) attach(leg WALeg, accepted <-chan struct{}) {
-	r.wa, r.waDone, r.ready, r.accepted = leg, leg.Done(), leg.Ready(), accepted
-	r.waVideo, _ = leg.(WAVideo)
-	if r.waVideo != nil && r.o.Video == VideoNone { // D21's voice: the contact knows (m6-plan B7)
-		r.waVideo.RefuseVideo()
+func (r *callState) attach(leg FarLeg, accepted <-chan struct{}) {
+	r.far, r.farDone, r.ready, r.accepted = leg, leg.Done(), leg.Ready(), accepted
+	r.farVideo, _ = leg.(FarVideo)
+	if r.farVideo != nil && r.o.Video == VideoNone { // D21's voice: the contact knows (m6-plan B7)
+		r.farVideo.RefuseVideo()
 	}
 }
 
@@ -401,6 +400,8 @@ func (r *callState) over() {
 			Int("tx_video_dropped_wait_idr", tx.DroppedWaitIDR).Int("tx_video_dropped_queue", tx.DroppedQueue).
 			Int("tx_keyframe_requests", tx.KeyframeRequests).Int64("tx_keyframe_max_ms", tx.MaxKeyframeWait.Milliseconds()).
 			Int("camera_on", tx.CameraOn).Int("camera_off", tx.CameraOff).
+			Int("camera_upgrade_sent", tx.CameraUpgradeSent).Int("camera_upgrade_accepted", tx.CameraUpgradeAccepted).
+			Int("camera_upgrade_declined", tx.CameraUpgradeDeclined).
 			Int("mx_camera_frames", mx.Frames).Int("mx_camera_dropped", mx.Dropped).Int("mx_plis", mx.PLIs).
 			Int("mx_camera_switches", v.switches).Str("mx_camera_size", fmt.Sprintf("%dx%d", mx.W, mx.H)).
 			Int("transcode_frames", vp8.Frames).Int("transcode_starts", vp8.Starts).Int("transcode_dropped", vp8.Dropped).
@@ -479,7 +480,7 @@ func (r *callState) start() bool {
 	} else {
 		r.log.Info().Int("members", n).Msg("someone is already in the call: not ringing")
 	}
-	if err := r.call.ConnectMedia(r.ctx); err != nil {
+	if err := r.call.ConnectMedia(r.ctx, r.o.Network.Codec); err != nil {
 		r.setupFailed(err)
 		return false
 	}
@@ -530,12 +531,12 @@ func (r *callState) loop(events <-chan *event.Event) {
 		select {
 		case <-r.ctx.Done():
 			r.end(Interrupted, "interrupted", nil)
-		case <-r.waDone:
+		case <-r.farDone:
 			r.acceptPending(time.Now())
 			if r.answered() {
-				r.end(Answered, "whatsapp: "+r.wa.EndReason(), nil)
+				r.end(Answered, r.o.Network.reason(r.far.EndReason()), nil)
 			} else {
-				r.dir.waEnded()
+				r.dir.farEnded()
 			}
 		case <-r.call.Done():
 			r.acceptPending(time.Now())
@@ -556,9 +557,9 @@ func (r *callState) loop(events <-chan *event.Event) {
 			// The callee's audio replaces the ringback.
 			now := time.Now()
 			r.accepted = nil
-			Connect(r.wa, r.call)
+			Connect(r.far, r.call)
 			r.answer(now)
-			r.log.Info().Float64("after_dial_s", now.Sub(r.out.Dialed).Seconds()).Msg("the callee accepted the WhatsApp call")
+			r.log.Info().Float64("after_dial_s", now.Sub(r.out.Dialed).Seconds()).Msg("the callee accepted the " + r.o.Network.Name + " call")
 			r.bridged()
 		case <-r.ready:
 			r.ready, r.out.Ready = nil, time.Now()
@@ -574,7 +575,7 @@ func (r *callState) loop(events <-chan *event.Event) {
 		case now := <-tick.C:
 			s := r.stats(now)
 			if r.answered() {
-				r.watchdog(now, s.WARx)
+				r.watchdog(now, s.FarRx)
 			}
 		}
 	}
@@ -592,7 +593,7 @@ func (r *callState) acceptPending(now time.Time) {
 	case <-r.accepted:
 		r.accepted = nil
 		r.answer(now)
-		r.log.Info().Float64("after_dial_s", now.Sub(r.out.Dialed).Seconds()).Msg("the callee accepted the WhatsApp call as it ended")
+		r.log.Info().Float64("after_dial_s", now.Sub(r.out.Dialed).Seconds()).Msg("the callee accepted the " + r.o.Network.Name + " call as it ended")
 	default:
 	}
 }
@@ -600,7 +601,7 @@ func (r *callState) acceptPending(now time.Time) {
 // ending reports whether either leg's end is ready.
 func (r *callState) ending() bool {
 	select {
-	case <-r.waDone:
+	case <-r.farDone:
 	case <-r.call.Done():
 	default:
 		return false
@@ -716,10 +717,10 @@ func (r *callState) watchdog(now time.Time, rx media.RingStats) {
 	r.totals.rxMaxGap = max(r.totals.rxMaxGap, silent)
 	switch {
 	case silent >= r.o.NoMediaTimeout:
-		r.end(Answered, fmt.Sprintf("watchdog: no WhatsApp audio for %s", r.o.NoMediaTimeout), nil)
+		r.end(Answered, fmt.Sprintf("watchdog: no %s audio for %s", r.o.Network.Name, r.o.NoMediaTimeout), nil)
 	case silent >= r.o.SilenceWarn && !r.warned:
 		r.warned = true
-		r.log.Warn().Float64("for_s", silent.Seconds()).Msg("no inbound audio from WhatsApp (meowcaller #22/#36/#37/#43 symptom)")
+		r.log.Warn().Float64("for_s", silent.Seconds()).Msg("no inbound audio from " + r.o.Network.Name)
 	}
 }
 
@@ -727,11 +728,11 @@ func (r *callState) watchdog(now time.Time, rx media.RingStats) {
 // OnStats.
 func (r *callState) stats(now time.Time) Stats {
 	var s Stats
-	if r.wa != nil {
-		s.WARx, s.WATx = r.wa.Stats()
+	if r.far != nil {
+		s.FarRx, s.FarTx = r.far.Stats()
 	}
-	if r.waVideo != nil {
-		s.WAVideo, s.WAVideoTx = r.waVideo.VideoStats()
+	if r.farVideo != nil {
+		s.FarVideo, s.FarVideoTx = r.farVideo.VideoStats()
 	}
 	if r.call != nil {
 		s.Matrix = r.call.Stats()
@@ -755,11 +756,11 @@ func (r *callState) stats(now time.Time) Stats {
 func (r *callState) teardown() {
 	reason := r.out.Reason
 	switch {
-	case r.wa == nil:
+	case r.far == nil:
 	case !r.answered():
 		r.dir.leave(reason)
 	default:
-		r.hangupWA(reason)
+		r.hangupFar(reason)
 	}
 	if r.call != nil {
 		r.call.Hangup(reason)
@@ -767,12 +768,12 @@ func (r *callState) teardown() {
 	r.stats(time.Now())
 }
 
-// hangupWA hangs up the WhatsApp leg unless it has ended already.
-func (r *callState) hangupWA(reason string) {
+// hangupFar hangs up the far leg unless it has ended already.
+func (r *callState) hangupFar(reason string) {
 	select {
-	case <-r.wa.Done():
+	case <-r.far.Done():
 	default:
-		r.wa.Hangup(reason)
+		r.far.Hangup(reason)
 	}
 }
 

@@ -16,8 +16,8 @@ type Leg interface {
 
 // Video is optional plumbing next to Leg (m6-plan V1, D19): a leg that receives video
 // is a VideoSource, one that can send it a VideoTarget, and Connect wires a source to
-// a target. wa.Leg and matrixCall are both: WhatsApp → Matrix since M6, Matrix →
-// WhatsApp since M7.
+// a target. wa.Leg, sigleg's legs and matrixCall are both: WhatsApp → Matrix since M6,
+// Matrix → WhatsApp since M7, Signal both ways since SG6.
 
 // VideoSource is a leg that receives video from its far side (wa.Leg: the contact's
 // camera; matrixCall: the forwarded Matrix camera).
@@ -26,7 +26,7 @@ type VideoSource interface {
 	RequestKeyframe()                 // the far side wants an IDR soon; never blocks
 }
 
-// VideoTarget is a leg that can send video to its far side (matrixCall, wa.Leg).
+// VideoTarget is a leg that can send video to its far side.
 type VideoTarget interface {
 	// VideoIn is where video for the far side is written; the leg calls
 	// requestKeyframe when its far side needs an IDR, possibly from inside the sink's

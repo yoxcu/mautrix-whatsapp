@@ -1,7 +1,6 @@
 package wa
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -201,7 +200,7 @@ func infoLine(lines []map[string]any, fields map[string]any) bool {
 }
 
 // groupLeg is a Leg on the fake call as DialGroup wires a group call.
-func groupLeg(t *testing.T, logs *bytes.Buffer) *Leg {
+func groupLeg(t *testing.T, logs *syncBuffer) *Leg {
 	l, _ := newFakeCallLeg(&fakeCall{}, zerolog.New(logs))
 	l.setGroup()
 	t.Cleanup(func() { l.finish("test over") })
@@ -234,7 +233,7 @@ func accepted(l *Leg) bool {
 // connected entry and a member connected without a PID close nothing; a member's
 // connected PID-bearing device does. The roster lines carry counts only.
 func TestGroupLegAcceptedByRoster(t *testing.T) {
-	var logs bytes.Buffer
+	var logs syncBuffer
 	l := groupLeg(t, &logs)
 	member := memberLID
 	us := participant(ownLID.ToNonAD(), ownJID.ToNonAD(), "connected", 0)
@@ -285,7 +284,7 @@ func TestGroupLegAcceptedByRoster(t *testing.T) {
 // A group call's Accepted also closes on its media (OnReady) or an <accept>, whichever
 // comes first; a 1:1 call's only on the accept, and its accept line is unchanged.
 func TestGroupLegAcceptedByMediaOrAccept(t *testing.T) {
-	var logs bytes.Buffer
+	var logs syncBuffer
 	l := groupLeg(t, &logs)
 	l.mediaReady(time.Now())
 	if !accepted(l) || l.AcceptedBy() != AcceptedByMedia {
@@ -483,10 +482,43 @@ func TestEscalationNeverMutes(t *testing.T) {
 	}
 }
 
+// Our camera's switch to video (11) is unanswered when the call turns into a group call:
+// it gets our 6, and the phone's late 4 or 1 no longer makes the call video, so no frame
+// of ours reaches the members (D59 over D31).
+func TestEscalationForgetsOurUpgrade(t *testing.T) {
+	for _, c := range []struct {
+		raw  int
+		want []string
+	}{
+		{4, []string{"start video", "stop video", "their 4: meowcaller's 1", "stop video"}},
+		{1, []string{"start video", "stop video"}},
+	} {
+		st := newSendTest(t, false)
+		st.open()
+		st.frames(3)
+		st.l.groupState(meowcaller.GroupCallState{TransactionID: 2, Participants: []meowcaller.GroupCallParticipant{
+			participant(peerLID, peerPN, "connected", 1), participant(memberLID, memberPN, "invited")}})
+		st.settle()
+		if c.raw == 4 {
+			st.f.peer4()
+		} else {
+			st.l.videoState(meowcaller.VideoState{Active: true, Raw: c.raw})
+		}
+		st.settle()
+		st.frames(30)
+		if got := st.stanzas(); !slices.Equal(got, c.want) {
+			t.Errorf("the phone's %d: %v, want %v", c.raw, got, c.want)
+		}
+		if got := st.keys(0); got != "" || st.l.snd.video {
+			t.Errorf("the phone's %d: packetized %q, video %v", c.raw, got, st.l.snd.video)
+		}
+	}
+}
+
 // A group call we placed takes no video from its start (D48, D59, R78's fallback),
 // also when the bridge refused video (VideoNone): a member's switch to video is not
 // accepted, a member's 4 (meowcaller's 1) gets our 6, never a 0, and the members' frames
-// never reach a sink.
+// never reach a sink; our own camera's ask for no switch to video (11).
 func TestGroupLegNoVideo(t *testing.T) {
 	for _, refused := range []bool{false, true} {
 		st := newSendTest(t, false)
@@ -497,6 +529,7 @@ func TestGroupLegNoVideo(t *testing.T) {
 		sink := &videoSink{}
 		st.l.SendVideoTo(sink)
 		st.open()
+		st.frames(2)
 		st.l.videoState(meowcaller.VideoState{Upgrade: true, Raw: 11}) // a member's camera switch
 		st.settle()
 		st.f.peer4()
@@ -525,7 +558,7 @@ func TestGroupLegNoVideo(t *testing.T) {
 // The roster's counts come from meowcaller's state, never its numbers: a roster with
 // a phone-number member logs no number (the line has none to log).
 func TestRosterLineNamesNobody(t *testing.T) {
-	var logs bytes.Buffer
+	var logs syncBuffer
 	l := groupLeg(t, &logs)
 	l.groupState(meowcaller.GroupCallState{TransactionID: 9, Participants: []meowcaller.GroupCallParticipant{
 		participant(memberPN, memberPN, "connected", 3)}})

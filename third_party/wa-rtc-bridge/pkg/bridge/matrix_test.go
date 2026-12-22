@@ -65,7 +65,7 @@ type fakeLK struct {
 	closeDisconnects bool
 
 	mu   sync.Mutex
-	outs map[string]func(media.VP8Frame)
+	outs map[string]func(media.VideoFrame)
 }
 
 func newFakeLK(o *order) *fakeLK { return &fakeLK{o: o, done: make(chan struct{})} }
@@ -86,22 +86,30 @@ func (l *fakeLK) Superseded() bool {
 }
 func (l *fakeLK) Take() lk.Stats { return lk.Stats{TxFrames: 50} }
 
-// The camera calls are recorded in o as "subscribe SID", "pause SID" and "keyframe SID";
+// The camera calls are recorded in o as "subscribe SID", "low SID" or "medium SID"
+// (SetCameraLow), "pause SID" and "keyframe SID";
 // out is the last SubscribeCamera's of each camera.
-func (l *fakeLK) SubscribeCamera(sid string, out func(media.VP8Frame)) {
+func (l *fakeLK) SubscribeCamera(sid string, out func(media.VideoFrame)) {
 	l.mu.Lock()
 	if l.outs == nil {
-		l.outs = map[string]func(media.VP8Frame){}
+		l.outs = map[string]func(media.VideoFrame){}
 	}
 	l.outs[sid] = out
 	l.mu.Unlock()
 	l.o.add("subscribe " + sid)
 }
+func (l *fakeLK) SetCameraLow(sid string, low bool) {
+	if low {
+		l.o.add("low " + sid)
+	} else {
+		l.o.add("medium " + sid)
+	}
+}
 func (l *fakeLK) PauseCamera(sid string)    { l.o.add("pause " + sid) }
 func (l *fakeLK) CameraKeyframe(sid string) { l.o.add("keyframe " + sid) }
 
 // frame hands f to the camera sid's out, as its reader would.
-func (l *fakeLK) frame(sid string, f media.VP8Frame) {
+func (l *fakeLK) frame(sid string, f media.VideoFrame) {
 	l.mu.Lock()
 	out := l.outs[sid]
 	l.mu.Unlock()
@@ -223,7 +231,7 @@ func TestMatrixParticipantRings(t *testing.T) {
 	defer c.Hangup("done")
 	tr := lk.RemoteTrack{Identity: "@alice:hs:DEV", TrackSID: "TR_1"}
 	fill := func(s media.Sink, v float32) {
-		buf := make([]float32, media.Samples(participantPrefill))
+		buf := make([]float32, media.Samples(media.RingPrefill))
 		for i := range buf {
 			buf[i] = v
 		}

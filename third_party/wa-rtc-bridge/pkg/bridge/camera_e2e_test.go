@@ -306,8 +306,9 @@ func (e *e2eEnv) testCameraInbound(t *testing.T) {
 // first frame; Constrained Baseline 3.1, 640×360, decoding with -xerror; the frame rate
 // within 10 % of the publisher's; every MEDIUM frame through, in order, at its RTP time
 // (the deltas the publisher's); publisher → Capture median ≤ 300 ms. The RTP times
-// cannot tell the layers apart (one clock, and LOW and MEDIUM both at 20 fps), nor can the
-// shape (the stage scales LOW up): the bot's key frame sizes do, as in E2.
+// cannot tell a camera that stays on LOW (one clock, LOW and MEDIUM both at 20 fps, and
+// Match takes any one offset), nor can the shape (the stage scales LOW up): the bot's key
+// frame sizes do, as in E2.
 func (e *e2eEnv) checkE1(t *testing.T, c *e2eRun, pub *e2evideo.Publisher) {
 	cap := &c.wa.capture
 	e2evideo.Wait(t, "the first unit at the Capture", 5*time.Second, func() bool { return len(cap.Units()) > 0 })
@@ -323,10 +324,12 @@ func (e *e2eEnv) checkE1(t *testing.T, c *e2eRun, pub *e2evideo.Publisher) {
 	units := slices.DeleteFunc(cap.Units(), func(u e2evideo.CapUnit) bool { return u.At.Sub(first.At) >= 10*time.Second })
 	e.checkPhoneShape(t, units, 640, 360, "e1")
 
-	// After the first second (the SFU may start on another layer, review row S6).
-	from, to := first.At.Add(time.Second), first.At.Add(10*time.Second)
-	sizes := c.sizes(first.At.Add(1500 * time.Millisecond))
-	t.Logf("key frame sizes at the bot per second, from the first second on: %v", sizes)
+	// From 1.5 s on, all of it MEDIUM: the SFU may start on another layer, whose frames have
+	// another RTP offset, and switch at MEDIUM's next key frame, 1.0-1.05 s later (it passes
+	// PLIs on once a second; review row S6).
+	from, to := first.At.Add(1500*time.Millisecond), first.At.Add(10*time.Second)
+	sizes := c.sizes(from)
+	t.Logf("key frame sizes at the bot per second, from 1.5 s on: %v", sizes)
 	if len(sizes) == 0 || slices.ContainsFunc(sizes, func(s string) bool { return s != "640x360" }) {
 		t.Errorf("key frame sizes %v, want 640x360 only (MEDIUM, D23)", sizes)
 	}
@@ -628,17 +631,22 @@ func (e *e2eEnv) testCameraTwo(t *testing.T) {
 	before := len(cap.Units())
 	muted := time.Now()
 	a.SetMuted(true)
-	time.Sleep(3 * time.Second)
+	time.Sleep(5 * time.Second)
+	// The second camera's MEDIUM from 1.5 s after its first unit on, as in checkE1: the SFU
+	// may start it on another layer.
 	after := cap.UnitsSince(muted.Add(500 * time.Millisecond))
+	if len(after) > 0 {
+		after = cap.UnitsSince(after[0].At.Add(1500 * time.Millisecond))
+	}
 	matched, missing := e2evideo.Match(after, b.Writes(medium))
 	gap, _ := e2eMaxGap(cap.UnitsSince(muted.Add(-time.Second)))
 	_, vp8, sw := c.statsSince(muted, time.Time{})
-	t.Logf("first muted: %d units before, %d after (%d of the second camera's, %d not); the longest gap %v; %d switches, "+
-		"%d new processes, states %v", before, len(after), len(matched), missing, gap.Round(time.Millisecond), sw, vp8.Starts,
-		cap.StatesSince(muted))
+	t.Logf("first muted: %d units before, %d from 1.5 s after the hand-over on (%d of the second camera's, %d not); the "+
+		"longest gap %v; %d switches, %d new processes, states %v", before, len(after), len(matched), missing,
+		gap.Round(time.Millisecond), sw, vp8.Starts, cap.StatesSince(muted))
 	if len(after) < 40 || missing > 0 || sw != 1 || vp8.Starts != 0 || len(cap.StatesSince(muted)) > 0 {
-		t.Errorf("the hand-over: %d units after it, %d not the second camera's, %d switches, %d new processes, states %v; "+
-			"want ≥ 40, 0, 1, 0, none", len(after), missing, sw, vp8.Starts, cap.StatesSince(muted))
+		t.Errorf("the hand-over: %d units from 1.5 s after it on, %d not the second camera's, %d switches, %d new "+
+			"processes, states %v; want ≥ 40, 0, 1, 0, none", len(after), missing, sw, vp8.Starts, cap.StatesSince(muted))
 	}
 	left := time.Now()
 	b.Leave()
@@ -997,9 +1005,9 @@ func (e *e2eEnv) testCameraLeftRinging(t *testing.T) {
 	cap := &c.wa.capture
 	e2evideo.Wait(t, "units while it rings", 10*time.Second, func() bool { return len(cap.Units()) > 0 })
 	time.Sleep(2 * time.Second)
-	c.wa.end("answered on another device")
+	c.wa.end(AnsweredElsewhere)
 	out := c.wait(t, 15*time.Second)
-	e2eCheck(t, out, CallerGone, "whatsapp: answered on another device")
+	e2eCheck(t, out, CallerGone, "whatsapp: "+AnsweredElsewhere)
 	e2eCalls(t, c.wa.calls(), "play nil")
 	unwired := c.wa.unwiredAt()
 	time.Sleep(2 * time.Second)

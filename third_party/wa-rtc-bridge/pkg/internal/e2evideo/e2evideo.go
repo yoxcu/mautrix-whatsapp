@@ -7,7 +7,8 @@
 // Element Call's single-PeerConnection mode that watches a camera track and assembles
 // its access units, and (M7) Publisher, a Matrix user's VP8 simulcast camera, and
 // Capture, the fake WhatsApp leg's video target, which records what the bridge sends
-// toward the phone. Decode checks a recording with the container's ffmpeg. Every file
+// toward the phone. For a Signal call (SG6) Source, Subscriber and Capture take VP8 as
+// well. Decode checks a recording with the container's ffmpeg. Every file
 // carries the e2e build tag, so the package exists only for those tests (and is skipped
 // by the offline build, also in the fork).
 package e2evideo
@@ -15,7 +16,9 @@ package e2evideo
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"slices"
@@ -77,11 +80,12 @@ type Write struct {
 // on the next frame by jumping to the clip's next IDR, but only while it writes: one
 // that comes during a pause is counted and forgotten, like a phone whose camera is off.
 type Source struct {
-	clip [][]byte
-	out  media.VideoSwitch
-	want atomic.Bool // a keyframe request not answered yet
-	stop chan struct{}
-	wg   sync.WaitGroup
+	codec media.VideoCodec
+	clip  [][]byte
+	out   media.VideoSwitch
+	want  atomic.Bool // a keyframe request not answered yet
+	stop  chan struct{}
+	wg    sync.WaitGroup
 
 	mu       sync.Mutex
 	started  bool // the loop runs
@@ -97,9 +101,12 @@ type Source struct {
 	st       media.VideoRxStats // since the previous VideoStats (media.VideoRxStats.Kept)
 }
 
-// NewSource is a Source of clip that writes nothing until Start.
-func NewSource(clip [][]byte) *Source {
-	return &Source{clip: clip, stop: make(chan struct{}), rtp: media.VideoClockRate,
+// NewSource is a Source of an H.264 clip that writes nothing until Start.
+func NewSource(clip [][]byte) *Source { return NewCodecSource(media.H264, clip) }
+
+// NewCodecSource is NewSource for a clip of codec at FPS (VP8Clip).
+func NewCodecSource(codec media.VideoCodec, clip [][]byte) *Source {
+	return &Source{codec: codec, clip: clip, stop: make(chan struct{}), rtp: media.VideoClockRate,
 		st: media.VideoRxStats{Orientation: -1, RTPOrientation: -1, StanzaOrientation: -1, LastRaw: -1}}
 }
 
@@ -180,7 +187,7 @@ func (s *Source) Pause() {
 func (s *Source) ResumeP(hold time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if media.KeyFrame(s.clip[s.next]) {
+	if s.key(s.next) {
 		s.next = (s.next + 1) % len(s.clip)
 	}
 	s.want.Store(false)
@@ -236,6 +243,9 @@ func (s *Source) loop() {
 	}
 }
 
+// key reports whether the clip's access unit i is a key frame.
+func (s *Source) key(i int) bool { return media.VideoFrame{Codec: s.codec, AU: s.clip[i]}.Key() }
+
 // frame is the tick's frame, if writing; the RTP clock advances either way.
 func (s *Source) frame(now time.Time) (media.VideoFrame, bool) {
 	s.mu.Lock()
@@ -247,14 +257,14 @@ func (s *Source) frame(now time.Time) (media.VideoFrame, bool) {
 	}
 	answer := s.want.Swap(false)
 	if answer {
-		for !media.KeyFrame(s.clip[s.next]) {
+		for !s.key(s.next) {
 			s.next = (s.next + 1) % len(s.clip)
 		}
 	}
 	i := s.next
 	s.next = (s.next + 1) % len(s.clip)
 	au := s.clip[i]
-	key := media.KeyFrame(au)
+	key := s.key(i)
 	s.writes = append(s.writes, Write{Index: i, RTP: rtp, At: now, Key: key, Answer: answer})
 	if !s.st.Last.IsZero() {
 		s.st.MaxGap = max(s.st.MaxGap, now.Sub(s.st.Last))
@@ -272,7 +282,7 @@ func (s *Source) frame(now time.Time) (media.VideoFrame, bool) {
 		s.st.KeyFrames++
 	}
 	s.st.Orientation = s.turns
-	return media.VideoFrame{AU: au, RTPTime: rtp, At: now, Orientation: s.turns}, true
+	return media.VideoFrame{Codec: s.codec, AU: au, RTPTime: rtp, At: now, Orientation: s.turns}, true
 }
 
 // Writes are the frames written so far, oldest first.
@@ -330,10 +340,21 @@ func (e Event) String() string {
 
 // Unit is one access unit a Subscriber assembled.
 type Unit struct {
-	Data []byte
-	RTP  uint32    // its RTP time as the SFU forwards it
-	At   time.Time // when its last packet arrived
+	Codec media.VideoCodec // zero = H.264
+	Data  []byte
+	RTP   uint32    // its RTP time as the SFU forwards it
+	At    time.Time // when its last packet arrived
 }
+
+// Key reports a key frame, and Size its picture's size (0x0 without one).
+func (u Unit) Key() bool { return u.frame().Key() }
+
+func (u Unit) Size() (w, h int) {
+	w, h, _ = u.frame().Size()
+	return w, h
+}
+
+func (u Unit) frame() media.VideoFrame { return media.VideoFrame{Codec: u.Codec, AU: u.Data} }
 
 // Subscriber is a viewer in Element Call's mode: one PeerConnection, where the SFU
 // filters codecs. It subscribes to video tracks only, watches the first one (the only
@@ -396,7 +417,9 @@ func JoinWatching(t testing.TB, url, token, identity string, log zerolog.Logger)
 				s.tr, s.pub, s.rp, s.subscribedAt = tr, pub, rp, time.Now()
 			}
 			s.mu.Unlock()
-			if watch {
+			if watch && strings.EqualFold(tr.Codec().MimeType, webrtc.MimeTypeVP8) {
+				go s.readVP8(tr, pub)
+			} else if watch {
 				go s.read(tr)
 			} else {
 				go drain(tr)
@@ -459,6 +482,41 @@ func (s *Subscriber) read(tr *webrtc.TrackRemote) {
 	}
 }
 
+// readVP8 assembles the camera's VP8 as pkg/lk's reader does, asking for the key frames it
+// needs itself, as a browser does.
+func (s *Subscriber) readVP8(tr *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublication) {
+	reorder := media.NewReorder(media.VP8Latency, media.VP8Window)
+	a := media.NewVP8Assembler()
+	a.Log, a.Name, a.Since = s.log, "viewer", time.Now()
+	a.Repairing = func() bool { _, held := reorder.Deadline(); return held }
+	a.PLI = func() error { return sendPLI(pub, tr) }
+	a.Deliver = func(f media.VideoFrame) bool {
+		s.mu.Lock()
+		s.units = append(s.units, Unit{Codec: f.Codec, Data: f.AU, RTP: f.RTPTime, At: f.At})
+		s.mu.Unlock()
+		return true
+	}
+	for {
+		at, _ := reorder.Deadline() // zero: none, and so no read deadline
+		tr.SetReadDeadline(at)
+		p, _, err := tr.ReadRTP()
+		var out []media.Ordered
+		var ne net.Error
+		switch {
+		case err == nil:
+			out = reorder.Push(media.RTPPacket{Seq: p.SequenceNumber, TS: p.Timestamp, Marker: p.Marker, Payload: p.Payload},
+				time.Now())
+		case errors.As(err, &ne) && ne.Timeout():
+			out = reorder.Expire(time.Now())
+		default:
+			return
+		}
+		for _, o := range out {
+			a.Write(o)
+		}
+	}
+}
+
 // Events are the events so far, oldest first.
 func (s *Subscriber) Events() []Event {
 	s.mu.Lock()
@@ -510,11 +568,16 @@ func (s *Subscriber) PLI(t testing.TB) {
 	s.mu.Lock()
 	pub, tr := s.pub, s.tr
 	s.mu.Unlock()
-	ssrc := uint32(tr.SSRC())
-	if _, err := pub.Receiver().Transport().WriteRTCP([]rtcp.Packet{
-		&rtcp.PictureLossIndication{SenderSSRC: ssrc, MediaSSRC: ssrc}}); err != nil {
+	if err := sendPLI(pub, tr); err != nil {
 		t.Fatalf("PLI: %v", err)
 	}
+}
+
+func sendPLI(pub *lksdk.RemoteTrackPublication, tr *webrtc.TrackRemote) error {
+	ssrc := uint32(tr.SSRC())
+	_, err := pub.Receiver().Transport().WriteRTCP([]rtcp.Packet{
+		&rtcp.PictureLossIndication{SenderSSRC: ssrc, MediaSSRC: ssrc}})
+	return err
 }
 
 // Tracks lists identity's publications the subscriber knows now, as "kind/source".
@@ -531,21 +594,38 @@ func (s *Subscriber) Tracks(identity string) []string {
 	return out
 }
 
-// Decode writes units as a raw H.264 stream to path and decodes it with ffmpeg,
-// stopping at the first error (-xerror). It returns the decoded frame count and
-// ffmpeg's error output ("" for a clean decode).
-func Decode(t testing.TB, units []Unit, path string) (frames int, errs string) {
+// writeStream writes units to path as ffmpeg's demuxer format takes them: raw H.264, or
+// IVF for VP8, which starts at a key frame.
+func writeStream(t testing.TB, units []Unit, path string) (format string) {
 	t.Helper()
+	format = "h264"
 	var raw []byte
-	for _, u := range units {
+	for i, u := range units {
+		if u.Codec == media.VP8 {
+			if i == 0 {
+				w, h := u.Size()
+				format, raw = "ivf", media.IVFHeader(w, h, media.VideoClockRate)
+			}
+			raw = media.AppendIVF(raw, uint64(u.RTP-units[0].RTP), u.Data)
+			continue
+		}
 		raw = append(raw, u.Data...)
 	}
 	if err := os.WriteFile(path, raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	return format
+}
+
+// Decode writes units as a raw H.264 or a VP8 IVF stream to path and decodes it with ffmpeg,
+// stopping at the first error (-xerror). It returns the decoded frame count and
+// ffmpeg's error output ("" for a clean decode).
+func Decode(t testing.TB, units []Unit, path string) (frames int, errs string) {
+	t.Helper()
+	format := writeStream(t, units, path)
 	// framemd5 prints one line per decoded frame; passthrough keeps ffmpeg from
 	// duplicating or dropping frames to a frame rate.
-	cmd := exec.Command("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-f", "h264", "-i", path,
+	cmd := exec.Command("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-f", format, "-i", path,
 		"-fps_mode", "passthrough", "-f", "framemd5", "-")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -562,17 +642,11 @@ func Decode(t testing.TB, units []Unit, path string) (frames int, errs string) {
 	return frames, errs
 }
 
-// Probe writes units as a raw H.264 stream to path and returns its first video
+// Probe writes units to path as Decode does and returns its first video
 // stream's profile and size, as ffprobe reads them.
 func Probe(t testing.TB, units []Unit, path string) (profile string, width, height int) {
 	t.Helper()
-	var raw []byte
-	for _, u := range units {
-		raw = append(raw, u.Data...)
-	}
-	if err := os.WriteFile(path, raw, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeStream(t, units, path)
 	out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
 		"stream=profile,width,height", "-of", "json", path).Output()
 	if err != nil {

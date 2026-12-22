@@ -11,6 +11,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"wa-rtc-bridge/pkg/media"
+	"wa-rtc-bridge/pkg/media/vp8test"
 )
 
 // camRoom is a Room with fake remote publications, recording OnCamera's events.
@@ -70,7 +71,7 @@ func TestSubscribeCamera(t *testing.T) {
 	r, _ := camRoom(a, b)
 	r.cameraPublished(a, nil, CameraEvent{Kind: CameraPublished, SID: "TR_A"})
 	r.cameraPublished(b, nil, CameraEvent{Kind: CameraPublished, SID: "TR_B"})
-	out := func(media.VP8Frame) {}
+	out := func(media.VideoFrame) {}
 
 	r.SubscribeCamera("TR_A", out)
 	if got := a.calls(); !slices.Equal(got, []string{"quality MEDIUM", "subscribe"}) {
@@ -96,6 +97,46 @@ func TestSubscribeCamera(t *testing.T) {
 	}
 }
 
+// SetCameraLow before the subscribe makes the first frame LOW's; later it sends the quality
+// alone, only on a change, and a re-assert and a resume keep it. A camera published again
+// starts at MEDIUM.
+func TestSetCameraLow(t *testing.T) {
+	a := &fakeRemotePub{sid: "TR_A", kind: lksdk.TrackKindVideo}
+	r, _ := camRoom(a)
+	r.cameraPublished(a, nil, CameraEvent{Kind: CameraPublished, SID: "TR_A"})
+	n := 0
+	want := func(what string, calls ...string) {
+		t.Helper()
+		got := a.calls()[n:]
+		n += len(got)
+		if !slices.Equal(got, calls) {
+			t.Fatalf("%s: %q, want %q", what, got, calls)
+		}
+	}
+	out := func(media.VideoFrame) {}
+	r.SetCameraLow("TR_A", true)
+	want("before the subscribe")
+	r.SubscribeCamera("TR_A", out)
+	want("subscribe", "quality LOW", "subscribe")
+	r.SetCameraLow("TR_A", true)
+	want("no change")
+	r.callbacks().OnReconnected()
+	r.wg.Wait()
+	want("re-assert", "quality LOW", "subscribe")
+	r.SetCameraLow("TR_A", false)
+	want("up", "quality MEDIUM")
+	r.SetCameraLow("TR_A", true)
+	want("down", "quality LOW")
+	r.PauseCamera("TR_A")
+	r.SubscribeCamera("TR_A", out)
+	want("resume", "disable", "enable", "quality LOW", "subscribe")
+	r.SetCameraLow("TR_X", true) // unknown: ignored
+
+	r.cameraPublished(a, nil, CameraEvent{Kind: CameraPublished, SID: "TR_A"})
+	r.SubscribeCamera("TR_A", out)
+	want("published again", "quality MEDIUM", "subscribe")
+}
+
 // OnReconnected subscribes the cameras of SubscribeCamera again with their settings
 // first, a paused one too (its settings say disabled), and no other camera; so does a
 // camera reader's EOF while connected.
@@ -107,8 +148,8 @@ func TestReassertCameras(t *testing.T) {
 	for _, p := range []*fakeRemotePub{sub, paused, other} {
 		r.cameraPublished(p, nil, CameraEvent{Kind: CameraPublished, SID: p.sid})
 	}
-	r.SubscribeCamera("TR_S", func(media.VP8Frame) {})
-	r.SubscribeCamera("TR_P", func(media.VP8Frame) {})
+	r.SubscribeCamera("TR_S", func(media.VideoFrame) {})
+	r.SubscribeCamera("TR_P", func(media.VideoFrame) {})
 	r.PauseCamera("TR_P")
 	n := len(paused.calls())
 
@@ -168,8 +209,8 @@ func TestCameraNewReader(t *testing.T) {
 	pub := &fakeRemotePub{sid: "TR_S", kind: lksdk.TrackKindVideo}
 	r, _ := camRoom(pub)
 	r.cameraPublished(pub, nil, CameraEvent{Kind: CameraPublished, SID: "TR_S"})
-	var frames []media.VP8Frame
-	r.SubscribeCamera("TR_S", func(f media.VP8Frame) { frames = append(frames, f) })
+	var frames []media.VideoFrame
+	r.SubscribeCamera("TR_S", func(f media.VideoFrame) { frames = append(frames, f) })
 	rt := RemoteTrack{Identity: "@a:hs:DEV", TrackSID: "TR_S"}
 	var w fakeRTCP // the transport both subscriptions share (one PeerConnection)
 	if r.cameraReader(rt, &fakeCameraTrack{newFakeSource(nil), "video/H264", 3}, &w, zerolog.Nop()) != nil {
@@ -177,16 +218,16 @@ func TestCameraNewReader(t *testing.T) {
 	}
 
 	s := &vp8Stream{t: t}
-	s.frame(0, 0, vp8Data(true, 640, 360, 2000, 1), 2)
-	s.frame(50*time.Millisecond, 4500, vp8Data(false, 0, 0, 500, 2), 1)
+	s.frame(0, 0, vp8test.Frame(true, 640, 360, 2000, 1), 2)
+	s.frame(50*time.Millisecond, 4500, vp8test.Frame(false, 0, 0, 500, 2), 1)
 	old := r.cameraReader(rt, &fakeCameraTrack{newFakeSource(s.q), "video/VP8", 1}, &w, zerolog.Nop())
 	if !r.add(old) || old.run() != nil {
 		t.Fatal("the old reader")
 	}
 
 	s = &vp8Stream{t: t, seq: 30000} // the SFU's new downtrack: its stream goes on with a P frame
-	s.frame(0, 900000, vp8Data(false, 0, 0, 500, 3), 1)
-	s.frame(30*time.Millisecond, 904500, vp8Data(true, 640, 360, 2000, 4), 2)
+	s.frame(0, 900000, vp8test.Frame(false, 0, 0, 500, 3), 1)
+	s.frame(30*time.Millisecond, 904500, vp8test.Frame(true, 640, 360, 2000, 4), 2)
 	cur := r.cameraReader(rt, &fakeCameraTrack{newFakeSource(s.q), "video/VP8", 2}, &w, zerolog.Nop())
 	if !r.add(cur) || !old.wasStopped() {
 		t.Fatal("the new reader did not replace the old one")

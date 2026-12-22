@@ -17,6 +17,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"wa-rtc-bridge/pkg/media"
+	"wa-rtc-bridge/pkg/media/vp8test"
 )
 
 // mainClip is pkg/media's WhatsApp-shaped test stream: 120 access units at 15 fps, IDRs
@@ -81,9 +82,11 @@ type camFixture struct {
 
 const frameGap = time.Second / 15
 
-func newCamFixture(t *testing.T) *camFixture {
+func newCamFixture(t *testing.T) *camFixture { return newCodecFixture(t, media.H264) }
+
+func newCodecFixture(t *testing.T, codec media.VideoCodec) *camFixture {
 	f := &camFixture{t: t, w: &fakeWriter{}, pub: &fakePub{sid: "TR_cam"}, now: time.Unix(1_700_000_000, 0), rtp: 3_000_000}
-	f.c = newCamera(&media.FakeClock{}, func() { f.reqs.Add(1) }, zerolog.New(&f.log))
+	f.c = newCamera(&media.FakeClock{}, codec, func() { f.reqs.Add(1) }, zerolog.New(&f.log))
 	f.c.w = f.w
 	f.c.enterNeedKey(f.now) // as run starts
 	return f
@@ -100,7 +103,7 @@ func (f *camFixture) ready() {
 func (f *camFixture) send(au []byte) {
 	f.now = f.now.Add(frameGap)
 	f.rtp += 6000
-	f.c.frame(media.VideoFrame{AU: au, RTPTime: f.rtp, At: f.now}, f.now)
+	f.c.frame(media.VideoFrame{Codec: f.c.codec, AU: au, RTPTime: f.rtp, At: f.now}, f.now)
 }
 
 // pause moves time on without frames, ticking as run would.
@@ -169,6 +172,55 @@ func TestCameraFirstKeyFrame(t *testing.T) {
 	}
 }
 
+// A VP8 camera takes the same way, by VP8's key frames, and its frames are written as they
+// are: bytes that look like NAL units inside one are no parameter sets.
+func TestCameraVP8(t *testing.T) {
+	clip := mainClip(t)
+	inter := append(vp8test.Frame(false, 0, 0, 60, 2), clip[0]...)         // with an SPS and a PPS
+	key := append(vp8test.Frame(true, 640, 360, 60, 1), bare(clip[60])...) // with an IDR that lacks them
+	bad := key[:9]                                                         // no readable header: no key frame
+	f := newCodecFixture(t, media.VP8)
+	f.ready()
+	f.requests()
+	f.send(inter)
+	f.send(bad)
+	if st := f.stats(); st.DroppedKey != 2 || st.Frames != 0 || !st.Muted {
+		t.Fatalf("before the key frame: %+v", st)
+	}
+	f.send(key)
+	f.send(inter)
+	if got := f.written(); len(got) != 2 || !bytes.Equal(got[0], key) || !bytes.Equal(got[1], inter) {
+		t.Fatalf("%d frames written, or not the ones sent", len(got))
+	}
+	if st := f.stats(); st.Muted || st.SPSInserted != 0 || !slices.Equal(f.pub.states(), []bool{true, false}) {
+		t.Fatalf("the key frame: %+v, mute calls %v", st, f.pub.states())
+	}
+	f.c.SetVideoActive(false)
+	f.send(key)
+	f.c.SetVideoActive(true)
+	f.send(inter)
+	if st := f.stats(); !st.Muted || st.DroppedOff != 1 || len(f.written()) != 2 {
+		t.Fatalf("off, then on without a key frame: %+v", st)
+	}
+	f.send(key)
+	if st := f.stats(); st.Muted || len(f.written()) != 3 {
+		t.Fatalf("on again: %+v", st)
+	}
+}
+
+// A VP8 track is published as VP8.
+func TestPublishVideoVP8(t *testing.T) {
+	r := newTestRoom(t)
+	defer r.Close()
+	p := &fakePublisher{r: r, mic: &fakePub{sid: "TR_mic"}, cam: &fakePub{sid: "TR_cam"}}
+	if _, err := r.publishVideo(p, &media.FakeClock{}, "cam", media.VP8, nil); err != nil {
+		t.Fatal(err)
+	}
+	if c := p.publishedCam.(*lksdk.LocalTrack).Codec(); c.MimeType != webrtc.MimeTypeVP8 || c.ClockRate != 90000 || c.SDPFmtpLine != "" {
+		t.Errorf("published %+v", c)
+	}
+}
+
 func TestCameraSPSRepair(t *testing.T) {
 	clip := mainClip(t)
 	f := newCamFixture(t)
@@ -182,35 +234,18 @@ func TestCameraSPSRepair(t *testing.T) {
 	}
 }
 
+// Each sample carries the clock's time and the SDK's least duration, nothing else.
 func TestCameraRTPTime(t *testing.T) {
 	clip := mainClip(t)
 	f := newCamFixture(t)
 	f.ready()
-	at := f.now
-	write := func(rtp uint32, gap time.Duration) {
-		at = at.Add(gap)
-		f.c.frame(media.VideoFrame{AU: clip[0], RTPTime: rtp, At: at}, at)
+	for _, au := range clip[:3] {
+		f.send(au)
 	}
-	write(1000, 0)
-	write(7000, frameGap)             // +6000: the sender's delta, exactly
-	write(13000, frameGap)            // +6000
-	write(13000+900_000, frameGap)    // the sender jumps 10 s (new SSRC): arrival, 6000
-	write(13000, frameGap)            // backwards: arrival
-	write(13000, 20*time.Millisecond) // same RTP time: arrival, 1800
-	write(14000, 0)                   // sender +1000 while arrival says 0: within 500 ms, sender's
-	write(14000, 0)                   // nothing at all: the 1 ms floor
-	f.c.ts = ^uint32(0) - 5999        // the counter wraps through 0
-	write(20000, frameGap)
-	var ts []uint32
 	for i, s := range f.w.samples() {
-		if s.s.Duration != time.Millisecond || !s.s.Timestamp.IsZero() || s.s.PacketTimestamp == 0 {
+		if s.s.Duration != time.Millisecond || !s.s.Timestamp.IsZero() || s.s.PacketTimestamp != uint32(1+6000*i) {
 			t.Fatalf("sample %d: duration %v timestamp %v packet ts %d", i, s.s.Duration, s.s.Timestamp, s.s.PacketTimestamp)
 		}
-		ts = append(ts, s.s.PacketTimestamp)
-	}
-	want := []uint32{1, 6001, 12001, 18001, 24001, 25801, 26801, 26891, 1}
-	if !slices.Equal(ts, want) {
-		t.Fatalf("PacketTimestamps %v, want %v", ts, want)
 	}
 }
 
@@ -371,11 +406,15 @@ func TestCameraRepublish(t *testing.T) {
 }
 
 func TestCameraBindTimeout(t *testing.T) {
-	for _, bind := range []bool{false, true} {
-		f := newCamFixture(t)
+	for _, c := range []struct {
+		codec media.VideoCodec
+		name  string
+		bind  bool
+	}{{media.H264, "H.264", false}, {media.VP8, "VP8", false}, {media.H264, "H.264", true}} {
+		f := newCodecFixture(t, c.codec)
 		f.c.setPublication(f.pub)
 		f.c.apply(f.now)
-		if bind {
+		if c.bind {
 			f.c.onBind()
 			f.c.apply(f.now)
 		}
@@ -384,8 +423,8 @@ func TestCameraBindTimeout(t *testing.T) {
 			t.Fatal("bind error before the timeout")
 		}
 		f.pause(time.Minute)
-		if got := strings.Count(f.log.String(), "camera track not bound after 5s: does the SFU accept H.264"); got != map[bool]int{false: 1, true: 0}[bind] {
-			t.Errorf("bound %v: %d bind errors\n%s", bind, got, f.log.String())
+		if got := strings.Count(f.log.String(), "camera track not bound after 5s: does the SFU accept "+c.name+" ("); got != map[bool]int{false: 1, true: 0}[c.bind] {
+			t.Errorf("%s, bound %v: %d bind errors\n%s", c.name, c.bind, got, f.log.String())
 		}
 	}
 }
@@ -472,11 +511,11 @@ func TestPublishVideo(t *testing.T) {
 	p := &fakePublisher{r: r, mic: &fakePub{sid: "TR_mic"}, cam: &fakePub{sid: "TR_cam"}, micTrack: micTrack}
 	clk := &media.FakeClock{}
 	var reqs atomic.Int32
-	sink, err := r.publishVideo(p, clk, "wa-rtc-bridge camera", func() { reqs.Add(1) })
+	sink, err := r.publishVideo(p, clk, "wa-rtc-bridge camera", media.H264, func() { reqs.Add(1) })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if lt, ok := p.publishedCam.(*lksdk.LocalTrack); !ok || lt.Codec().SDPFmtpLine != cameraCodec.SDPFmtpLine ||
+	if lt, ok := p.publishedCam.(*lksdk.LocalTrack); !ok || lt.Codec().SDPFmtpLine != cameraCodecs[media.H264].SDPFmtpLine ||
 		!strings.Contains(lt.Codec().SDPFmtpLine, "packetization-mode=1;profile-level-id=42e01f") {
 		t.Fatalf("published %T %+v", p.publishedCam, p.publishedCam)
 	}
@@ -484,7 +523,7 @@ func TestPublishVideo(t *testing.T) {
 	if len(p.mic.states()) != 0 {
 		t.Fatal("the camera writer took the microphone's publication")
 	}
-	if _, err := r.publishVideo(p, clk, "again", nil); err == nil {
+	if _, err := r.publishVideo(p, clk, "again", media.H264, nil); err == nil {
 		t.Fatal("a second PublishVideo succeeded")
 	}
 
@@ -539,7 +578,7 @@ func TestPublishVideo(t *testing.T) {
 func TestPublishVideoFails(t *testing.T) {
 	r := newTestRoom(t)
 	clk := &media.FakeClock{}
-	_, err := r.publishVideo(&fakePublisher{r: r, err: errors.New("track publication timed out")}, clk, "cam", nil)
+	_, err := r.publishVideo(&fakePublisher{r: r, err: errors.New("track publication timed out")}, clk, "cam", media.H264, nil)
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("err = %v", err)
 	}
@@ -551,7 +590,7 @@ func TestPublishVideoFails(t *testing.T) {
 	if d := time.Since(start); d > 100*time.Millisecond {
 		t.Errorf("Close took %v", d)
 	}
-	if _, err := r.publishVideo(&fakePublisher{r: r}, clk, "cam", nil); err == nil {
+	if _, err := r.publishVideo(&fakePublisher{r: r}, clk, "cam", media.H264, nil); err == nil {
 		t.Fatal("publish after Close succeeded")
 	}
 }

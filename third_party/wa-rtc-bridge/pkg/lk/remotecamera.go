@@ -21,8 +21,8 @@ import (
 
 // cameraQuality is the layer a subscribed camera is received at (D23, your answer to
 // question 5): 640×360 at ≤ 20 fps from a webcam of ≥ 960 px, the whole capture from a
-// smaller one. A quality, not dimensions: a dimension hint, once sent, overrides the
-// quality for the publication's life ([lk] §2.1).
+// smaller one; SetCameraLow lowers it to LOW. A quality, not dimensions: a dimension hint,
+// once sent, overrides the quality for the publication's life ([lk] §2.1).
 const cameraQuality = livekit.VideoQuality_MEDIUM
 
 // CameraEventKind is what happened to a remote camera publication.
@@ -55,34 +55,7 @@ type Layer struct{ Width, Height, Bitrate int }
 
 // CameraStats are the subscribed cameras' receive counters since the previous Take,
 // over all their readers.
-type CameraStats struct {
-	Frames, KeyFrames int // handed on
-	// Dropped frames were not handed on: broken by a hole given up, cut off at a layer
-	// switch, paused, while waiting for a key frame, or smaller than 16×16 (the SFU's
-	// blanks).
-	Dropped     int
-	Lost        int // holes given up
-	Filled      int // packets that filled a hole in time (the SFU's retransmissions)
-	Dup         int // duplicate packets
-	SizeChanges int // key frames whose size differs from the one before
-	PLIs        int
-	W, H        int // the newest key frame's size; 0 if none came
-}
-
-// Add sums b into s; W, H become b's if it has a size.
-func (s *CameraStats) Add(b CameraStats) {
-	s.Frames += b.Frames
-	s.KeyFrames += b.KeyFrames
-	s.Dropped += b.Dropped
-	s.Lost += b.Lost
-	s.Filled += b.Filled
-	s.Dup += b.Dup
-	s.SizeChanges += b.SizeChanges
-	s.PLIs += b.PLIs
-	if b.W > 0 {
-		s.W, s.H = b.W, b.H
-	}
-}
+type CameraStats = media.VP8RxStats
 
 // remoteCamera is a remote camera publication the room reported.
 type remoteCamera struct {
@@ -93,13 +66,16 @@ type remoteCamera struct {
 	subscribed   bool      // SubscribeCamera ran: kept subscribed, paused or not
 	subscribedAt time.Time // the last subscribe, for the first key frame's delay
 
+	lowMu sync.Mutex // held while the quality is sent, so the last one sent is low's
+	low   bool       // SetCameraLow: LOW, not cameraQuality
+
 	outMu   sync.Mutex
-	out     func(media.VP8Frame) // where its frames go; nil while paused
-	wantKey atomic.Bool          // CameraKeyframe: a PLI with the reader's next packet
+	out     func(media.VideoFrame) // where its frames go; nil while paused
+	wantKey atomic.Bool            // CameraKeyframe: a PLI with the reader's next packet
 }
 
 // setOut points the camera's frames at out (nil: drop them).
-func (c *remoteCamera) setOut(out func(media.VP8Frame)) {
+func (c *remoteCamera) setOut(out func(media.VideoFrame)) {
 	c.outMu.Lock()
 	defer c.outMu.Unlock()
 	c.out = out
@@ -114,7 +90,7 @@ func (c *remoteCamera) paused() bool {
 
 // deliver hands f to out and reports whether it did (not while paused). One frame at a
 // time: a new reader (D35) can start while the old one still releases its last packets.
-func (c *remoteCamera) deliver(f media.VP8Frame) bool {
+func (c *remoteCamera) deliver(f media.VideoFrame) bool {
 	c.outMu.Lock()
 	defer c.outMu.Unlock()
 	if c.out == nil {
@@ -124,7 +100,15 @@ func (c *remoteCamera) deliver(f media.VP8Frame) bool {
 	return true
 }
 
-// SubscribeCamera receives the camera sid at cameraQuality from now on and hands its
+// sendQuality sends the camera's layer; c.lowMu must be held.
+func (c *remoteCamera) sendQuality(pub remotePublication) error {
+	if c.low {
+		return pub.SetVideoQuality(livekit.VideoQuality_LOW)
+	}
+	return pub.SetVideoQuality(cameraQuality)
+}
+
+// SubscribeCamera receives the camera sid at cameraQuality (or LOW, SetCameraLow) from now on and hands its
 // frames to out on the track's reader goroutine, one at a time; out must neither block
 // nor call the Room, but for CameraKeyframe (the VP8 stage's needKey). It sends the quality before the subscribe (the SFU keeps settings
 // for the subscription it is about to make, so the first key frame is already that
@@ -133,7 +117,7 @@ func (c *remoteCamera) deliver(f media.VP8Frame) bool {
 // reports the camera unpublished and published again (cameraPublished). Unknown or
 // gone cameras are ignored: their CameraUnpublished event comes or came. Not on an SDK
 // callback goroutine.
-func (r *Room) SubscribeCamera(sid string, out func(media.VP8Frame)) {
+func (r *Room) SubscribeCamera(sid string, out func(media.VideoFrame)) {
 	r.mu.Lock()
 	c := r.cams[sid]
 	if c == nil || r.closed {
@@ -149,6 +133,33 @@ func (r *Room) SubscribeCamera(sid string, out func(media.VP8Frame)) {
 	}
 	if err := r.assert(pub); err != nil {
 		r.o.Log.Warn().Err(err).Str("track_sid", sid).Msg("subscribe to camera track failed")
+	}
+}
+
+// SetCameraLow receives the camera sid at LOW, or at cameraQuality again, until the camera
+// is gone; before SubscribeCamera, from its first frame on. The SFU sends the old layer
+// until the new one's key frame, which it asks for itself. Not on an SDK callback
+// goroutine.
+func (r *Room) SetCameraLow(sid string, low bool) {
+	r.mu.Lock()
+	c := r.cams[sid]
+	if c == nil || r.closed {
+		r.mu.Unlock()
+		return
+	}
+	pub, subscribed := c.pub, c.subscribed
+	r.mu.Unlock()
+	c.lowMu.Lock()
+	defer c.lowMu.Unlock()
+	if c.low == low {
+		return
+	}
+	c.low = low
+	if !subscribed {
+		return // SubscribeCamera sends it
+	}
+	if err := c.sendQuality(pub); err != nil {
+		r.o.Log.Warn().Err(err).Str("track_sid", sid).Msg("camera layer not set")
 	}
 }
 
@@ -282,6 +293,14 @@ func (r *Room) cameraReader(rt RemoteTrack, t cameraTrack, w rtcpWriter, log zer
 		return nil
 	}
 	return newCameraReader(rt, t, newAssembler(c, since, pliOn(w, uint32(t.SSRC())), log))
+}
+
+// newAssembler is a camera reader's assembler: whole frames to cam, PLIs through pli.
+func newAssembler(cam *remoteCamera, since time.Time, pli func() error, log zerolog.Logger) *media.VP8Assembler {
+	a := media.NewVP8Assembler()
+	a.Deliver, a.Paused, a.WantKey = cam.deliver, cam.paused, &cam.wantKey
+	a.PLI, a.Since, a.Log, a.Name = pli, since, log, "remote camera"
+	return a
 }
 
 // rtcpWriter is the part of a receiver's transport a PLI needs.

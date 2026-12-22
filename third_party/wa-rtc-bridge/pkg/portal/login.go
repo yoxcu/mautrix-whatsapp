@@ -61,7 +61,7 @@ func (h *Hub) Attach(key any, lk LoginKey, cli *whatsmeow.Client) error {
 	l := h.attach(key, lk, waSession{s})
 	s.OnIncomingCall(func(call *meowcaller.Call, at time.Time) {
 		h.offer(l, offer{callID: call.ID(), peer: call.Peer(), video: call.IsVideo(), at: at,
-			newLeg: func(log zerolog.Logger) bridge.InboundLeg { return wa.NewLeg(call, wa.DefaultRing, log) }})
+			newLeg: func(log zerolog.Logger) bridge.InboundLeg { return s.NewLeg(call, wa.DefaultRing, log) }})
 	})
 	log.Info().Msg("meowcaller attached")
 	return nil

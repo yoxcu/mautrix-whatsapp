@@ -321,8 +321,8 @@ func takeTracks(readers []*reader) (tracks []TrackStats, cams CameraStats) {
 		case *media.OpusStream:
 			tracks = append(tracks, TrackStats{RemoteTrack: rd.rt, StreamStats: s.Take(),
 				Reorder: rd.reorder.Take(), Ended: rd.ended})
-		case *assembler:
-			st, ro := s.take(), rd.reorder.Take()
+		case *media.VP8Assembler:
+			st, ro := s.Take(), rd.reorder.Take()
 			st.Filled, st.Dup = ro.Filled, ro.Dup
 			cams.Add(st)
 		}

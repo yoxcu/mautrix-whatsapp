@@ -258,7 +258,7 @@ func (h *Hub) runOutbound(l *login, room Room, c *activeCall, p *pending, target
 // IsGroupCall's domain): r.group() decides it first.
 func (r Room) watchdog(targets []types.JID) (silenceWarn, noMedia time.Duration) {
 	if r.group() && wa.IsGroupCall(targets) {
-		return bridge.GroupSilenceWarn, bridge.GroupNoMediaTimeout
+		return wa.GroupSilenceWarn, wa.GroupNoMediaTimeout
 	}
 	return 0, 0
 }

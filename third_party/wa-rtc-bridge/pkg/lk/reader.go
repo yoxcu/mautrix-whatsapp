@@ -21,12 +21,6 @@ const (
 	audioLatency = 60 * time.Millisecond
 	// audioWindow is the audio Reorder's window: 1.28 s of 20 ms packets.
 	audioWindow = 64
-	// cameraLatency is a camera packet's wait behind a hole: lksdk NACKs video, and the
-	// SFU's retransmissions repaired every hole in 50-150 ms (m7-plan D36).
-	cameraLatency = 300 * time.Millisecond
-	// cameraWindow holds 300 ms of a 2 Mbit/s camera and several key frames, so a
-	// key frame's burst gives up no hole before its repair (D36).
-	cameraWindow = 512
 )
 
 // packetSource is the part of *webrtc.TrackRemote the reader uses, so tests can feed
@@ -37,7 +31,7 @@ type packetSource interface {
 }
 
 // stream takes a track's packets in sequence order: an OpusStream for audio, an
-// assembler for a camera.
+// VP8Assembler for a camera.
 type stream interface{ Write(o media.Ordered) }
 
 // reader is one subscribed track's receive path: RTP → Reorder → stream. A nil stream
@@ -70,10 +64,10 @@ func newReader(rt RemoteTrack, src packetSource, sink media.Sink) (*reader, erro
 
 // newCameraReader is a camera track's reader into a. The assembler reads the reader's
 // clock and asks its Reorder whether a hole is still waiting for its repair.
-func newCameraReader(rt RemoteTrack, src packetSource, a *assembler) *reader {
-	rd := &reader{rt: rt, src: src, now: time.Now, reorder: media.NewReorder(cameraLatency, cameraWindow), stream: a}
-	a.now = func() time.Time { return rd.now() }
-	a.repairing = func() bool { _, held := rd.reorder.Deadline(); return held }
+func newCameraReader(rt RemoteTrack, src packetSource, a *media.VP8Assembler) *reader {
+	rd := &reader{rt: rt, src: src, now: time.Now, reorder: media.NewReorder(media.VP8Latency, media.VP8Window), stream: a}
+	a.Now = func() time.Time { return rd.now() }
+	a.Repairing = func() bool { _, held := rd.reorder.Deadline(); return held }
 	return rd
 }
 

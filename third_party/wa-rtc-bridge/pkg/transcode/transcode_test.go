@@ -20,6 +20,7 @@ import (
 
 	"wa-rtc-bridge/pkg/internal/fakeffmpeg"
 	"wa-rtc-bridge/pkg/media"
+	"wa-rtc-bridge/pkg/media/vp8test"
 )
 
 // The offline tests run pkg/internal/fakeffmpeg as ffmpeg: it reads the IVF frames and
@@ -134,14 +135,9 @@ func (h *harness) counts() (asks, fails int) {
 	return h.asks, h.fails
 }
 
-// vp8 is a VP8-like frame carrying seq in ASCII: its frame tag's bit 0 is clear for a key
-// frame, as in VP8 (the fake's source rule reads it).
-func vp8(key bool, seq int) []byte {
-	tag := byte(1)
-	if key {
-		tag = 0
-	}
-	return append([]byte{tag}, fmt.Sprintf("#%06d", seq)...)
+// vp8 is a VP8 frame carrying seq in ASCII: a key frame of w×h, or a P frame (w = 0).
+func vp8(w, h, seq int) media.VideoFrame {
+	return media.VideoFrame{Codec: media.VP8, AU: append(vp8test.Frame(w > 0, w, h, 10, 0), fmt.Sprintf("#%06d", seq)...)}
 }
 
 // send writes the next frame, 50 ms (20 fps) of the clock and 4500 RTP ticks after the
@@ -150,8 +146,9 @@ func vp8(key bool, seq int) []byte {
 func (h *harness) send(w, ht int) int {
 	h.seq++
 	h.clk.add(50 * time.Millisecond)
-	h.Write(media.VP8Frame{Data: vp8(w > 0, h.seq), RTPTime: uint32(4500 * h.seq), At: time.Unix(0, int64(h.seq)), Key: w > 0,
-		W: w, H: ht})
+	f := vp8(w, ht, h.seq)
+	f.RTPTime, f.At = uint32(4500*h.seq), time.Unix(0, int64(h.seq))
+	h.Write(f)
 	time.Sleep(time.Millisecond)
 	return h.seq
 }
@@ -343,14 +340,15 @@ func TestLetterbox(t *testing.T) {
 	}
 }
 
-// A key frame without a size (pkg/lk sizes every one, and drops those under 16x16) has
-// no box to fit and is ignored: no start, no restart, no request; the stream goes on
-// around it.
+// A key frame whose header gives no size (pkg/lk drops those under 16x16) has no box to
+// fit and is ignored: no start, no restart, no request; the stream goes on around it.
 func TestNoSize(t *testing.T) {
 	h := newHarness(t, "echo", parity)
-	h.Write(media.VP8Frame{Data: vp8(true, 99), Key: true})
+	f := vp8(640, 360, 99)
+	clear(f.AU[6:10])
+	h.Write(f)
 	k := h.key()
-	h.Write(media.VP8Frame{Data: vp8(true, 98), Key: true, W: 640})
+	h.Write(vp8(640, 0, 98))
 	p := h.p()
 	h.waitOut(t, 2)
 	time.Sleep(20 * time.Millisecond)
@@ -391,12 +389,13 @@ func TestWaitForKey(t *testing.T) {
 // deadline then counts as the failure: the Error once, failed once, and nothing after.
 func TestQueueFullThenFailure(t *testing.T) {
 	h := newHarness(t, "deaf", parity)
-	big := func(key bool) media.VP8Frame { // 32 KB frames fill the 64 KB pipe at once
+	big := func(key bool) media.VideoFrame { // 32 KB frames fill the 64 KB pipe at once
 		h.seq++
-		f := media.VP8Frame{Data: append(vp8(key, h.seq), bytes.Repeat([]byte{'z'}, 32<<10)...), Key: key}
+		f := vp8(0, 0, h.seq)
 		if key {
-			f.W, f.H = 640, 360
+			f = vp8(640, 360, h.seq)
 		}
+		f.AU = append(f.AU, bytes.Repeat([]byte{'z'}, 32<<10)...)
 		return f
 	}
 	start := time.Now()

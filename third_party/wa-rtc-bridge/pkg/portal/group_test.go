@@ -113,8 +113,8 @@ func TestRoomGroup(t *testing.T) {
 	}{
 		{dm, nil, 0, 0},
 		{g, membersG[:1], 0, 0},
-		{g, membersG[:2], bridge.GroupSilenceWarn, bridge.GroupNoMediaTimeout},
-		{g, membersG, bridge.GroupSilenceWarn, bridge.GroupNoMediaTimeout},
+		{g, membersG[:2], wa.GroupSilenceWarn, wa.GroupNoMediaTimeout},
+		{g, membersG, wa.GroupSilenceWarn, wa.GroupNoMediaTimeout},
 	} {
 		if warn, noMedia := tc.room.watchdog(tc.targets); warn != tc.warn || noMedia != tc.noMedia {
 			t.Errorf("watchdog(group %v, %d members) = %v, %v", tc.room.group(), len(tc.targets), warn, noMedia)

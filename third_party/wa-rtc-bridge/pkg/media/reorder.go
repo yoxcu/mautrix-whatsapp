@@ -38,9 +38,9 @@ const (
 	// a longer one is a restarted sequence and resyncs without counting loss, so a
 	// stream that must not run on across it checks its own continuity.
 	maxLossRun = 3000
-	// staleResync is how many consecutive packets far behind the window it takes to
+	// StaleResync is how many consecutive packets far behind the window it takes to
 	// accept them as a restarted sequence; one stray old packet must not resync.
-	staleResync = 3
+	StaleResync = 3
 )
 
 type reorderSlot struct {
@@ -55,8 +55,8 @@ type reorderSlot struct {
 // loss only cumulatively. In-order packets pass straight through; a packet behind a
 // hole waits until it has been held for latency, then the hole is declared lost.
 // It is deterministic (the caller passes now and calls Expire by Deadline), so it
-// needs no goroutine or timer. Push, Expire and Deadline belong to the track reader;
-// Take may run on another goroutine.
+// needs no goroutine or timer. Only Take may run on another goroutine than the track
+// reader's.
 type Reorder struct {
 	mu      sync.Mutex
 	latency time.Duration
@@ -105,7 +105,7 @@ func (r *Reorder) Push(p RTPPacket, now time.Time) []Ordered {
 			r.acc.Late++
 		}
 	case d < 0:
-		if r.stale++; r.stale < staleResync {
+		if r.stale++; r.stale < StaleResync {
 			r.acc.Late++
 			break
 		}
@@ -154,6 +154,32 @@ func (r *Reorder) Expire(now time.Time) []Ordered {
 			break
 		}
 		r.release(r.next+uint16(last), now)
+		r.drain(now)
+	}
+	return r.out
+}
+
+// FirstHeld returns the first held packet in sequence order that has a payload, still the
+// Reorder's; false if there is none.
+func (r *Reorder) FirstHeld() (RTPPacket, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for d := 1; r.held > 0 && d < len(r.slots); d++ {
+		if s := r.slot(r.next + uint16(d)); s.held && len(s.p.Payload) > 0 {
+			return s.p, true
+		}
+	}
+	return RTPPacket{}, false
+}
+
+// Release gives up every hole before seq, a held packet's (FirstHeld), without waiting:
+// the caller knows that nothing is missing there. It returns what Expire would.
+func (r *Reorder) Release(seq uint16, now time.Time) []Ordered {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.out = r.out[:0]
+	if s := r.slot(seq); s.held && s.p.Seq == seq {
+		r.release(seq, now)
 		r.drain(now)
 	}
 	return r.out

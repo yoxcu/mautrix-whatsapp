@@ -46,3 +46,66 @@ func Mask(s string) string {
 	}
 	return b.String()
 }
+
+// shortLen is how much of a UUID ShortID keeps: 8 hex digits, 32 bits, unique enough
+// among the handful of accounts and devices a call log names.
+const shortLen = 8
+
+// ShortID is what a log line shows of a Signal account ID (an ACI or PNI UUID, with or
+// without signalmeow's "PNI:" prefix): its first 8 hex digits, lower case, with the
+// prefix kept. Anything that is not a UUID is returned unchanged.
+func ShortID(id string) string {
+	prefix, u := "", id
+	if i := strings.IndexByte(id, ':'); i >= 0 {
+		prefix, u = id[:i+1], id[i+1:]
+	}
+	if !isUUID(u) {
+		return id
+	}
+	return prefix + strings.ToLower(u[:shortLen])
+}
+
+// MaskIDs is Mask for a log line written by code we do not control (signalmeow logs
+// the account's own ACI): every UUID in s is shortened as ShortID does, then the digit
+// runs of a phone number are masked. A short ID made only of digits is masked too
+// ("pn-…"), which loses nothing but its readability.
+func MaskIDs(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if i+uuidLen <= len(s) && isUUID(s[i:i+uuidLen]) && (i == 0 || !isHex(s[i-1])) &&
+			(i+uuidLen == len(s) || !isHex(s[i+uuidLen])) {
+			b.WriteString(strings.ToLower(s[i : i+shortLen]))
+			i += uuidLen
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return Mask(b.String())
+}
+
+// uuidLen is a UUID's text form: 8-4-4-4-12 hex digits.
+const uuidLen = 36
+
+func isUUID(s string) bool {
+	if len(s) != uuidLen {
+		return false
+	}
+	for i := range len(s) {
+		switch i {
+		case 8, 13, 18, 23:
+			if s[i] != '-' {
+				return false
+			}
+		default:
+			if !isHex(s[i]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isHex(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}

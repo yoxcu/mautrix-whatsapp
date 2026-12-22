@@ -2,7 +2,6 @@ package transcode
 
 import (
 	"bytes"
-	"encoding/binary"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -40,32 +39,34 @@ func realFFmpeg(t *testing.T) {
 	}
 }
 
-// readClip reads a VP8 IVF file as the stage's frames, each key frame with its size
-// (the 14-bit fields after the start code 9d 01 2a, as pkg/lk parses them).
-func readClip(t *testing.T, path string) []media.VP8Frame {
+// readClip reads a VP8 IVF file as the stage's frames.
+func readClip(t *testing.T, path string) []media.VideoFrame {
 	t.Helper()
 	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var frames []media.VP8Frame
-	for o := int(binary.LittleEndian.Uint16(b[6:])); o+12 <= len(b); {
-		n := int(binary.LittleEndian.Uint32(b[o:]))
-		f := media.VP8Frame{Data: b[o+12 : o+12+n]}
-		if d := f.Data; len(d) >= 10 && d[0]&1 == 0 && bytes.Equal(d[3:6], []byte{0x9d, 0x01, 0x2a}) {
-			f.Key = true
-			f.W, f.H = int(binary.LittleEndian.Uint16(d[6:])&0x3fff), int(binary.LittleEndian.Uint16(d[8:])&0x3fff)
-		}
-		frames = append(frames, f)
-		o += 12 + n
+	clip, err := media.ParseIVF(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frames []media.VideoFrame
+	for _, f := range clip.Frames {
+		frames = append(frames, media.VideoFrame{Codec: media.VP8, AU: f.Data})
 	}
 	return frames
 }
 
-func ecClip(t *testing.T) []media.VP8Frame {
+// width is a key frame's width, 0 for another frame.
+func width(f media.VideoFrame) int {
+	w, _, _ := f.Size()
+	return w
+}
+
+func ecClip(t *testing.T) []media.VideoFrame {
 	t.Helper()
 	frames := readClip(t, "../media/testdata/ec-vp8-640x360.ivf")
-	if len(frames) != 300 || !frames[0].Key || frames[0].W != 320 || !frames[150].Key || frames[150].W != 640 {
+	if len(frames) != 300 || width(frames[0]) != 320 || width(frames[150]) != 640 {
 		t.Fatalf("the clip: %d frames", len(frames))
 	}
 	return frames
@@ -96,7 +97,7 @@ func (r result) idrs() []int {
 // (faster than Element's 50 ms, slower than one frame through ffmpeg) with 50 ms of the
 // stage's clock, RequestIDR just before each frame in requests, and waits for want
 // outputs.
-func transcodeClip(t *testing.T, k knobs, frames []media.VP8Frame, requests []int, want int) result {
+func transcodeClip(t *testing.T, k knobs, frames []media.VideoFrame, requests []int, want int) result {
 	t.Helper()
 	var mu sync.Mutex
 	r := result{lat: map[int]time.Duration{}}
@@ -286,7 +287,7 @@ func TestRealDecimate(t *testing.T) {
 
 // vp8Clip encodes n frames of a w×h test pattern at 20 fps as VP8 (one key frame) with
 // libvpx, or skips the test without it.
-func vp8Clip(t *testing.T, w, h, n int) []media.VP8Frame {
+func vp8Clip(t *testing.T, w, h, n int) []media.VideoFrame {
 	t.Helper()
 	if out, _ := exec.Command("ffmpeg", "-hide_banner", "-encoders").Output(); !bytes.Contains(out, []byte(" libvpx ")) {
 		t.Skip("ffmpeg without libvpx")
@@ -299,7 +300,7 @@ func vp8Clip(t *testing.T, w, h, n int) []media.VP8Frame {
 		t.Fatalf("ffmpeg: %v: %s", err, out)
 	}
 	frames := readClip(t, path)
-	if len(frames) != n || !frames[0].Key || frames[0].W != w {
+	if len(frames) != n || width(frames[0]) != w {
 		t.Fatalf("the %s clip: %d frames", size, len(frames))
 	}
 	return frames

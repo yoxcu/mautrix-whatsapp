@@ -60,11 +60,16 @@ func (s sdkRemote) connected() bool { return s.ConnectionState() == lksdk.Connec
 func (r *Room) assert(pub remotePublication) error {
 	if pub.Kind() == lksdk.TrackKindVideo {
 		r.mu.Lock()
-		if c := r.cams[pub.SID()]; c != nil {
-			c.subscribedAt = time.Now()
+		c := r.cams[pub.SID()]
+		if c == nil {
+			c = &remoteCamera{} // gone meanwhile
 		}
+		c.subscribedAt = time.Now()
 		r.mu.Unlock()
-		if err := pub.SetVideoQuality(cameraQuality); err != nil {
+		c.lowMu.Lock()
+		err := c.sendQuality(pub)
+		c.lowMu.Unlock()
+		if err != nil {
 			return err
 		}
 	}

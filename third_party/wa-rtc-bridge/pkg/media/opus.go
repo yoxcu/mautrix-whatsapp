@@ -3,6 +3,7 @@ package media
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	opus "gopkg.in/hraban/opus.v2"
 )
@@ -17,16 +18,31 @@ const concealStep = SampleRate / 400
 // MaxOpusBytes is the largest Opus frame (RFC 6716 §3.2.1), the output size Encode needs.
 const MaxOpusBytes = 1275
 
-// OpusEncoder encodes our 20 ms frames for the outbound leg. It wraps C state: one per
-// stream, not goroutine-safe.
+// OpusEncoder encodes our frames (20 ms unless built by NewOpusEncoderFrame) for the
+// outbound leg. It wraps C state: one per stream, not goroutine-safe.
 type OpusEncoder struct {
-	enc *opus.Encoder
+	enc   *opus.Encoder
+	frame int // samples per Encode
 }
 
-// NewOpusEncoder returns a 16 kHz mono VoIP encoder at bitrate b/s with in-band FEC.
-// FEC needs a non-zero expected loss, or libopus emits no LBRR at all. DTX stays off,
-// matching the published track's DisableDTX: we send a paced frame every 20 ms anyway.
+// NewOpusEncoder returns a 16 kHz mono VoIP encoder of 20 ms frames at bitrate b/s with
+// in-band FEC. FEC needs a non-zero expected loss, or libopus emits no LBRR at all. DTX
+// stays off, matching the published track's DisableDTX: we send a paced frame every
+// 20 ms anyway.
 func NewOpusEncoder(bitrate int) (*OpusEncoder, error) {
+	return NewOpusEncoderFrame(bitrate, 20*time.Millisecond)
+}
+
+// NewOpusEncoderFrame is NewOpusEncoder for frames of another Opus frame duration (2.5,
+// 5, 10, 20, 40 or 60 ms): a Signal call sends 60 ms packets. hraban has no CBR setter,
+// so the encoder is libopus' default VBR.
+func NewOpusEncoderFrame(bitrate int, frame time.Duration) (*OpusEncoder, error) {
+	switch frame {
+	case 2500 * time.Microsecond, 5 * time.Millisecond, 10 * time.Millisecond,
+		20 * time.Millisecond, 40 * time.Millisecond, 60 * time.Millisecond:
+	default:
+		return nil, fmt.Errorf("opus encoder: frame of %v is not an Opus frame duration", frame)
+	}
 	enc, err := opus.NewEncoder(SampleRate, 1, opus.AppVoIP)
 	if err != nil {
 		return nil, fmt.Errorf("opus encoder: %w", err)
@@ -39,14 +55,17 @@ func NewOpusEncoder(bitrate int) (*OpusEncoder, error) {
 	); err != nil {
 		return nil, fmt.Errorf("opus encoder: %w", err)
 	}
-	return &OpusEncoder{enc: enc}, nil
+	return &OpusEncoder{enc: enc, frame: Samples(frame)}, nil
 }
 
-// Encode encodes one frame of FrameSamples samples into out, which should hold at
+// FrameSamples is the frame length Encode takes.
+func (e *OpusEncoder) FrameSamples() int { return e.frame }
+
+// Encode encodes one frame of e.FrameSamples() samples into out, which should hold at
 // least MaxOpusBytes, and returns the packet length.
 func (e *OpusEncoder) Encode(frame []float32, out []byte) (int, error) {
-	if len(frame) != FrameSamples {
-		return 0, fmt.Errorf("opus encode: frame of %d samples, want %d", len(frame), FrameSamples)
+	if len(frame) != e.frame {
+		return 0, fmt.Errorf("opus encode: frame of %d samples, want %d", len(frame), e.frame)
 	}
 	return e.enc.EncodeFloat32(frame, out)
 }

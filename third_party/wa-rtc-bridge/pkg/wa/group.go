@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/purpshell/meowcaller"
 	"github.com/rs/zerolog"
@@ -24,6 +25,15 @@ type dialer interface {
 	GroupCallWithOptions(ctx context.Context, targets []string, opts meowcaller.GroupCallOptions) (*meowcaller.Call, error)
 	GroupCallTargets(ctx context.Context, groupID string) ([]types.JID, error)
 }
+
+// GroupSilenceWarn and GroupNoMediaTimeout are a group call's bridge.CallOptions
+// SilenceWarn and NoMediaTimeout (m8-plan D58; a 1:1 call keeps the defaults):
+// meowcaller's mixer writes nothing while every member is muted, and its relay has gaps
+// of 12-53 s; 120 s still ends a dead relay.
+const (
+	GroupSilenceWarn    = 60 * time.Second
+	GroupNoMediaTimeout = 120 * time.Second
+)
 
 // GroupCallTargets is the members a call to group (a @g.us JID) rings, by meowcaller's
 // rule (m8-plan D51): every member but our account, each by its LID when the roster has

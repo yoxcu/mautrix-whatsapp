@@ -30,6 +30,7 @@ type fakeWA struct {
 	accepted  chan struct{} // close to accept an outgoing call
 	answerErr error
 	onAnswer  func() // runs inside Answer, if set
+	onReject  func() // runs inside Reject, before its end, if set
 	rejectErr error
 	rxIn      int          // samples per Stats call
 	out       media.Source // AudioOut, the same every call
@@ -97,6 +98,9 @@ func (w *fakeWA) Answer() error {
 }
 func (w *fakeWA) Reject() error {
 	w.record("reject")
+	if w.onReject != nil {
+		w.onReject()
+	}
 	w.end("rejected")
 	return w.rejectErr
 }
@@ -165,6 +169,7 @@ type fakeCall struct {
 	ringErr    error
 	connectErr error
 	connect    func(ctx context.Context) // runs inside ConnectMedia, if set
+	codec      media.VideoCodec          // ConnectMedia's
 	noMembers  bool                      // Ring finds nobody to ring
 	service    []id.UserID               // not For
 	callers    func(id.UserID) bool      // For's callers (Matrix.WithCallers); nil = every human
@@ -220,7 +225,10 @@ func (c *fakeCall) Self() id.UserID { return self }
 func (c *fakeCall) For(user id.UserID) bool {
 	return user != self && !slices.Contains(c.service, user) && (c.callers == nil || c.callers(user))
 }
-func (c *fakeCall) ConnectMedia(ctx context.Context) error {
+func (c *fakeCall) ConnectMedia(ctx context.Context, codec media.VideoCodec) error {
+	c.mu.Lock()
+	c.codec = codec
+	c.mu.Unlock()
 	c.step("connect")
 	if c.connect != nil {
 		c.connect(ctx)
@@ -628,6 +636,20 @@ func TestDecline(t *testing.T) {
 	}
 }
 
+// A decline in Element while your phone's answer ended the leg (wa.Leg's Reject then
+// sends nothing and returns with the earlier end's reason): not our decline.
+func TestDeclineAnsweredElsewhere(t *testing.T) {
+	r := newRun()
+	r.wa.onReject = func() { r.wa.end(AnsweredElsewhere) }
+	r.start(options())
+	r.rang(t)
+	r.events <- decline(alice, notif)
+	o := r.wait(t)
+
+	check(t, o, CallerGone, "whatsapp: "+AnsweredElsewhere)
+	checkNotices(t, r, "WhatsApp call from Alice (+491) answered on another device")
+}
+
 func TestDeclineOtherNotificationIgnored(t *testing.T) {
 	o := options()
 	o.RingTimeout = 100 * time.Millisecond
@@ -694,6 +716,20 @@ func TestCallerGoneBeforeAnswer(t *testing.T) {
 	checkCalls(t, "wa", r.wa.calls(), "play", "play nil")
 	checkCalls(t, "matrix", r.call.hungUp(), o.Reason)
 	checkNotices(t, r, "Missed WhatsApp call from Alice (+491)")
+}
+
+// Your phone answered the call while it rang in Matrix (m5-plan R1): caller gone, the
+// ring and our membership end as for a caller who hung up, its own notice.
+func TestAnsweredElsewhere(t *testing.T) {
+	r := newRun().start(options())
+	r.rang(t)
+	r.wa.end(AnsweredElsewhere)
+	o := r.wait(t)
+
+	check(t, o, CallerGone, "whatsapp: "+AnsweredElsewhere)
+	checkCalls(t, "wa", r.wa.calls(), "play", "play nil")
+	checkCalls(t, "matrix", r.call.hungUp(), o.Reason)
+	checkNotices(t, r, "WhatsApp call from Alice (+491) answered on another device")
 }
 
 // A caller who hung up before we joined: no Matrix call at all.
@@ -812,7 +848,7 @@ func TestWatchdogQuietWithAudio(t *testing.T) {
 		t.Fatalf("OnStats called %d times", len(r.stats))
 	}
 	last := r.stats[len(r.stats)-1]
-	if last.WARx.In != 320 || last.WATx.Out != 960 || last.Matrix.Membership.Restarts != 1 {
+	if last.FarRx.In != 320 || last.FarTx.Out != 960 || last.Matrix.Membership.Restarts != 1 {
 		t.Errorf("stats = %+v", last)
 	}
 }

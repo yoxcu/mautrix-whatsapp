@@ -375,7 +375,8 @@ func TestNoticeFailureLogsKind(t *testing.T) {
 	}
 }
 
-// Each end notice has its kind.
+// Each end notice has its kind. Answered elsewhere is the leg's EndReason, whatever
+// the result says.
 func TestEndNoticeKinds(t *testing.T) {
 	in := &inbound{callState: &callState{o: options()}}
 	out := &outbound{callState: &callState{o: options()}}
@@ -383,22 +384,30 @@ func TestEndNoticeKinds(t *testing.T) {
 		dir      direction
 		st       *callState
 		res      Result
+		reason   string // the inbound leg's EndReason
 		answered bool
 		want     string
 	}{
-		{in, in.callState, Answered, true, "end_answered"},
-		{in, in.callState, Declined, false, "declined"},
-		{in, in.callState, Failed, false, "failed"},
-		{in, in.callState, Missed, false, "missed"},
-		{in, in.callState, CallerGone, false, "missed"},
-		{out, out.callState, Answered, true, "end_answered"},
-		{out, out.callState, Declined, false, "declined"},
-		{out, out.callState, Missed, false, "missed"},
-		{out, out.callState, Failed, false, "failed"},
-		{out, out.callState, CallerGone, false, "cancelled"},
-		{out, out.callState, Interrupted, false, "cancelled"},
+		{in, in.callState, Answered, "", true, "end_answered"},
+		{in, in.callState, Declined, "", false, "declined"},
+		{in, in.callState, Failed, "", false, "failed"},
+		{in, in.callState, Missed, "", false, "missed"},
+		{in, in.callState, CallerGone, "timeout", false, "missed"},
+		{in, in.callState, CallerGone, AnsweredElsewhere, false, "answered_elsewhere"},
+		{in, in.callState, Answered, AnsweredElsewhere, true, "answered_elsewhere"}, // before our accept went out
+		{out, out.callState, Answered, "", true, "end_answered"},
+		{out, out.callState, Declined, "", false, "declined"},
+		{out, out.callState, Missed, "", false, "missed"},
+		{out, out.callState, Failed, "", false, "failed"},
+		{out, out.callState, CallerGone, "", false, "cancelled"},
+		{out, out.callState, Interrupted, "", false, "cancelled"},
 	} {
-		c.st.out = Outcome{Result: c.res}
+		c.st.out = Outcome{Result: c.res, Reason: c.reason}
+		w := newFakeWA()
+		if c.reason != "" {
+			w.end(c.reason)
+		}
+		in.leg = w
 		if c.answered {
 			c.st.out.Answered, c.st.out.Ended = time.Now(), time.Now()
 		}

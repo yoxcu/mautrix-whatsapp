@@ -18,10 +18,11 @@ import (
 	"wa-rtc-bridge/pkg/ffpipe"
 	"wa-rtc-bridge/pkg/internal/fakeffmpeg"
 	"wa-rtc-bridge/pkg/media"
+	"wa-rtc-bridge/pkg/media/vp8test"
 )
 
 // The offline tests run pkg/internal/fakeffmpeg as ffmpeg (m6-plan §14.8): it answers
-// each access unit up to an AUD with an AVI chunk, unchanged.
+// each access unit up to an AUD, or each VP8 frame, with an AVI chunk, unchanged.
 func TestMain(m *testing.M) { fakeffmpeg.Main(m) }
 
 // fake is the stage's ffmpeg, the fake in its mode; starts are each start's filter.
@@ -108,9 +109,8 @@ func slice(idr bool, seq int) []byte {
 	return n
 }
 
-// keyFrame is an IDR with SPS (of sps) and PPS; bareKey one without them.
+// keyFrame is an IDR with SPS (of sps) and PPS.
 func keyFrame(sps []byte, seq int) []byte { return annexB(sps, pps, slice(true, seq)) }
-func bareKey(seq int) []byte              { return annexB(slice(true, seq)) }
 func pFrame(seq int) []byte               { return annexB(slice(false, seq)) }
 
 func seqOf(au []byte) int {
@@ -123,6 +123,27 @@ func seqOf(au []byte) int {
 		return -1
 	}
 	return n
+}
+
+// frame is the codec's frame seq: a key frame of w×h (in H.264 320x212 or 480x320, sps320
+// or sps480), or a P frame (w = 0).
+func frame(codec media.VideoCodec, w, h, seq int) []byte {
+	switch {
+	case codec == media.VP8:
+		return append(vp8test.Frame(w > 0, w, h, 10, 0), slice(false, seq)[1:]...)
+	case w == 0:
+		return pFrame(seq)
+	case w == 480:
+		return keyFrame(sps480, seq)
+	}
+	return keyFrame(sps320, seq)
+}
+
+// eachCodec runs f for each codec of a camera.
+func eachCodec(t *testing.T, f func(t *testing.T, codec media.VideoCodec)) {
+	for _, codec := range []media.VideoCodec{media.H264, media.VP8} {
+		t.Run(codec.String(), func(t *testing.T) { f(t, codec) })
+	}
 }
 
 // clock is the stage's now for keyframeRetry.
@@ -179,6 +200,7 @@ func (b *logBuf) String() string {
 // ffmpeg on PATH), a recording sink, a fake clock and a counter of keyframe requests.
 type harness struct {
 	*Stage
+	codec    media.VideoCodec // the frames'
 	ff       *fake
 	out      *sink
 	clk      *clock
@@ -188,9 +210,9 @@ type harness struct {
 	seq      int
 }
 
-func newHarness(t *testing.T, mode string) *harness {
+func newHarness(t *testing.T, mode string, codec media.VideoCodec) *harness {
 	t.Helper()
-	h := &harness{ff: &fake{fakeffmpeg.Fake{Mode: mode}}, out: &sink{}, clk: &clock{t: time.Unix(1000, 0)},
+	h := &harness{codec: codec, ff: &fake{fakeffmpeg.Fake{Mode: mode}}, out: &sink{}, clk: &clock{t: time.Unix(1000, 0)},
 		logs: &logBuf{}}
 	h.Stage = New(h.out, func() { h.mu.Lock(); h.requests++; h.mu.Unlock() }, zerolog.New(h.logs))
 	h.now = h.clk.now
@@ -210,19 +232,40 @@ func (h *harness) asked() int {
 // send writes the next frame, a key frame or a P frame, with orientation o, 1/15 s of
 // RTP time and of the fake clock after the previous one; it returns its sequence number.
 func (h *harness) send(key bool, o int) int {
-	return h.sendAU(func(seq int) []byte {
-		if key {
-			return keyFrame(sps320, seq)
-		}
-		return pFrame(seq)
-	}, o)
+	if key {
+		return h.sendKey(320, 212, o)
+	}
+	return h.sendKey(0, 0, o)
+}
+
+// sendKey is send for a key frame of w×ht (see frame).
+func (h *harness) sendKey(w, ht, o int) int {
+	return h.sendAU(func(seq int) []byte { return frame(h.codec, w, ht, seq) }, o)
 }
 
 func (h *harness) sendAU(au func(seq int) []byte, o int) int {
 	h.seq++
 	h.clk.add(time.Second / 15)
-	h.WriteVideo(media.VideoFrame{AU: au(h.seq), RTPTime: uint32(6000 * h.seq), At: time.Unix(0, int64(h.seq)), Orientation: o})
+	h.WriteVideo(media.VideoFrame{Codec: h.codec, AU: au(h.seq), RTPTime: uint32(6000 * h.seq), At: time.Unix(0, int64(h.seq)), Orientation: o})
 	return h.seq
+}
+
+// bareKey is the shortest key frame: an IDR without SPS and PPS; VP8's are always whole.
+func (h *harness) bareKey(seq int) []byte {
+	if h.codec == media.VP8 {
+		return frame(media.VP8, 320, 212, seq)
+	}
+	return annexB(slice(true, seq))
+}
+
+// isKey reports whether f is the key frame seq; in H.264 with exactly the NAL types nals,
+// and with WhatsApp's SPS if one is among them.
+func (h *harness) isKey(f media.VideoFrame, seq int, nals ...byte) bool {
+	if f.Codec != h.codec || !f.Key() || seqOf(f.AU) != seq {
+		return false
+	}
+	return h.codec == media.VP8 || slices.Equal(media.NALTypes(f.AU), nals) &&
+		(!slices.Contains(nals, 7) || bytes.Contains(f.AU, sps320))
 }
 
 // waitFor polls cond for up to 5 s.
@@ -243,14 +286,16 @@ func (h *harness) waitOut(t *testing.T, n int) {
 
 // 0 and -1 pass through as the same call M6a makes: the frame itself, before
 // WriteVideo returns; no process, no request.
-func TestPassThrough(t *testing.T) {
-	h := newHarness(t, "echo")
+func TestPassThrough(t *testing.T) { eachCodec(t, testPassThrough) }
+
+func testPassThrough(t *testing.T, codec media.VideoCodec) {
+	h := newHarness(t, "echo", codec)
 	for i, o := range []int{0, -1, 0, -1, 4} { // 4: no turn pkg/media defines
-		au := pFrame(i)
+		au := frame(codec, 0, 0, i)
 		if i == 0 {
-			au = keyFrame(sps320, i)
+			au = frame(codec, 320, 212, i)
 		}
-		f := media.VideoFrame{AU: au, RTPTime: uint32(i), At: time.Unix(int64(i), 0), Orientation: o}
+		f := media.VideoFrame{Codec: codec, AU: au, RTPTime: uint32(i), At: time.Unix(int64(i), 0), Orientation: o}
 		h.WriteVideo(f)
 		got := h.out.got()
 		if len(got) != i+1 || &got[i].AU[0] != &au[0] || got[i].RTPTime != f.RTPTime || got[i].Orientation != o {
@@ -263,26 +308,29 @@ func TestPassThrough(t *testing.T) {
 }
 
 // Orientation 1 from the first key frame: every frame comes out rotated (here: the
-// fake's echo), in order, with its input's times and orientation 0; odd sizes are read
-// right; one process with transpose=clock, logged.
-func TestRotate(t *testing.T) {
-	h := newHarness(t, "echo")
+// fake's echo), in order, with its input's times and codec and orientation 0; odd sizes
+// are read right; one process with transpose=clock, logged.
+func TestRotate(t *testing.T) { eachCodec(t, testRotate) }
+
+func testRotate(t *testing.T, codec media.VideoCodec) {
+	h := newHarness(t, "echo", codec)
 	var in []media.VideoFrame
 	for i := range 30 {
-		au := pFrame(i)
+		au := frame(codec, 0, 0, i)
 		if i%15 == 0 {
-			au = keyFrame(sps320, i)
+			au = frame(codec, 320, 212, i)
 		}
-		f := media.VideoFrame{AU: au, RTPTime: uint32(6000 * i), At: time.Unix(0, int64(i)), Orientation: 1}
+		f := media.VideoFrame{Codec: codec, AU: au, RTPTime: uint32(6000 * i), At: time.Unix(0, int64(i)), Orientation: 1}
 		in = append(in, f)
 		h.WriteVideo(f)
 		time.Sleep(time.Millisecond)
 	}
 	h.waitOut(t, 30)
 	for i, f := range h.out.got() {
-		if !bytes.Equal(f.AU, in[i].AU) || f.RTPTime != in[i].RTPTime || !f.At.Equal(in[i].At) || f.Orientation != 0 {
-			t.Fatalf("output %d: seq %d rtp %d at %v orientation %d; want the input's %d", i, seqOf(f.AU), f.RTPTime,
-				f.At, f.Orientation, i)
+		if !bytes.Equal(f.AU, in[i].AU) || f.RTPTime != in[i].RTPTime || !f.At.Equal(in[i].At) ||
+			f.Codec != codec || f.Key() != in[i].Key() || f.Orientation != 0 {
+			t.Fatalf("output %d: %s seq %d rtp %d at %v key %v orientation %d; want the input's %d", i, f.Codec,
+				seqOf(f.AU), f.RTPTime, f.At, f.Key(), f.Orientation, i)
 		}
 	}
 	if s := h.ff.starts(); !slices.Equal(s, []string{"transpose=clock"}) {
@@ -291,7 +339,8 @@ func TestRotate(t *testing.T) {
 	if st := h.Take(); st != (Stats{Frames: 30, Starts: 1}) {
 		t.Errorf("stats %+v", st)
 	}
-	if l := h.logs.lines("rotating video"); len(l) != 1 || l[0]["orientation"] != 1.0 || l[0]["filter"] != "transpose=clock" {
+	if l := h.logs.lines("rotating video"); len(l) != 1 || l[0]["orientation"] != 1.0 || l[0]["filter"] != "transpose=clock" ||
+		l[0]["input_size"] != "320x212" {
 		t.Errorf("rotating video lines %v", l)
 	}
 	if h.asked() != 0 {
@@ -301,8 +350,10 @@ func TestRotate(t *testing.T) {
 
 // A frame the decoder drops comes out as an empty chunk: one Dropped, nothing written
 // for it, and the later frames keep their own times.
-func TestDecoderDrop(t *testing.T) {
-	h := newHarness(t, "drop=3")
+func TestDecoderDrop(t *testing.T) { eachCodec(t, testDecoderDrop) }
+
+func testDecoderDrop(t *testing.T, codec media.VideoCodec) {
+	h := newHarness(t, "drop=3", codec)
 	for i := range 6 {
 		h.send(i == 0, 1)
 	}
@@ -327,8 +378,10 @@ func TestDecoderDrop(t *testing.T) {
 // A change of orientation switches only at a key frame and asks for exactly one; rotate
 // → pass at a key frame passes that IDR, given WhatsApp's sets when it lacks them, and a
 // bare IDR later in steady pass-through stays the camera's to repair.
-func TestSwitchAtKeyFrame(t *testing.T) {
-	h := newHarness(t, "echo")
+func TestSwitchAtKeyFrame(t *testing.T) { eachCodec(t, testSwitchAtKeyFrame) }
+
+func testSwitchAtKeyFrame(t *testing.T, codec media.VideoCodec) {
+	h := newHarness(t, "echo", codec)
 	h.send(true, 0)
 	h.send(false, 0)
 	p1 := h.send(false, 1) // wants a turn: still passed, one request
@@ -350,11 +403,10 @@ func TestSwitchAtKeyFrame(t *testing.T) {
 	if h.asked() != 2 {
 		t.Errorf("%d requests, want 2 (one per change)", h.asked())
 	}
-	back := h.sendAU(bareKey, 0)
+	back := h.sendAU(h.bareKey, 0)
 	got := h.out.got()
 	last := got[len(got)-1]
-	if seqOf(last.AU) != back || !slices.Equal(media.NALTypes(last.AU), []byte{7, 8, 5}) ||
-		!bytes.Contains(last.AU, sps320) {
+	if !h.isKey(last, back, 7, 8, 5) {
 		t.Errorf("the switch back: seq %d with NAL types %v, want %d with WhatsApp's SPS, PPS, IDR",
 			seqOf(last.AU), media.NALTypes(last.AU), back)
 	}
@@ -364,8 +416,8 @@ func TestSwitchAtKeyFrame(t *testing.T) {
 	if l := h.logs.lines("video passed through again"); len(l) != 1 || l[0]["orientation"] != 0.0 {
 		t.Errorf("passed through lines %v", l)
 	}
-	again := h.sendAU(bareKey, 0)
-	if got := h.out.got(); seqOf(got[len(got)-1].AU) != again || !slices.Equal(media.NALTypes(got[len(got)-1].AU), []byte{5}) {
+	again := h.sendAU(h.bareKey, 0)
+	if got := h.out.got(); !h.isKey(got[len(got)-1], again, 5) {
 		t.Errorf("a later bare IDR: NAL types %v, want the IDR alone", media.NALTypes(got[len(got)-1].AU))
 	}
 	// An orientation that flips back before a key frame needs no switch; the next
@@ -386,8 +438,10 @@ func TestSwitchAtKeyFrame(t *testing.T) {
 // newer one (the generation check and the write happen under the route's mutex). The
 // output's check alone, deterministically: an answer of the old process after a switch
 // is not written.
-func TestReplacedTailDropped(t *testing.T) {
-	h := newHarness(t, "echo")
+func TestReplacedTailDropped(t *testing.T) { eachCodec(t, testReplacedTailDropped) }
+
+func testReplacedTailDropped(t *testing.T, codec media.VideoCodec) {
+	h := newHarness(t, "echo", codec)
 	for round := range 30 {
 		o := 1 + 2*(round%2) // 1, 3, 1, …
 		h.send(true, o)
@@ -418,10 +472,12 @@ func TestReplacedTailDropped(t *testing.T) {
 	}
 }
 
-// A key frame whose SPS declares another size restarts the process at that key frame;
+// A key frame that declares another size restarts the process at that key frame;
 // one of the same size does not.
-func TestResizeRestarts(t *testing.T) {
-	h := newHarness(t, "echo")
+func TestResizeRestarts(t *testing.T) { eachCodec(t, testResizeRestarts) }
+
+func testResizeRestarts(t *testing.T, codec media.VideoCodec) {
+	h := newHarness(t, "echo", codec)
 	h.send(true, 1)
 	h.send(false, 1)
 	h.send(true, 1) // same size
@@ -429,12 +485,17 @@ func TestResizeRestarts(t *testing.T) {
 	if n := len(h.ff.starts()); n != 1 {
 		t.Fatalf("%d starts before the resize", n)
 	}
-	k := h.sendAU(func(seq int) []byte { return keyFrame(sps480, seq) }, 1)
+	k := h.sendKey(480, 320, 1)
 	h.send(false, 1)
 	h.waitOut(t, 5)
 	if s := h.ff.starts(); len(s) != 2 {
 		t.Errorf("starts %q, want 2", s)
 	}
+	h.Stage.mu.Lock()
+	if want := media.IVFHeader(480, 320, vp8Rate); codec == media.VP8 && (!bytes.Equal(h.spec.Header, want) || h.frames != 2) {
+		t.Errorf("the second process: header %x, %d frames; want %x and 2", h.spec.Header, h.frames, want)
+	}
+	h.Stage.mu.Unlock()
 	if got := h.out.seqs(); got[3] != k {
 		t.Errorf("frames %v", got)
 	}
@@ -450,10 +511,10 @@ func TestResizeRestarts(t *testing.T) {
 // without SPS/PPS) gets the input's sets and knows its size from them, so a later key
 // frame of another size still restarts it.
 func TestResizeAfterBareSwitch(t *testing.T) {
-	h := newHarness(t, "echo")
+	h := newHarness(t, "echo", media.H264)
 	h.send(true, 0) // passed through: the stage holds WhatsApp's 320x212 sets
 	h.send(false, 1)
-	k := h.sendAU(bareKey, 1) // the switch
+	k := h.sendAU(h.bareKey, 1) // the switch
 	h.send(false, 1)
 	h.waitOut(t, 4)
 	if au := h.out.got()[2].AU; seqOf(au) != k || !slices.Equal(media.NALTypes(au), []byte{7, 8, 5}) {
@@ -473,15 +534,17 @@ func TestResizeAfterBareSwitch(t *testing.T) {
 // the queue fills and WriteVideo drops without blocking; "need key" drops the P frames
 // and asks again at most every 500 ms; the write deadline then counts as the failure,
 // and the frames pass through from the next key frame.
-func TestQueueFullThenWriteDeadline(t *testing.T) {
-	h := newHarness(t, "deaf")
+func TestQueueFullThenWriteDeadline(t *testing.T) { eachCodec(t, testQueueFullThenWriteDeadline) }
+
+func testQueueFullThenWriteDeadline(t *testing.T, codec media.VideoCodec) {
+	h := newHarness(t, "deaf", codec)
 	big := func(key bool) func(seq int) []byte { // 32 KB frames fill the 64 KB pipe at once
 		return func(seq int) []byte {
-			n := append(slice(key, seq), bytes.Repeat([]byte{'z'}, 32<<10)...)
+			w := 0
 			if key {
-				return annexB(sps320, pps, n)
+				w = 320
 			}
-			return annexB(n)
+			return append(frame(codec, w, 212, seq), bytes.Repeat([]byte{'z'}, 32<<10)...)
 		}
 	}
 	start := time.Now()
@@ -532,15 +595,15 @@ func (h *harness) checkFailedPassThrough(t *testing.T) {
 	if len(h.out.got()) != n {
 		t.Error("a P frame passed before the key frame")
 	}
-	k := h.sendAU(bareKey, 1) // the answer to the failure's request, without SPS/PPS
+	k := h.sendAU(h.bareKey, 1) // the answer to the failure's request, without SPS/PPS
 	p := h.send(false, 1)
 	got := h.out.got()
 	if len(got) < 2 || seqOf(got[len(got)-2].AU) != k || seqOf(got[len(got)-1].AU) != p {
 		t.Fatalf("after the failure: frames %v, want %d and %d passed through", h.out.seqs(), k, p)
 	}
-	if key := got[len(got)-2].AU; !slices.Equal(media.NALTypes(key), []byte{7, 8, 5}) || !bytes.Contains(key, sps320) {
+	if key := got[len(got)-2]; !h.isKey(key, k, 7, 8, 5) {
 		t.Errorf("the first key frame after the failure has NAL types %v, want WhatsApp's SPS, PPS, IDR",
-			media.NALTypes(key))
+			media.NALTypes(key.AU))
 	}
 	starts := len(h.ff.starts())
 	h.send(true, 3)
@@ -557,8 +620,10 @@ func (h *harness) checkFailedPassThrough(t *testing.T) {
 
 // ffmpeg exiting by itself: the Error once, Failed, pass-through from the next key
 // frame, no restart.
-func TestExitFails(t *testing.T) {
-	h := newHarness(t, "exit=3")
+func TestExitFails(t *testing.T) { eachCodec(t, testExitFails) }
+
+func testExitFails(t *testing.T, codec media.VideoCodec) {
+	h := newHarness(t, "exit=3", codec)
 	for i := range 3 {
 		h.send(i == 0, 1)
 	}
@@ -576,7 +641,7 @@ func TestExitFails(t *testing.T) {
 // the same failure as any other, before any start.
 func TestMissingFFmpeg(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
-	h := newHarness(t, "")
+	h := newHarness(t, "", media.H264)
 	h.send(true, 1)
 	waitFor(t, "the failure", func() bool { return len(h.logs.lines(failedMsg)) > 0 })
 	if l := h.logs.lines(failedMsg)[0]; !strings.Contains(fmt.Sprint(l["error"]), "executable file not found") {
@@ -590,9 +655,11 @@ func TestMissingFFmpeg(t *testing.T) {
 
 // Close returns at once with ffmpeg stalled, leaves no goroutine and, after several
 // switches, no child process (no zombie); frames after it are dropped.
-func TestClose(t *testing.T) {
+func TestClose(t *testing.T) { eachCodec(t, testClose) }
+
+func testClose(t *testing.T, codec media.VideoCodec) {
 	before := runtime.NumGoroutine()
-	h := newHarness(t, "stall")
+	h := newHarness(t, "stall", codec)
 	for round := range 5 {
 		h.send(true, 1+round%3)
 		h.send(false, 1+round%3)
@@ -616,16 +683,18 @@ func TestClose(t *testing.T) {
 
 // Close also frees a worker blocked in a write to an ffmpeg that reads nothing: the
 // kill ends the write at once, long before its deadline (Hangup stays fast).
-func TestCloseBlockedWrite(t *testing.T) {
+func TestCloseBlockedWrite(t *testing.T) { eachCodec(t, testCloseBlockedWrite) }
+
+func testCloseBlockedWrite(t *testing.T, codec media.VideoCodec) {
 	before := runtime.NumGoroutine()
-	h := newHarness(t, "deaf")
+	h := newHarness(t, "deaf", codec)
 	for i := range 4 { // 32 KB frames: the 64 KB pipe is full, the worker blocks in its write
 		h.sendAU(func(seq int) []byte {
-			n := append(slice(i == 0, seq), bytes.Repeat([]byte{'z'}, 32<<10)...)
+			w := 0
 			if i == 0 {
-				return annexB(sps320, pps, n)
+				w = 320
 			}
-			return annexB(n)
+			return append(frame(codec, w, 212, seq), bytes.Repeat([]byte{'z'}, 32<<10)...)
 		}, 1)
 	}
 	time.Sleep(200 * time.Millisecond) // the worker is in its write (deadline: ffpipe.Stall)
@@ -643,7 +712,7 @@ func TestCloseBlockedWrite(t *testing.T) {
 
 // SetVideoActive goes straight to next; Take resets the counters.
 func TestActiveAndTake(t *testing.T) {
-	h := newHarness(t, "echo")
+	h := newHarness(t, "echo", media.H264)
 	h.SetVideoActive(false)
 	h.SetVideoActive(true)
 	if h.out.active == nil || !slices.Equal(h.out.active, []bool{false, true}) {
@@ -659,5 +728,22 @@ func TestActiveAndTake(t *testing.T) {
 	}
 	if st := h.Take(); st != (Stats{}) {
 		t.Errorf("second Take %+v", st)
+	}
+}
+
+// The H.264 line is the one the live calls ran (docs/m6.md); VP8's differs in its input
+// format and its encoder only.
+func TestArgs(t *testing.T) {
+	const in, out = "-hide_banner -loglevel error -threads 1 -probesize 32 -analyzeduration 0 -f %s -i pipe:0 " +
+		"-vf transpose=clock -fps_mode passthrough -force_key_frames source ", " -flush_packets 1 -f avi pipe:1"
+	for codec, want := range map[media.VideoCodec]string{
+		media.H264: fmt.Sprintf(in, "h264") + "-c:v libx264 -threads 1 -profile:v baseline -preset superfast -tune zerolatency " +
+			"-g 48 -bf 0 -crf 23 -maxrate 1000k -bufsize 1000k -x264-params repeat-headers=1" + out,
+		media.VP8: fmt.Sprintf(in, "ivf") + "-c:v libvpx -threads 1 -deadline realtime -cpu-used 12 -lag-in-frames 0 " +
+			"-g 9999 -crf 20 -b:v 2000k -maxrate 2000k -bufsize 2000k" + out,
+	} {
+		if got := strings.Join(spec(codec, filters[1], [2]int{320, 212}).Args, " "); got != want {
+			t.Errorf("%s:\n%s\nwant\n%s", codec, got, want)
+		}
 	}
 }

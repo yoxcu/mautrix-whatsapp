@@ -17,7 +17,7 @@ const (
 	nalAUD   = 9 // access unit delimiter
 )
 
-// VideoClockRate is H.264's RTP clock (RFC 6184): VideoFrame.RTPTime counts in it.
+// VideoClockRate is video's RTP clock, H.264's (RFC 6184) and VP8's (RFC 7741): VideoFrame.RTPTime counts in it.
 const VideoClockRate = 90000
 
 var startCode = []byte{0, 0, 1}

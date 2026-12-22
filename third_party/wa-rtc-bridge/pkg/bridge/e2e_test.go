@@ -83,35 +83,7 @@ type e2eEnv struct {
 const e2ePause = 8 * time.Second
 
 func TestE2E(t *testing.T) {
-	get := func(k string) string {
-		v := os.Getenv(k)
-		if v == "" {
-			t.Skipf("%s not set: run /home/vscode/.cache/m0-local/tests/m3/e2e.sh", k)
-		}
-		return v
-	}
-	console := zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: "15:04:05.000"}
-	e := &e2eEnv{hs: get("WA_RTC_E2E_HS"), room: id.RoomID(get("WA_RTC_E2E_ROOM")),
-		workdir: get("WA_RTC_E2E_WORKDIR"), lktest: get("WA_RTC_E2E_LKTEST"), password: get("WA_RTC_E2E_HUMAN_PASSWORD"),
-		log: zerolog.New(console).With().Timestamp().Logger(), console: console, clip: e2evideo.MainClip(t),
-		rings: map[id.EventID]bool{}}
-	zerolog.DurationFieldUnit = time.Second // as cmd's logger
-	zerolog.TimeFieldFormat = time.RFC3339Nano
-	ctx := t.Context()
-	lk.SetSDKLogger(e.log.Level(zerolog.WarnLevel))
-	e.bot = e2eClient(t, e.hs, get("WA_RTC_E2E_BOT_TOKEN"))
-	e.human = e2eClient(t, e.hs, get("WA_RTC_E2E_HUMAN_TOKEN"))
-	info, err := rtc.Prepare(ctx, e.human, e.room, e.log)
-	if err != nil {
-		t.Fatalf("human: %v", err)
-	}
-	e.roomVersion = info.Version
-	e.matrixLogs = &logBuf{}
-	if e.matrix, err = NewMatrix(ctx, e.bot, e.room, &http.Client{},
-		e.log.Output(zerolog.MultiLevelWriter(console, e.matrixLogs))); err != nil {
-		t.Fatalf("NewMatrix: %v", err)
-	}
-	e.router = e2eStartSync(t, ctx, e.bot, e.room, e.log)
+	e := newE2EEnv(t, "m3")
 
 	// Each scenario starts from an empty call; they run in this order.
 	t.Run("answer, audio both ways, everyone left", e.testAnswerAudio)
@@ -154,6 +126,42 @@ func TestE2E(t *testing.T) {
 	t.Run("camera: membership re-sent (E12)", e.testCameraMemberResent)
 	t.Run("camera: published muted, unpublished (E13)", e.testCameraPublishedMuted)
 	t.Run("camera: left ringing (E15)", e.testCameraLeftRinging)
+}
+
+// newE2EEnv connects to the harness, which tests/<script>/e2e.sh sets up (skipping the
+// test without it): the bot's Matrix with its /sync and router, and the human's client.
+func newE2EEnv(t *testing.T, script string) *e2eEnv {
+	t.Helper()
+	get := func(k string) string {
+		v := os.Getenv(k)
+		if v == "" {
+			t.Skipf("%s not set: run /home/vscode/.cache/m0-local/tests/%s/e2e.sh", k, script)
+		}
+		return v
+	}
+	console := zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: "15:04:05.000"}
+	e := &e2eEnv{hs: get("WA_RTC_E2E_HS"), room: id.RoomID(get("WA_RTC_E2E_ROOM")),
+		workdir: get("WA_RTC_E2E_WORKDIR"), lktest: get("WA_RTC_E2E_LKTEST"), password: get("WA_RTC_E2E_HUMAN_PASSWORD"),
+		log: zerolog.New(console).With().Timestamp().Logger(), console: console, clip: e2evideo.MainClip(t),
+		rings: map[id.EventID]bool{}}
+	zerolog.DurationFieldUnit = time.Second // as cmd's logger
+	zerolog.TimeFieldFormat = time.RFC3339Nano
+	ctx := t.Context()
+	lk.SetSDKLogger(e.log.Level(zerolog.WarnLevel))
+	e.bot = e2eClient(t, e.hs, get("WA_RTC_E2E_BOT_TOKEN"))
+	e.human = e2eClient(t, e.hs, get("WA_RTC_E2E_HUMAN_TOKEN"))
+	info, err := rtc.Prepare(ctx, e.human, e.room, e.log)
+	if err != nil {
+		t.Fatalf("human: %v", err)
+	}
+	e.roomVersion = info.Version
+	e.matrixLogs = &logBuf{}
+	if e.matrix, err = NewMatrix(ctx, e.bot, e.room, &http.Client{},
+		e.log.Output(zerolog.MultiLevelWriter(console, e.matrixLogs))); err != nil {
+		t.Fatalf("NewMatrix: %v", err)
+	}
+	e.router = e2eStartSync(t, ctx, e.bot, e.room, e.log)
+	return e
 }
 
 // testAnswerAudio: the human joins with lk-test (660 Hz) after the ring, WhatsApp is
@@ -1253,7 +1261,7 @@ func e2eRingbackThenCallee(t *testing.T, rec []float32) time.Duration {
 
 // e2eRun is one RunInbound or RunOutbound in the background.
 type e2eRun struct {
-	wa     *e2eWA // inbound: the caller; outbound: the callee, handed out by the Dialer
+	wa     *e2eWA // inbound: the caller; outbound: the callee, handed out by the Dialer; nil: another far leg
 	dials  atomic.Int32
 	start  time.Time
 	cancel context.CancelFunc
@@ -1261,6 +1269,8 @@ type e2eRun struct {
 	log    zerolog.Logger // the call's log (CallOptions.Log): the console and logs
 	logs   *logBuf
 	video  VideoMode // CallOptions.Video
+
+	farCamera *e2evideo.Source // the far side's camera; nil: wa's, if any
 
 	mu      sync.Mutex
 	call    *matrixCall // JoinCall's (e2eRoom)
@@ -1363,7 +1373,7 @@ func (e *e2eEnv) startBusy(t *testing.T, ringTimeout time.Duration) *e2eRun {
 
 func (e *e2eEnv) launchInbound(t *testing.T, ringTimeout time.Duration, video VideoMode) *e2eRun {
 	t.Helper()
-	return e.launch(t, func(ctx context.Context, c *e2eRun, events <-chan *event.Event) Outcome {
+	return e.launch(t, newE2EWA(e.clip), func(ctx context.Context, c *e2eRun, events <-chan *event.Event) Outcome {
 		c.video = video
 		o := e.options(c, e2eCaller, ringTimeout)
 		o.Video = video
@@ -1384,7 +1394,7 @@ func (e *e2eEnv) dial(t *testing.T, o CallOptions, dialErr error) *e2eRun {
 // itself.
 func (e *e2eEnv) dialBusy(t *testing.T, o CallOptions, dialErr error) *e2eRun {
 	t.Helper()
-	return e.launch(t, func(ctx context.Context, c *e2eRun, events <-chan *event.Event) Outcome {
+	return e.launch(t, newE2EWA(e.clip), func(ctx context.Context, c *e2eRun, events <-chan *event.Event) Outcome {
 		full := e.options(c, e2eCallee, o.RingTimeout)
 		full.DialTimeout, full.Video, c.video = o.DialTimeout, o.Video, o.Video
 		return RunOutbound(ctx, func(_ context.Context, video bool) (OutboundLeg, error) {
@@ -1416,19 +1426,22 @@ func (e *e2eEnv) waitEmpty(t *testing.T) {
 	e2eWaitFor(t, "an empty call", 30*time.Second, func() bool { return len(e.present(t)) == 0 })
 }
 
-// launch runs a call in the background. A failed test still waits for the call to
-// return, so calls never overlap.
-func (e *e2eEnv) launch(t *testing.T, run func(context.Context, *e2eRun, <-chan *event.Event) Outcome) *e2eRun {
+// launch runs a call in the background, with wa as its far leg (start, dial), or with
+// nil for a far leg that run makes itself (signal_e2e_test.go). A failed test still
+// waits for the call to return, so calls never overlap.
+func (e *e2eEnv) launch(t *testing.T, wa *e2eWA, run func(context.Context, *e2eRun, <-chan *event.Event) Outcome) *e2eRun {
 	t.Helper()
 	time.Sleep(time.Until(e.lastEnd.Add(e2ePause)))
 	ctx, cancel := context.WithCancel(t.Context())
-	c := &e2eRun{wa: newE2EWA(e.clip), start: time.Now(), cancel: cancel, out: make(chan Outcome, 1), logs: &logBuf{}}
+	c := &e2eRun{wa: wa, start: time.Now(), cancel: cancel, out: make(chan Outcome, 1), logs: &logBuf{}}
 	c.log = e.log.Output(zerolog.MultiLevelWriter(e.console, c.logs))
 	returned := make(chan struct{})
 	t.Cleanup(func() {
 		cancel()
 		<-returned
-		c.wa.close()
+		if wa != nil {
+			wa.close()
+		}
 	})
 	events := make(chan *event.Event, 64)
 	e.router.setActive(events) // before the call, as cmd does
@@ -1455,8 +1468,9 @@ func (c *e2eRun) wait(t *testing.T, timeout time.Duration) Outcome {
 }
 
 // checkCallOver checks the video part of the call over line (m6-plan §7, §8.2): the
-// video fields only when the fake leg's camera wrote frames, and the camera track
-// published and bound on every call that talked (voice calls too, D15).
+// video fields only when the fake WhatsApp leg's camera wrote frames (another far leg
+// writes none), and the camera track published and bound on every call that talked
+// (voice calls too, D15) unless it is VideoNone.
 func (c *e2eRun) checkCallOver(t *testing.T, out Outcome) {
 	t.Helper()
 	line := c.logs.line("call over")
@@ -1465,7 +1479,13 @@ func (c *e2eRun) checkCallOver(t *testing.T, out Outcome) {
 		return
 	}
 	_, fields := line["video_frames"]
-	if frames := len(c.wa.Writes()); fields != (frames > 0) {
+	frames := 0
+	if c.wa != nil {
+		frames = len(c.wa.Writes())
+	} else if c.farCamera != nil {
+		frames = len(c.farCamera.Writes())
+	}
+	if fields != (frames > 0) {
 		t.Errorf("call over has the video fields: %v, with %d frames from the fake leg", fields, frames)
 	}
 	camera := c.video != VideoNone // VideoNone publishes no camera (m6-plan D21)
@@ -1608,14 +1628,20 @@ func (e *e2eEnv) checkIntent(t *testing.T, want rtc.Intent) {
 // checkLeft checks that the bot's membership is gone right after RunInbound returned.
 func (e *e2eEnv) checkLeft(t *testing.T) {
 	t.Helper()
+	if content := e.botMember(t); len(content) != 0 {
+		t.Errorf("the bot's call.member is %v after the call, want {}", content)
+	}
+}
+
+// botMember is the bot's call.member content ({} once it left).
+func (e *e2eEnv) botMember(t *testing.T) map[string]any {
+	t.Helper()
 	key := rtc.StateKey(e.bot.UserID, e.bot.DeviceID, e.roomVersion)
 	var content map[string]any
 	if err := e.bot.StateEvent(t.Context(), e.room, rtc.CallMemberEventType, key, &content); err != nil {
 		t.Fatal(err)
 	}
-	if len(content) != 0 {
-		t.Errorf("the bot's call.member is %v after the call, want {}", content)
-	}
+	return content
 }
 
 // checkNotices compares the bot's notices since start with want.

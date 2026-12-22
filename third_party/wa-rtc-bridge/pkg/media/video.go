@@ -1,66 +1,99 @@
 package media
 
 import (
-	"encoding/binary"
 	"sync"
 	"time"
 )
 
-// Video is encoded H.264 passed through, not decoded (M6a): a leg that receives video
-// pushes access units into a VideoSink, the next to Sink for audio. Unlike audio there
-// is no pull side and no clock: frames go on as they arrive.
+// Video is passed on encoded, in frames: a leg that receives video pushes them into a
+// VideoSink, the next to Sink for audio. Unlike audio there is no pull side and no clock:
+// frames go on as they arrive.
 
-// VideoFrame is one H.264 access unit as a leg received it: Annex-B with start codes,
-// whole. After a loss meowcaller withholds frames until an IDR; the first frames of a
-// stream may still precede the first IDR, so a sink decodes from a key frame on
-// (KeyFrame).
+// VideoCodec is a VideoFrame's codec.
+type VideoCodec uint8
+
+const (
+	H264 VideoCodec = iota // WhatsApp's
+	VP8                    // Signal's, and a Matrix camera's
+)
+
+func (c VideoCodec) String() string { return [...]string{"H.264", "VP8"}[c] }
+
+// VideoFrame is one encoded picture as a leg received it, whole: an H.264 access unit in
+// Annex-B with start codes, or a VP8 frame as VP8Assembler makes it from RTP. The first
+// frames of a stream may precede its first key frame (meowcaller's do), so a sink decodes
+// from a key frame on (Key).
 type VideoFrame struct {
+	Codec   VideoCodec
 	AU      []byte    // owned by the receiver; never written after WriteVideo
 	RTPTime uint32    // the sender's 90 kHz RTP timestamp
 	At      time.Time // arrival
 	// Orientation is the clockwise quarter turns (0-3) that show the frame upright, -1
-	// unknown: the leg's best value (pkg/wa decides it).
+	// unknown: the leg's best value (pkg/wa decides it; CVO from Signal; 0 for a Matrix
+	// camera).
 	Orientation int
 }
 
-// VP8Frame is one VP8 frame of a Matrix camera, whole, as pkg/lk assembles it from RTP:
-// the hop from pkg/lk to the VP8 stage (pkg/transcode), which transcodes it to the
-// VideoFrames WhatsApp gets (m7-plan D36).
-type VP8Frame struct {
-	Data    []byte    // owned by the receiver
-	RTPTime uint32    // the sender's 90 kHz RTP timestamp
-	At      time.Time // arrival
-	Key     bool      // a VP8 key frame
-	// W, H are a key frame's size, parsed once by pkg/lk, which hands no key frame under
-	// 16×16 (the SFU's 8×8 blanks before an unpublish carry no picture); else 0.
-	W, H int
+// Key reports whether a decoder can start at the frame.
+func (f VideoFrame) Key() bool {
+	if f.Codec == VP8 {
+		_, _, ok := VP8KeyFrame(f.AU)
+		return ok
+	}
+	return KeyFrame(f.AU)
 }
 
-// IVF is the file format VP8 frames take to ffmpeg's ivf demuxer: a file header, then
-// each frame after its size and pts. The VP8 stage feeds ffmpeg with it, lk-test records
-// a camera in it and scripts/ivfpar writes the stage's test clips: one writer for all.
-
-// IVFFrameCount is the offset of the header's frame count (uint32, little endian).
-const IVFFrameCount = 24
-
-// IVFHeader is the file header for VP8 frames of w×h in the time base 1/timeBase, with
-// the frame count 0: a stream has no end yet (a file may set it at IVFFrameCount).
-func IVFHeader(w, h, timeBase int) []byte {
-	hdr := make([]byte, 32)
-	copy(hdr, "DKIF")
-	binary.LittleEndian.PutUint16(hdr[6:], 32)
-	copy(hdr[8:], "VP80")
-	binary.LittleEndian.PutUint16(hdr[12:], uint16(w))
-	binary.LittleEndian.PutUint16(hdr[14:], uint16(h))
-	binary.LittleEndian.PutUint32(hdr[16:], uint32(timeBase))
-	binary.LittleEndian.PutUint32(hdr[20:], 1)
-	return hdr
+// Size is the picture size the frame declares: every VP8 key frame does, and an H.264
+// access unit with an SPS.
+func (f VideoFrame) Size() (w, h int, ok bool) {
+	if f.Codec == VP8 {
+		return VP8KeyFrame(f.AU)
+	}
+	return VideoSize(f.AU)
 }
 
-// AppendIVF appends one IVF frame, data at pts, to dst.
-func AppendIVF(dst []byte, pts uint64, data []byte) []byte {
-	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(data)))
-	return append(binary.LittleEndian.AppendUint64(dst, pts), data...)
+const (
+	// MinVideoStep is the least a VideoClock advances per frame.
+	MinVideoStep = time.Millisecond
+	// maxClockSkew is how far the sender's RTP delta may stray from the arrival delta
+	// before a VideoClock takes the arrival delta instead (a new SSRC, a sender restart,
+	// another camera).
+	maxClockSkew = 500 * time.Millisecond
+)
+
+// VideoClock is the RTP time of an outgoing track whose frames come from senders with
+// clocks of their own (D16): a running 90 kHz counter from 1. The zero value is ready; it
+// is not safe for concurrent use.
+type VideoClock struct {
+	ts      uint32 // the last frame's time; 0 before the first
+	lastRTP uint32 // the last frame's sender RTP time
+	lastAt  time.Time
+}
+
+// Next is f's time: the counter advanced by the sender's RTP delta, or by the arrival
+// delta when the RTP delta is 0, backwards or more than maxClockSkew away from it. Never
+// 0, which LiveKit's SDK reads as "not set".
+func (c *VideoClock) Next(f VideoFrame) uint32 {
+	if c.ts != 0 {
+		d := f.RTPTime - c.lastRTP
+		arrival := f.At.Sub(c.lastAt)
+		if skew := ticksDuration(d) - arrival; d == 0 || d >= 1<<31 || skew > maxClockSkew || skew < -maxClockSkew {
+			d = durationTicks(arrival)
+		}
+		c.ts += max(d, durationTicks(MinVideoStep))
+	}
+	c.ts = max(c.ts, 1) // the first frame, or the counter wrapped to 0
+	c.lastRTP, c.lastAt = f.RTPTime, f.At
+	return c.ts
+}
+
+func ticksDuration(t uint32) time.Duration { return time.Duration(t) * time.Second / VideoClockRate }
+
+func durationTicks(d time.Duration) uint32 {
+	if d <= 0 {
+		return 0
+	}
+	return uint32((d*VideoClockRate + time.Second/2) / time.Second)
 }
 
 // VideoSink is pushed encoded video. Its methods never block.
@@ -141,6 +174,25 @@ type VideoRxStats struct {
 	KeyframeRequests  int  // RequestKeyframe calls passed on to the far side
 }
 
+// Count counts the received frame f.
+func (s *VideoRxStats) Count(f VideoFrame) {
+	if s.First.IsZero() {
+		s.First = f.At
+	} else {
+		s.MaxGap = max(s.MaxGap, f.At.Sub(s.Last))
+	}
+	if f.Key() {
+		if s.FirstKey.IsZero() {
+			s.FirstKey = f.At
+		}
+		s.KeyFrames++
+	}
+	s.Last = f.At
+	s.Frames++
+	s.Bytes += len(f.AU)
+	s.Orientation = f.Orientation
+}
+
 // VideoTxStats are a video target's counters for what it sends to its far side, since
 // the previous take (m7-plan §5). Every frame written to it is taken, failed, dropped
 // for one reason, or still queued.
@@ -151,7 +203,7 @@ type VideoTxStats struct {
 	// Dropped by the target itself, so that a handed frame is a packetized one (D30).
 	DroppedBeforeAnswer int // before the answer
 	DroppedOff          int // while the source says our camera is off
-	DroppedGated        int // while our camera-on announcement is on its way
+	DroppedGated        int // while our camera-on announcement or our switch to video is on its way
 	DroppedVoice        int // in a voice call
 	DroppedWaitIDR      int // while the far side waits for an IDR
 	DroppedQueue        int // the queue was full
@@ -162,6 +214,9 @@ type VideoTxStats struct {
 	// that ended it.
 	MaxKeyframeWait     time.Duration
 	CameraOn, CameraOff int // our camera announced on, off
+	// Our switches to video in a voice call (state 11, m7-plan D31) and the far side's
+	// answers to them: accepted (4 or 1), declined (5 or 8).
+	CameraUpgradeSent, CameraUpgradeAccepted, CameraUpgradeDeclined int
 }
 
 // Add sums b into s; MaxKeyframeWait is the longer of the two.
@@ -181,6 +236,9 @@ func (s *VideoTxStats) Add(b VideoTxStats) {
 	s.MaxKeyframeWait = max(s.MaxKeyframeWait, b.MaxKeyframeWait)
 	s.CameraOn += b.CameraOn
 	s.CameraOff += b.CameraOff
+	s.CameraUpgradeSent += b.CameraUpgradeSent
+	s.CameraUpgradeAccepted += b.CameraUpgradeAccepted
+	s.CameraUpgradeDeclined += b.CameraUpgradeDeclined
 }
 
 // Kept is what a source's next take starts from: the fields kept across takes, with

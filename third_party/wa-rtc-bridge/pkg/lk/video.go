@@ -18,20 +18,23 @@ import (
 	"wa-rtc-bridge/pkg/media"
 )
 
-// The camera track (m6-plan D15-D17): the far side's H.264 access units, passed through
-// to one LiveKit video track without transcoding. It is published at join for every call
-// and muted at once; the SFU shows a Go client's video track to no one before its first
-// RTP packet, so a voice call's camera is invisible, and the track is bound long before
-// the first frame, so the first IDR is written. Its mute state follows the picture: only
-// a written key frame unmutes it.
+// The camera track (m6-plan D15-D17): the far side's frames, passed through to one
+// LiveKit video track without transcoding. It is published at join for every call and
+// muted at once; the SFU shows a Go client's video track to no one before its first RTP
+// packet, so a voice call's camera is invisible, and the track is bound long before the
+// first frame, so the first key frame is written. Its mute state follows the picture:
+// only a written key frame unmutes it.
 
-// cameraCodec is the camera track's codec and label (D15, a user decision: m6-plan §13
-// question 2). WhatsApp sends Main profile, but 42e01f (Constrained Baseline,
-// packetization-mode 1) is the H.264 label LiveKit's default config offers to every
-// subscriber; an empty fmtp or the honest 4d4c0c bind to packetization-mode 0, which
-// pion's payloader does not produce. LiveKit's own constant, so the fmtp string has one
-// source.
-var cameraCodec = protoCodecs.H264ProfileLevelId42e01fPacketizationMode1CodecParameters.RTPCodecCapability
+// cameraCodecs are the camera track's codec and label by the frames' codec. H.264's is
+// D15, a user decision (m6-plan §13 question 2): WhatsApp sends Main profile, but
+// 42e01f (Constrained Baseline, packetization-mode 1) is the H.264 label LiveKit's default
+// config offers to every subscriber; an empty fmtp or the honest 4d4c0c bind to
+// packetization-mode 0, which pion's payloader does not produce. LiveKit's own constants,
+// so the fmtp string has one source.
+var cameraCodecs = [...]webrtc.RTPCodecCapability{
+	media.H264: protoCodecs.H264ProfileLevelId42e01fPacketizationMode1CodecParameters.RTPCodecCapability,
+	media.VP8:  protoCodecs.VP8CodecParameters.RTPCodecCapability,
+}
 
 const (
 	// cameraIdle without a frame mutes the camera (D17). Above WhatsApp's ~4 s IDR
@@ -40,7 +43,7 @@ const (
 	// once. A camera-off stanza still mutes at once. S0 1c/1d may tune it.
 	cameraIdle = 5 * time.Second
 	// cameraBindTimeout after the publish without a bind means the SFU took the track
-	// but negotiated no H.264 for it (room.enabled_codecs): no picture will ever flow.
+	// but did not negotiate its codec (room.enabled_codecs): no picture will ever flow.
 	cameraBindTimeout = 5 * time.Second
 	// keyframeRetry spaces the writer's repeated requests while it waits for a key frame
 	// and P frames keep coming.
@@ -50,18 +53,11 @@ const (
 	cameraQueue = 8
 	// cameraTick is how often the writer checks for idle and for the bind.
 	cameraTick = 250 * time.Millisecond
-	// maxClockSkew is how far the sender's RTP delta may stray from the arrival delta
-	// before the writer takes the arrival delta instead (a new SSRC, a sender restart).
-	maxClockSkew = 500 * time.Millisecond
-	// sampleDuration is every sample's Duration: only a floor, since PacketTimestamp
-	// sets the delta (Duration alone drifts, 0 freezes the SDK's clock; m6-plan D16).
-	sampleDuration = time.Millisecond
+	// sampleDuration is every sample's Duration: only the SDK's floor for the delta, which
+	// PacketTimestamp sets (Duration alone drifts, 0 freezes the SDK's clock; m6-plan
+	// D16). The clock's own, so its counter stays equal to the SDK's.
+	sampleDuration = media.MinVideoStep
 )
-
-// minTicks is the SDK's own floor for one sample, computed the way it does
-// (lksdk localtrack.go WriteSample): the writer applies it itself, so its counter stays
-// equal to the SDK's.
-var minTicks = uint32(sampleDuration.Seconds() * media.VideoClockRate)
 
 // VideoStats are the camera track's counters since the previous Take; Published, Bound
 // and Subscribed are cumulative, Muted is the current state. Every frame the sink was
@@ -98,23 +94,24 @@ type trackPublisher interface {
 		pubOpts ...lksdk.LocalTrackPublishOption) (*lksdk.LocalTrackPublication, error)
 }
 
-// PublishVideo publishes a muted H.264 camera track named name (D15) and returns the
-// sink for its frames, written from a key frame on until Close. requestKeyframe asks the
-// far side for an IDR (a keyframe request from the SFU, or the writer's own); it must
+// PublishVideo publishes a muted camera track named name and returns the sink for its
+// frames, all of codec, written from a key frame on until Close. requestKeyframe asks the
+// far side for a key frame (a request from the SFU, or the writer's own); it must
 // not block, and runs on SDK goroutines and the writer. Like Publish it returns once the
 // SFU acknowledged the track (one round trip, at most 10 s) and must not run on an SDK
 // callback goroutine. Call it once, after Publish (one microphone, one camera); an error
 // leaves the room audio-only and running.
-func (r *Room) PublishVideo(name string, requestKeyframe func()) (media.VideoSink, error) {
-	return r.publishVideo(r.lk.LocalParticipant, media.RealClock{}, name, requestKeyframe)
+func (r *Room) PublishVideo(name string, codec media.VideoCodec, requestKeyframe func()) (media.VideoSink, error) {
+	return r.publishVideo(r.lk.LocalParticipant, media.RealClock{}, name, codec, requestKeyframe)
 }
 
-func (r *Room) publishVideo(p trackPublisher, clk media.Clock, name string, requestKeyframe func()) (media.VideoSink, error) {
+func (r *Room) publishVideo(p trackPublisher, clk media.Clock, name string, codec media.VideoCodec,
+	requestKeyframe func()) (media.VideoSink, error) {
 	if err := r.claim("publish video", &r.videoPublished); err != nil {
 		return nil, err
 	}
-	c := newCamera(clk, requestKeyframe, r.o.Log)
-	track, err := lksdk.NewLocalTrack(cameraCodec, lksdk.WithRTCPHandler(c.onRTCP))
+	c := newCamera(clk, codec, requestKeyframe, r.o.Log)
+	track, err := lksdk.NewLocalTrack(cameraCodecs[codec], lksdk.WithRTCPHandler(c.onRTCP))
 	if err != nil {
 		return nil, fmt.Errorf("publish video: new track: %w", err)
 	}
@@ -167,6 +164,7 @@ type camera struct {
 	track           webrtc.TrackLocal // ours: tells our publication from the microphone's
 	w               sampleWriter
 	clk             media.Clock
+	codec           media.VideoCodec // the track's
 	requestKeyframe func()
 	log             zerolog.Logger
 
@@ -195,20 +193,17 @@ type camera struct {
 	activeSeen  uint64
 	lastFrame   time.Time // the last frame that came, written or not
 	ps          media.ParameterSets
-	clocked     bool   // ts, lastRTP and lastAt are set
-	ts          uint32 // our 90 kHz counter (D16), never 0
-	lastRTP     uint32 // the last written frame's sender RTP time
-	lastAt      time.Time
+	clock       media.VideoClock // the written frames' PacketTimestamp (D16)
 }
 
 // publicationRef boxes an interface for atomic.Pointer.
 type publicationRef struct{ p cameraPublication }
 
-func newCamera(clk media.Clock, requestKeyframe func(), log zerolog.Logger) *camera {
+func newCamera(clk media.Clock, codec media.VideoCodec, requestKeyframe func(), log zerolog.Logger) *camera {
 	if requestKeyframe == nil {
 		requestKeyframe = func() {}
 	}
-	return &camera{clk: clk, requestKeyframe: requestKeyframe, log: log,
+	return &camera{clk: clk, codec: codec, requestKeyframe: requestKeyframe, log: log,
 		frames: make(chan media.VideoFrame, cameraQueue), wake: make(chan struct{}, 1), done: make(chan struct{}),
 		muted: true, st: VideoStats{Muted: true}}
 }
@@ -384,8 +379,8 @@ func (c *camera) tick(now time.Time) {
 	}
 	if c.cur != nil && !c.bound && !c.bindLate && now.Sub(c.publishedAt) >= cameraBindTimeout {
 		c.bindLate = true
-		c.log.Error().Msgf("camera track not bound after %s: does the SFU accept H.264 (room.enabled_codecs)?",
-			cameraBindTimeout)
+		c.log.Error().Msgf("camera track not bound after %s: does the SFU accept %s (room.enabled_codecs)?",
+			cameraBindTimeout, c.codec)
 	}
 }
 
@@ -393,9 +388,11 @@ func (c *camera) tick(now time.Time) {
 // in "need key" until a key frame (then it asks again at most every keyframeRetry).
 func (c *camera) write(f media.VideoFrame, now time.Time) {
 	c.lastFrame = now
-	key := media.KeyFrame(f.AU)
-	// Every frame updates the parameter sets, also one that is dropped.
-	au, inserted := c.ps.Repair(f.AU)
+	key := f.Key()
+	au, inserted := f.AU, false
+	if c.codec == media.H264 { // every frame updates the parameter sets, also one that is dropped
+		au, inserted = c.ps.Repair(f.AU)
+	}
 	if c.latched && key && now.Sub(c.latchedAt) >= cameraIdle {
 		// The "on" stanza was lost or never sent (after a 6 the phone may upgrade with
 		// 3 or 11 instead of a 1): a key frame this late is the stronger evidence.
@@ -414,7 +411,7 @@ func (c *camera) write(f media.VideoFrame, now time.Time) {
 		return
 	}
 	c.needKey = false
-	err := c.w.WriteSample(pmedia.Sample{Data: au, PacketTimestamp: c.rtpTime(f), Duration: sampleDuration}, nil)
+	err := c.w.WriteSample(pmedia.Sample{Data: au, PacketTimestamp: c.clock.Next(f), Duration: sampleDuration}, nil)
 	c.mu.Lock()
 	if err != nil {
 		c.st.Errors++
@@ -434,38 +431,6 @@ func (c *camera) write(f media.VideoFrame, now time.Time) {
 	if key && c.muted {
 		c.unmute(now)
 	}
-}
-
-// rtpTime is the frame's PacketTimestamp (D16): our running 90 kHz counter, advanced by
-// the sender's RTP delta, or by the arrival delta when the RTP delta is 0, backwards or
-// more than maxClockSkew away from it. Never 0, which the SDK reads as "not set".
-func (c *camera) rtpTime(f media.VideoFrame) uint32 {
-	if !c.clocked {
-		c.clocked, c.ts = true, 1
-	} else {
-		d := f.RTPTime - c.lastRTP
-		arrival := f.At.Sub(c.lastAt)
-		if skew := ticksDuration(d) - arrival; d == 0 || d >= 1<<31 || skew > maxClockSkew || skew < -maxClockSkew {
-			d = durationTicks(arrival)
-		}
-		c.ts += max(d, minTicks)
-		if c.ts == 0 {
-			c.ts = 1
-		}
-	}
-	c.lastRTP, c.lastAt = f.RTPTime, f.At
-	return c.ts
-}
-
-func ticksDuration(t uint32) time.Duration {
-	return time.Duration(t) * time.Second / media.VideoClockRate
-}
-
-func durationTicks(d time.Duration) uint32 {
-	if d <= 0 {
-		return 0
-	}
-	return uint32((d*media.VideoClockRate + time.Second/2) / time.Second)
 }
 
 func (c *camera) enterNeedKey(now time.Time) {

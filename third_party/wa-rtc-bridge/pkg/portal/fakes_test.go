@@ -579,9 +579,11 @@ func (c *fakeCall) Self() id.UserID        { return c.cli.UserID }
 func (c *fakeCall) For(u id.UserID) bool {
 	return u != c.cli.UserID && u != bot && (c.callers == nil || c.callers(u))
 }
-func (c *fakeCall) ConnectMedia(context.Context) error { return nil }
-func (c *fakeCall) Bound() <-chan struct{}             { return nil }
-func (c *fakeCall) Stats() bridge.MatrixStats          { return bridge.MatrixStats{} }
+func (c *fakeCall) ConnectMedia(context.Context, media.VideoCodec) error {
+	return nil
+}
+func (c *fakeCall) Bound() <-chan struct{}    { return nil }
+func (c *fakeCall) Stats() bridge.MatrixStats { return bridge.MatrixStats{} }
 func (c *fakeCall) Ring(ctx context.Context, lifetime time.Duration) (id.EventID, error) {
 	ring, err := rtc.Ring(ctx, c.cli, c.room, "$ghostmember", []id.UserID{owner}, lifetime, rtc.IntentAudio)
 	c.mu.Lock()
