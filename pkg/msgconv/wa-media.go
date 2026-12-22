@@ -289,11 +289,6 @@ func prepareMediaMessage(rawMsg MediaMessage) *PreparedMedia {
 		data.Info.Width = int(dimensionMsg.GetWidth())
 		data.Info.Height = int(dimensionMsg.GetHeight())
 	}
-	if captionMsg, ok := rawMsg.(MediaMessageWithCaption); ok && captionMsg.GetCaption() != "" {
-		data.Body = captionMsg.GetCaption()
-	} else {
-		data.Body = data.FileName
-	}
 	data.Info.Size = int(rawMsg.GetFileLength())
 	data.Info.MimeType = rawMsg.GetMimetype()
 	data.ContextInfo = rawMsg.GetContextInfo()
@@ -333,6 +328,11 @@ func prepareMediaMessage(rawMsg MediaMessage) *PreparedMedia {
 		data.FileName = "video" + exmime.ExtensionFromMimetype(msg.GetMimetype())
 	default:
 		panic(fmt.Errorf("unknown media message type %T", rawMsg))
+	}
+	if captionMsg, ok := rawMsg.(MediaMessageWithCaption); ok && captionMsg.GetCaption() != "" {
+		data.Body = captionMsg.GetCaption()
+	} else {
+		data.Body = data.FileName
 	}
 
 	return data
