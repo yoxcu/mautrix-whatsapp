@@ -121,7 +121,10 @@ func TestConfig(t *testing.T) {
 		{"integer pulse", "calls:\n    enabled: true\n    ring_recipient_pulse: 2\n",
 			Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse}},
 		// m8-plan D65: the group switch is kept; a lone list item is one user.
-		{"group calls", "calls:\n    enabled: true\n    group_calls:\n        users: [\"@alice:hs\"]\n        multi: true\n",
+		{"group calls", "calls:\n    enabled: true\n    group_calls:\n        users: [\"@alice:hs\"]\n        multi: true\n        video: true\n",
+			Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse,
+				GroupCalls: GroupCalls{Users: []id.UserID{owner}, Multi: true, Video: true}}},
+		{"group calls from before group video", "calls:\n    enabled: true\n    group_calls:\n        users: [\"@alice:hs\"]\n        multi: true\n",
 			Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse,
 				GroupCalls: GroupCalls{Users: []id.UserID{owner}, Multi: true}}},
 	} {

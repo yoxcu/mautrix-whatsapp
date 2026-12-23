@@ -403,7 +403,7 @@ func TestDialPeople(t *testing.T) {
 		if n == 0 {
 			l, err = f.sess.Dial(context.Background(), memberLID, false, zerolog.Nop())
 		} else {
-			l, err = f.sess.DialGroup(context.Background(), newGroup, lids(n), zerolog.Nop())
+			l, err = f.sess.DialGroup(context.Background(), newGroup, lids(n), false, zerolog.Nop())
 		}
 		if err != nil || (l.People() != nil) != (n > 0) || l.group != (n > 1) {
 			t.Fatalf("%d members: leg %+v, %v", n, l, err)

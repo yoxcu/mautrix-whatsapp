@@ -26,8 +26,8 @@ func (l *Leg) RefuseVideo() {
 }
 
 // SendVideoTo makes sink the destination of the peer's video from the next frame on;
-// nil = drop (bridge.VideoSource). After a 1:1 call turned into a group call it only
-// drops (m8-plan D59: the switch is sealed).
+// nil = drop (bridge.VideoSource). In a group portal's call (setPeople) and after a 1:1
+// call turned into a group call (m8-plan D59) it only drops: the switch is sealed.
 func (l *Leg) SendVideoTo(sink media.VideoSink) { l.video.Set(sink) }
 
 // RequestKeyframe asks the phone for an IDR: meowcaller sends a PLI with the next video
@@ -115,14 +115,21 @@ func orientation(rtp, stanza int) int {
 // videoState is meowcaller's OnVideoState, on whatsmeow's event goroutine, for each
 // <video> state stanza of the peer: it counts, hands the state to our camera's sender
 // (D30's rows for the phone's states), passes the camera state on and queues the
-// acceptance of a switch to video. It sends nothing itself.
+// acceptance of a switch to video. It sends nothing itself. In a group call it only counts
+// (m8b-plan 4.1): no one member decides about our camera for all, and the stanza does not
+// say who sent it.
 func (l *Leg) videoState(s meowcaller.VideoState) {
 	l.log.Info().Bool("active", s.Active).Bool("upgrade", s.Upgrade).Int("orientation", s.Orientation).
 		Int("raw", s.Raw).Msg("whatsapp peer video state")
 	on, known := peerCameraOn(s.Raw)
+	group := l.inGroupCall()
 	l.vmu.Lock()
 	l.vrx.States++
 	l.vrx.LastRaw = s.Raw
+	if group {
+		l.vmu.Unlock()
+		return
+	}
 	if s.Orientation >= 0 { // -1: this stanza carries none; keep the last real value
 		l.vrx.StanzaOrientation = s.Orientation
 	}
@@ -162,7 +169,7 @@ func peerCameraOn(raw int) (on, known bool) {
 
 // acceptUpgrade takes the peer's switch from voice to video (at now, on the stanza
 // goroutine); then our camera follows its source (D30). A call that turned into a group
-// call takes none (m8-plan D59): a member's switch is not accepted.
+// call since the stanza takes none (m8-plan D59).
 func (l *Leg) acceptUpgrade(now time.Time) {
 	l.smu.Lock()
 	grouped := l.snd.grouped

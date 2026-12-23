@@ -96,9 +96,9 @@ func TestCallsConfigUpgrade(t *testing.T) {
 		{"workaround off", mine + "calls:\n    enabled: true\n    ring_recipient_workaround: false\n",
 			portal.Config{Enabled: true, RingRecipientPulse: portal.DefaultRingRecipientPulse, GroupCalls: noGroups}},
 		{"group calls", mine + "calls:\n    enabled: true\n    group_calls:\n        users: ['@bob:example.com']\n" +
-			"        multi: true\n",
+			"        multi: true\n        video: true\n",
 			portal.Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: portal.DefaultRingRecipientPulse,
-				GroupCalls: portal.GroupCalls{Users: []id.UserID{"@bob:example.com"}, Multi: true}}},
+				GroupCalls: portal.GroupCalls{Users: []id.UserID{"@bob:example.com"}, Multi: true, Video: true}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := up.DoBytes([]byte(indent(tc.old)), full)
@@ -286,9 +286,9 @@ func testUser(wa *WhatsAppConnector) *bridgev2.User {
 // own help section, each line in the bridge's style.
 func TestCallsHelp(t *testing.T) {
 	const section = "#### Calls\n" +
-		"**call** - Call this chat on WhatsApp as a voice call: you get a voice ring here; answer it and WhatsApp " +
-		"rings the contact, or in a group chat its members (where group calls are switched on for you). For a " +
-		"video call to a contact, use the video call button.\n" +
+		"**call** [video] - Call this chat on WhatsApp as a voice call: you get a voice ring here; answer it and WhatsApp " +
+		"rings the contact, or in a group chat its members (where group calls are switched on for you). `video` " +
+		"calls a group with your camera (where group video is switched on). For a video call to a contact, use the video call button.\n" +
 		"**calls** [off/voice/video] - Show or change how your WhatsApp calls are bridged: off, voice or " +
 		"video (the default).\n\n"
 	for _, enabled := range []bool{false, true} {
@@ -354,9 +354,9 @@ func TestCallCommand(t *testing.T) {
 	}
 	run(u.ManagementRoom)
 	run("!dm:example.com")
-	run("!dm:example.com", "video")
+	run("!dm:example.com", "voice")
 	want := []string{"`!wa call` works only in a WhatsApp chat's room (a contact's or a group's)",
-		"`!wa call` works only in a WhatsApp chat's room (a contact's or a group's)", "Usage: `!wa call`"}
+		"`!wa call` works only in a WhatsApp chat's room (a contact's or a group's)", "Usage: `!wa call [video]`"}
 	for i := range want {
 		want[i] = format.RenderMarkdown(want[i], true, false).Body
 	}

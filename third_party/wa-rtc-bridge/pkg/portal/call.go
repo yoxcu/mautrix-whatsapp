@@ -242,7 +242,7 @@ func (h *Hub) runOutbound(l *login, room Room, c *activeCall, p *pending, target
 	}
 	dial := func(ctx context.Context, video bool) (bridge.OutboundLeg, error) {
 		if room.group() {
-			return l.sess.DialGroup(ctx, room.Peer, targets, log) // a voice call: video is VideoNone's false
+			return l.sess.DialGroup(ctx, room.Peer, targets, video, log)
 		}
 		return l.sess.Dial(ctx, room.Peer, video, log)
 	}

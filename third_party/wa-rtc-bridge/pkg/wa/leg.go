@@ -56,7 +56,7 @@ type Leg struct {
 	onDone      func() // Session.NewLeg's: forget the call once the leg is done
 
 	// Video (video.go).
-	video   media.VideoSwitch // the peer's frames, to SendVideoTo's sink; sealed in a group call (D59)
+	video   media.VideoSwitch // the peer's frames, to SendVideoTo's sink; sealed in a group's or a turned call (setPeople, escalated)
 	stanzas queue             // our video stanzas, sent in order (D18)
 	vmu     sync.Mutex
 	vrx     media.VideoRxStats // since the previous VideoStats; VideoCall is IsVideo when wired

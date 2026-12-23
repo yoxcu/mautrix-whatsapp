@@ -39,6 +39,7 @@ import (
 	"maunium.net/go/mautrix/id"
 
 	"wa-rtc-bridge/pkg/bridge"
+	"wa-rtc-bridge/pkg/internal/e2evideo"
 	"wa-rtc-bridge/pkg/lk"
 	"wa-rtc-bridge/pkg/matrix/rtc"
 	"wa-rtc-bridge/pkg/media"
@@ -304,8 +305,9 @@ type tilesRun struct {
 func (e *e2eEnv) ghostID(i int) string { return string(e.tilesGhost(i)) + ":" + string(GhostDevice) }
 func (e *e2eEnv) botIdentity() string  { return string(e.botID) + ":" + string(BotDevice) }
 
-// tilesCall starts a call to n people of G, who all connect at once at the accept.
-func (e *e2eEnv) tilesCall(t *testing.T, x *e2eHub, n int) *tilesRun {
+// tilesCall starts a call to n people of G, `!wa call` with args; they all connect at once at
+// the accept.
+func (e *e2eEnv) tilesCall(t *testing.T, x *e2eHub, n int, args ...string) *tilesRun {
 	t.Helper()
 	g := e.rooms["G"]
 	targets := make([]types.JID, n)
@@ -317,7 +319,7 @@ func (e *e2eEnv) tilesCall(t *testing.T, x *e2eHub, n int) *tilesRun {
 	x.sess.voice = tilesVoice
 	x.sess.mu.Unlock()
 	r := &tilesRun{e: e, x: x, start: time.Now()}
-	if got := x.h.CallCommand(t.Context(), g.ID, e.human.UserID, nil); got != replyGroupRing {
+	if got := x.h.CallCommand(t.Context(), g.ID, e.human.UserID, args); got != replyGroupRing && got != replyGroupVideoRing {
 		t.Fatalf("CallCommand = %q", got)
 	}
 	e.waitRing(t, r.start)
@@ -491,7 +493,7 @@ func newTilesEnv(t *testing.T, extra ...id.UserID) *e2eEnv {
 	get("WA_RTC_E2E_LK_URL") // first: the other suites skip here
 	e := newE2EEnv(t, get)
 	e.second = e2eClient(t, e.hs, get("WA_RTC_E2E_SECOND_TOKEN"))
-	e.groupCalls = GroupCalls{Users: []id.UserID{e.human.UserID}, Multi: true}
+	e.groupCalls = GroupCalls{Users: []id.UserID{e.human.UserID}, Multi: true, Video: true}
 	e.res.members = map[types.JID]id.UserID{}
 	var ghosts []id.UserID
 	for i := range tilesMost {
@@ -514,6 +516,7 @@ func TestE2ETiles(t *testing.T) {
 	t.Run("no ghost: heard on the bot; a failed ghost: there until the retry", func(t *testing.T) { e.testTileFails(t, x, f) })
 	t.Run("leave and return, also during the close", func(t *testing.T) { e.testTileReturns(t, x, f) })
 	t.Run("the bot's tile: back for an outsider and for nobody, hung up while hidden", func(t *testing.T) { e.testBotTile(t, x) })
+	t.Run("video: your camera alone goes to WhatsApp, also behind the hidden bot", func(t *testing.T) { e.testTilesCamera(t, x) })
 	t.Run("a killed tile connection", func(t *testing.T) { e.testTileLost(t, x) })
 	t.Run("a ghost leaves the room", func(t *testing.T) { e.testGhostLeaves(t, x) })
 	t.Run("burst: people come and go", func(t *testing.T) { e.testTileBurst(t, x) })
@@ -560,6 +563,109 @@ func (e *e2eEnv) testTiles(t *testing.T, x *e2eHub, n int) {
 	left := time.Now()
 	r.end(t, n, 0, 1)
 	t.Logf("%d people: the call and its tiles were over %v after bob left", n, (time.Since(left) - e2ePause).Round(10*time.Millisecond))
+}
+
+// camera publishes a camera in G's call with cli's token for its device.
+func (e *e2eEnv) camera(t *testing.T, cli *mautrix.Client, device id.DeviceID) *e2evideo.Publisher {
+	t.Helper()
+	sfu := e.sfu(t, cli, e.rooms["G"].ID, device)
+	return e2evideo.Publish(t, sfu.URL, sfu.JWT, e.log.With().Str("leg", string(device)).Logger())
+}
+
+// ghostCamera publishes a camera in G's call as person i's ghost, on a device of its own.
+func (e *e2eEnv) ghostCamera(t *testing.T, i int) *e2evideo.Publisher {
+	t.Helper()
+	cli := e.as.NewMautrixClient(e.tilesGhost(i))
+	cli.DeviceID = "E2EGHOSTCAM"
+	svc, err := rtc.ServiceURL(t.Context(), e.human)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sfu, err := rtc.GetSFU(t.Context(), &http.Client{}, cli, svc, e.rooms["G"].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := e2evideo.Publish(t, sfu.URL, sfu.JWT, e.log.With().Str("leg", "ghost camera").Logger())
+	if want := string(e.tilesGhost(i)) + ":E2EGHOSTCAM"; p.Identity() != want {
+		t.Fatalf("the ghost's camera is %s, want %s", p.Identity(), want)
+	}
+	return p
+}
+
+// testTilesCamera (m8b-plan 4.1): `!wa call video` joins and dials as a video call. WhatsApp
+// gets bob's camera and nobody else's, although a tile's ghost and alice, invited by hand, had
+// theirs on first: neither before bob's is on nor while it is off. It goes on while the bot's
+// tile is hidden. In a plain `!wa call` bob's is not even subscribed.
+func (e *e2eEnv) testTilesCamera(t *testing.T, x *e2eHub) {
+	r := e.tilesCall(t, x, 3, "video")
+	shown := &r.leg.shown
+	if !x.sess.lastDial().video {
+		t.Error("dialled a voice call")
+	}
+	key := rtc.StateKey(e.botID, BotDevice, "10")
+	if c := e.stateContent(t, e.rooms["G"].ID, rtc.CallMemberType, key); c["m.call.intent"] != "video" {
+		t.Errorf("the bot joined with intent %v, want video", c["m.call.intent"])
+	}
+	ghost, alice := e.ghostCamera(t, 0), e.camera(t, e.second, "E2ESECONDCAM")
+	time.Sleep(3 * time.Second)
+	if n := len(shown.Units()); n != 0 {
+		t.Errorf("%d frames went to WhatsApp before bob's camera was on", n)
+	}
+	bob := e.camera(t, e.human, "E2ECAM")
+	e2evideo.Wait(t, "bob's camera on WhatsApp", 15*time.Second, func() bool { return len(shown.Units()) > 0 })
+	for i := range 3 {
+		r.onTile(t, i, 20*time.Second)
+	}
+	r.hides(t, 5*time.Second)
+	hidden := time.Now()
+	r.clean(t, 5*time.Second, upTo(3), nil)
+	at, units := hidden, shown.UnitsSince(hidden)
+	var gap time.Duration
+	for _, u := range units {
+		gap, at = max(gap, u.At.Sub(at)), u.At
+	}
+	if gap = max(gap, time.Since(at)); gap > time.Second {
+		t.Errorf("no picture for %v while the bot's tile is hidden", gap)
+	}
+	t.Logf("%d frames of bob's camera in %v behind the hidden tile, at most %v apart", len(units),
+		time.Since(hidden).Round(10*time.Millisecond), gap.Round(time.Millisecond))
+
+	bob.SetMuted(true)
+	e2evideo.Wait(t, "our camera off", 5*time.Second, func() bool {
+		s := shown.States()
+		return len(s) > 0 && !s[len(s)-1].On
+	})
+	time.Sleep(time.Second) // the frames under way
+	off := time.Now()
+	time.Sleep(3 * time.Second)
+	if n := len(shown.UnitsSince(off)); n != 0 {
+		t.Errorf("%d frames went to WhatsApp while bob's camera was off", n)
+	}
+	bob.SetMuted(false)
+	e2evideo.Wait(t, "bob's camera on WhatsApp again", 10*time.Second, func() bool { return len(shown.UnitsSince(off)) > 0 })
+	if b, g, a := bob.Subscriptions(), ghost.Subscriptions(), alice.Subscriptions(); b == 0 || g != 0 || a != 0 {
+		t.Errorf("cameras subscribed: bob's %d times, the ghost's %d, alice's %d; want bob's alone", b, g, a)
+	}
+	if n := r.leg.VideoRefusals(); n != 0 {
+		t.Errorf("a video call refused video %d times", n)
+	}
+	for _, p := range []*e2evideo.Publisher{bob, ghost, alice} {
+		p.Leave()
+	}
+	r.end(t, 3, 0, 1)
+
+	r = e.tilesCall(t, x, 1)
+	bob = e.camera(t, e.human, "E2ECAM")
+	r.onTile(t, 0, 20*time.Second)
+	r.hides(t, 5*time.Second)
+	time.Sleep(5 * time.Second)
+	if n, b, v := len(r.leg.shown.Units()), bob.Subscriptions(), r.leg.VideoRefusals(); n != 0 || b != 0 || v != 1 ||
+		x.sess.lastDial().video {
+		t.Errorf("a plain call: %d frames to WhatsApp, bob's camera subscribed %d times, video refused %d times, "+
+			"dialled as video %v", n, b, v, x.sess.lastDial().video)
+	}
+	bob.Leave()
+	r.end(t, 1, 0, 1)
 }
 
 // testTileFails: of three people, the first one's ghost gets no LiveKit token once, the third

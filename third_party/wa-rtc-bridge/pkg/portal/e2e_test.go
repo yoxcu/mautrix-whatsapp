@@ -1110,7 +1110,7 @@ type e2eSession struct {
 	voice   func(i int) []float32     // what the i-th target says; nil: a sine of e2eGroupHz
 }
 
-// e2eDial is one dial: Dial's peer and video, or DialGroup's group and targets.
+// e2eDial is one dial: Dial's peer, or DialGroup's group and targets.
 type e2eDial struct {
 	peer    types.JID
 	video   bool
@@ -1159,9 +1159,9 @@ func (s *e2eSession) GroupCallTargets(_ context.Context, group types.JID) ([]typ
 }
 
 // DialGroup hands out a leg to targets, or fails once with dialErr.
-func (s *e2eSession) DialGroup(_ context.Context, group types.JID, targets []types.JID,
+func (s *e2eSession) DialGroup(_ context.Context, group types.JID, targets []types.JID, video bool,
 	_ zerolog.Logger) (bridge.OutboundLeg, error) {
-	d := e2eDial{peer: group, targets: slices.Clone(targets)}
+	d := e2eDial{peer: group, video: video, targets: slices.Clone(targets)}
 	s.mu.Lock()
 	err, voice := s.dialErr, s.voice
 	s.dialErr = nil
@@ -1207,9 +1207,11 @@ func (s *e2eSession) dialled(t *testing.T, timeout time.Duration) *e2eLeg {
 // e2eLeg is the fake WhatsApp leg of pkg/bridge's e2e: once answered (inbound) or
 // accepted (outbound) its far side says 440 Hz, and it pulls what it sends in 60 ms
 // frames as meowcaller does, recording it from the answer on. It is a VideoSource, as
-// wa.Leg: its camera writes only once the video scenario starts it.
+// wa.Leg: its camera writes only once the video scenario starts it; and a VideoTarget: shown
+// is what the bridge sends it of your camera.
 type e2eLeg struct {
 	*e2evideo.Source
+	shown    e2evideo.Capture
 	say      media.Source
 	people   *e2ePeople // a group call's; else nil
 	tx       media.Switch
@@ -1307,6 +1309,9 @@ func (l *e2eLeg) Play(src media.Source) {
 	l.tx.Set(src)
 }
 func (l *e2eLeg) AudioOut() media.Source { return l }
+func (l *e2eLeg) VideoIn(requestKeyframe func()) media.VideoSink {
+	return l.shown.VideoIn(requestKeyframe)
+}
 
 // ReadPCM is AudioOut: the far side's tone once answered.
 func (l *e2eLeg) ReadPCM(dst []float32) bool {
@@ -1359,7 +1364,10 @@ func (l *e2eLeg) Stats() (rx, tx media.RingStats) {
 	return rx, tx
 }
 
-var _ bridge.VideoSource = (*e2eLeg)(nil)
+var (
+	_ bridge.VideoSource = (*e2eLeg)(nil)
+	_ bridge.VideoTarget = (*e2eLeg)(nil)
+)
 
 // e2eRing is a ring notification as bob's /notifications lists it.
 type e2eRing struct {

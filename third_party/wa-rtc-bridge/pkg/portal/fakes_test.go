@@ -479,14 +479,14 @@ func (s *fakeSession) GroupCallTargets(context.Context, types.JID) ([]types.JID,
 	return slices.Clone(s.targets), s.targetsErr
 }
 
-func (s *fakeSession) DialGroup(_ context.Context, group types.JID, targets []types.JID,
+func (s *fakeSession) DialGroup(_ context.Context, group types.JID, targets []types.JID, video bool,
 	_ zerolog.Logger) (bridge.OutboundLeg, error) {
 	s.dials.Add(1)
 	if s.dialErr != nil {
 		return nil, s.dialErr
 	}
 	leg := newFakeLeg()
-	leg.group, leg.targets = group, targets
+	leg.group, leg.targets, leg.video = group, targets, video
 	s.legs <- leg
 	return leg, nil
 }

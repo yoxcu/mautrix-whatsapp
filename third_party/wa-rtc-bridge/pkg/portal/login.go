@@ -22,9 +22,10 @@ type session interface {
 	Connected() bool
 	Dial(ctx context.Context, peer types.JID, video bool, log zerolog.Logger) (bridge.OutboundLeg, error)
 	// GroupCallTargets and DialGroup are wa.Session's (m8-plan D51): the members a call to
-	// group rings, read once at `!wa call`, and the voice call to them at the answer.
+	// group rings, read once at `!wa call`, and the call to them at the answer.
 	GroupCallTargets(ctx context.Context, group types.JID) ([]types.JID, error)
-	DialGroup(ctx context.Context, group types.JID, targets []types.JID, log zerolog.Logger) (bridge.OutboundLeg, error)
+	DialGroup(ctx context.Context, group types.JID, targets []types.JID, video bool, log zerolog.Logger) (
+		bridge.OutboundLeg, error)
 	Label(ctx context.Context, peer types.JID) string  // names the contact in notices
 	LogJID(ctx context.Context, peer types.JID) string // names the contact in logs (m5-plan §10, m8-plan D56)
 }
@@ -203,9 +204,9 @@ func (w waSession) GroupCallTargets(ctx context.Context, group types.JID) ([]typ
 	return w.s.GroupCallTargets(ctx, group)
 }
 
-func (w waSession) DialGroup(ctx context.Context, group types.JID, targets []types.JID,
+func (w waSession) DialGroup(ctx context.Context, group types.JID, targets []types.JID, video bool,
 	log zerolog.Logger) (bridge.OutboundLeg, error) {
-	leg, err := w.s.DialGroup(ctx, group, targets, log)
+	leg, err := w.s.DialGroup(ctx, group, targets, video, log)
 	if err != nil {
 		return nil, err // as Dial's
 	}

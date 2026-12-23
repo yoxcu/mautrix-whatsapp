@@ -280,6 +280,14 @@ func (l *Leg) People() bridge.People {
 // setMember makes l the 1:1 call to a group's one other member (m8-plan D51), before
 // meowcaller's callbacks are registered: member is its one person.
 func (l *Leg) setMember(member types.JID, lid func(types.JID) types.JID) {
-	l.people = newPeople(lid, l.ring, l.log)
+	l.setPeople(lid)
 	l.people.account(member).voice.Add(l.rx)
+}
+
+// setPeople gives l people. Their cameras never go to SendVideoTo's sink, which is the
+// call's own tile: that one is for the voices of people without a tile, audio only
+// (m8b-plan, question 6), and a group call's frames would interleave there.
+func (l *Leg) setPeople(lid func(types.JID) types.JID) {
+	l.people = newPeople(lid, l.ring, l.log)
+	l.video.Seal()
 }

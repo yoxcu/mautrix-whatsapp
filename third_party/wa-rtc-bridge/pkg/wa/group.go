@@ -55,24 +55,25 @@ func (s *Session) GroupCallTargets(ctx context.Context, group types.JID) ([]type
 // room, not by this rule.
 func IsGroupCall(targets []types.JID) bool { return len(targets) != 1 }
 
-// DialGroup calls targets, the members GroupCallTargets read for group, as one voice
-// call (m8-plan D48, D51): a single target gets Dial's 1:1 call; any other count one
+// DialGroup calls targets, the members GroupCallTargets read for group, as one video call
+// if video, else a voice call (m8-plan D51, m8b-plan 4.1): a single target gets Dial's 1:1 call; any other count one
 // group call bound to group, which meowcaller places for 2 to MaxGroupCallTargets
 // targets and refuses otherwise, with its own errors through the masking error (the
 // bridge checks the roster against MaxGroupCallTargets before it rings). A group call's
 // Leg closes Accepted at the first sign of a member's join (D59: an <accept>, a
 // connected member in the roster, or media). Either call's Leg has People (people.go).
 // Errors are masked as Dial's.
-func (s *Session) DialGroup(ctx context.Context, group types.JID, targets []types.JID, log zerolog.Logger) (*Leg, error) {
+func (s *Session) DialGroup(ctx context.Context, group types.JID, targets []types.JID, video bool,
+	log zerolog.Logger) (*Leg, error) {
 	lid := func(j types.JID) types.JID { return s.LID(s.WA.BackgroundEventCtx, j) }
 	if !IsGroupCall(targets) {
-		return s.place(ctx, targets[0], false, func(l *Leg) { l.setMember(targets[0], lid) }, log)
+		return s.place(ctx, targets[0], video, func(l *Leg) { l.setMember(targets[0], lid) }, log)
 	}
 	ids := make([]string, len(targets))
 	for i, t := range targets {
 		ids[i] = t.String()
 	}
-	call, err := s.dial.GroupCallWithOptions(ctx, ids, meowcaller.GroupCallOptions{GroupJID: group.String()})
+	call, err := s.dial.GroupCallWithOptions(ctx, ids, meowcaller.GroupCallOptions{GroupJID: group.String(), Video: video})
 	if err != nil {
 		return nil, MaskError(fmt.Errorf("place group call: %w", err))
 	}
@@ -143,12 +144,18 @@ func (l *Leg) Roster() Roster {
 // for a 1:1 call, also D51's to a group's one other member, which keeps the caller's own
 // values that catch meowcaller's silence bug (m8-plan D58).
 func (l *Leg) SilenceLimits() (warn, noMedia time.Duration) {
-	l.gmu.Lock()
-	defer l.gmu.Unlock()
-	if l.group || l.turned {
+	if l.inGroupCall() {
 		return GroupSilenceWarn, GroupNoMediaTimeout
 	}
 	return 0, 0
+}
+
+// inGroupCall reports whether the call has more members than the peer and us: a group call
+// we placed, or a 1:1 call from the roster on that named a second member.
+func (l *Leg) inGroupCall() bool {
+	l.gmu.Lock()
+	defer l.gmu.Unlock()
+	return l.group || l.turned
 }
 
 // AcceptedBy is what closed Accepted (AcceptedByAccept, …), "" while it is open.
@@ -221,17 +228,15 @@ func connectedDevices(p meowcaller.GroupCallParticipant) int {
 }
 
 // setGroup makes l a group call we placed (DialGroup), before meowcaller's callbacks are
-// registered. Its audio is its people's (people.go; lid is Session.LID). It takes no video
-// either way from its start, as a 1:1 call does after escalated (D48, D59; R78's fallback,
-// no camera stanza in a group call): the peer's frames are dropped (the switch sealed), a
-// member's switch to video is not accepted and gets no 0, and a member's 4 gets our 6 (the
-// sender's grouped).
+// registered. Its audio is its people's (people.go; lid is Session.LID), and no one
+// member's video states reach our camera (videoState). Dialled as voice it takes no video
+// of ours (the sender's grouped, as after escalated; D48, R78's fallback: no camera stanza);
+// dialled as video it sends our camera as a 1:1 video call does (m8b-plan 4.1).
 func (l *Leg) setGroup(lid func(types.JID) types.JID) {
 	l.group = true
-	l.people = newPeople(lid, l.ring, l.log)
-	l.video.Seal()
+	l.setPeople(lid)
 	l.smu.Lock()
-	l.snd.grouped, l.snd.video = true, false
+	l.snd.grouped = !l.snd.video
 	l.smu.Unlock()
 }
 

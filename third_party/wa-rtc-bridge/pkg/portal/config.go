@@ -32,6 +32,9 @@ type GroupCalls struct {
 	// Multi allows groups with 2 to 31 other members too (a WhatsApp group call); false
 	// = only groups with one other member, called 1:1 (D51).
 	Multi bool `yaml:"multi"`
+	// Video allows `call video`, a video call with your camera, to the groups Users and
+	// Multi allow (m8b-plan 4.1); false = group calls are voice calls.
+	Video bool `yaml:"video"`
 }
 
 // DefaultRingRecipientPulse is ExampleConfig's ring_recipient_pulse (a test keeps the two
@@ -65,6 +68,9 @@ calls:
         # false = only groups with one other member, called 1:1. true = groups with up to 31 other members too:
         # every member's phone rings.
         multi: false
+        # true = "!wa call video" calls a group as a WhatsApp video call, with your camera. Not tried with real
+        # WhatsApp groups yet. false = the command refuses it and rings nobody; "!wa call" never sends your camera.
+        video: false
 `
 
 // UpgradeConfig copies the calls block from an existing config into the new one; the
@@ -77,6 +83,7 @@ func UpgradeConfig(h up.Helper) {
 	h.Copy(up.Str, "calls", "ring_recipient_pulse")
 	h.Copy(up.List, "calls", "group_calls", "users")
 	h.Copy(up.Bool, "calls", "group_calls", "multi")
+	h.Copy(up.Bool, "calls", "group_calls", "video")
 	if h.GetBaseNode("calls") != nil { // the blank line above the block; yaml drops it otherwise
 		h.AddSpaceBeforeComment("calls")
 	}

@@ -76,7 +76,11 @@ func TestRoomGroup(t *testing.T) {
 		t.Errorf("a group portal's identity %s %s", u, d)
 	}
 	for _, m := range []bridge.VideoMode{bridge.VideoBridged, bridge.VideoCall, bridge.VideoNone} {
-		if dm.videoLimit(m) != m || g.videoLimit(m) != bridge.VideoNone {
+		want := bridge.VideoNone
+		if m == bridge.VideoCall {
+			want = m
+		}
+		if dm.videoLimit(m) != m || g.videoLimit(m) != want {
 			t.Errorf("videoLimit(%v): DM %v, group %v", m, dm.videoLimit(m), g.videoLimit(m))
 		}
 	}
@@ -209,6 +213,58 @@ func TestGroupCallCommandOneMember(t *testing.T) {
 	e.groupLogClean(t)
 }
 
+// `!wa call video` in a group portal (m8b-plan 4.1): the bot joins and dials as a video call,
+// also to a group's one other member; with the "calls voice" setting it is a voice call and
+// the reply says why. Group video switched on changes nothing for a plain `!wa call`.
+func TestGroupCallCommandVideo(t *testing.T) {
+	for _, tc := range []struct {
+		name, setting string
+		args          []string
+		members       int
+		reply         string
+		mode          bridge.VideoMode
+	}{
+		{"video", "", []string{"video"}, len(membersG), "Answer the ring here to call this group on WhatsApp as a " +
+			"video call. Every member's phone rings.", bridge.VideoCall},
+		{"any case, one member", "video", []string{"Video"}, 1, replyGroupVideoRing, bridge.VideoCall},
+		{"the voice setting", "voice", []string{"video"}, len(membersG), "Answer the ring here to call this group on " +
+			"WhatsApp. Every member's phone rings. It is a voice call and nobody sees your camera: video is off for you " +
+			"(`!wa calls voice`).", bridge.VideoNone},
+		{"no argument", "video", nil, len(membersG), replyGroupRing, bridge.VideoNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := groupCalls(true)
+			cfg.GroupCalls.Video = true
+			e := newGroupEnv(t, cfg, false)
+			e.sess.targets = membersG[:tc.members]
+			if tc.setting != "" {
+				e.kv.set(settingPrefix+string(owner), tc.setting)
+			}
+			if reply := e.call(roomG, owner, tc.args...); reply != tc.reply {
+				t.Fatalf("reply %q, want %q", reply, tc.reply)
+			}
+			c := e.ghostJoined(t)
+			if c.mode != tc.mode || c.For(carol) || !c.For(owner) {
+				t.Errorf("joined with %v, want %v, for the owner alone", c.mode, tc.mode)
+			}
+			rung(t, c)
+			e.ownerJoins(roomG)
+			leg := e.dialled(t)
+			if leg.group != groupG || !slices.Equal(leg.targets, membersG[:tc.members]) ||
+				leg.video != (tc.mode == bridge.VideoCall) {
+				t.Errorf("dialled %v %v video %v", leg.group, leg.targets, leg.video)
+			}
+			leg.end("hung up by the peer")
+			e.waitCallOver(roomG)
+			line := e.logs.line("call command: ringing you, then calling the group on WhatsApp")
+			if line["video_mode"] != tc.mode.String() {
+				t.Errorf("command line %v", line)
+			}
+			e.groupLogClean(t)
+		})
+	}
+}
+
 // Every group refusal is the command's reply before any ring: nothing joined or dialled,
 // the room idle, the refusal logged by kind; the roster is read only when the checks
 // before it passed: D65's list first (also for a shared portal or one without your
@@ -229,6 +285,7 @@ func TestGroupCallCommandRefused(t *testing.T) {
 	for _, tc := range []struct {
 		name, kind, reply string
 		cfg               *Config // nil: groupCalls(true)
+		args              []string
 		reads             int32
 		setup             func(e *env)
 	}{
@@ -269,6 +326,15 @@ func TestGroupCallCommandRefused(t *testing.T) {
 					return cli
 				}
 			}},
+		{name: "video off", kind: "group_video_off", args: []string{"video"}, reply: "Group video calls are not switched " +
+			"on yet on this bridge, so nobody was called. For a voice call, send `!wa call`."},
+		{name: "video, one member, multi and video off", kind: "group_video_off", args: []string{"video"},
+			reply: replyGroupVideoOff("!wa").text, cfg: new(groupCalls(false)),
+			setup: func(e *env) { e.sess.targets = membersG[:1] }},
+		{name: "video, not listed", kind: "group_calls_off", args: []string{"video"}, reply: replyGroupsOff.text,
+			cfg: &Config{GroupCalls: GroupCalls{Multi: true, Video: true}}},
+		{name: "video, multi off", kind: "multi_off", args: []string{"video"}, reply: replyMultiOff.text, reads: 1,
+			cfg: &Config{GroupCalls: GroupCalls{Users: []id.UserID{owner}, Video: true}}},
 		{name: "late answer", kind: "call_ended", reply: noticeCallEnded.text, setup: func(e *env) {
 			e.h.mu.Lock()
 			e.h.late[roomG] = time.Now().Add(time.Minute)
@@ -286,7 +352,7 @@ func TestGroupCallCommandRefused(t *testing.T) {
 			if tc.setup != nil {
 				tc.setup(e)
 			}
-			if reply := e.call(roomG, owner); reply != tc.reply {
+			if reply := e.call(roomG, owner, tc.args...); reply != tc.reply {
 				t.Errorf("reply %q, want %q", reply, tc.reply)
 			}
 			e.noDial(t)

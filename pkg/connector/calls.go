@@ -18,7 +18,7 @@ package connector
 
 // The glue between mautrix-whatsapp and wa-rtc-bridge's call layer (pkg/portal), which
 // bridges 1:1 WhatsApp voice and video calls into the DM portals and, from a group
-// portal's `call` command, WhatsApp group voice calls (m8-plan D43-D65), whose people join
+// portal's `call` command, WhatsApp group calls (m8-plan D43-D65), whose people join
 // as their ghosts (m8b-plan). Everything here is
 // reached from the one-line hooks tagged "wa-rtc-bridge" in the upstream files; with
 // network.calls.enabled false the hub is nil and every hook does what upstream does.
@@ -124,10 +124,10 @@ var cmdCalls = &commands.FullHandler{
 // cmdCall calls the portal's contact as a WhatsApp voice call (m7-plan D42): the
 // contact's ghost rings the room with a voice ring, and the owner's answer dials. It is
 // the voice call Element Web has no button for in a portal. In a group portal the bot
-// rings, and the answer calls the group (m8-plan D50). No Requires flag: the hub's one
-// lookup decides who may (the portal's owner, in a group portal the sender's login) and
-// where (a DM or group portal), with its own texts, also outside portals. The hub replies
-// nothing when the ring went out.
+// rings, and the answer calls the group (m8-plan D50), with the argument video as a video
+// call (m8b-plan 4.1). No Requires flag: the hub's one lookup decides who may (the
+// portal's owner, in a group portal the sender's login) and where (a DM or group portal),
+// with its own texts, also outside portals. The hub replies nothing when the ring went out.
 var cmdCall = &commands.FullHandler{
 	Func: func(ce *commands.Event) {
 		if reply := ce.Bridge.Network.(*WhatsAppConnector).calls.CallCommand(ce.Ctx, ce.RoomID, ce.User.MXID,
@@ -139,6 +139,7 @@ var cmdCall = &commands.FullHandler{
 	Help: commands.HelpMeta{
 		Section:     HelpSectionCalls,
 		Description: portal.CallCommandHelp,
+		Args:        portal.CallCommandArgs,
 	},
 }
 

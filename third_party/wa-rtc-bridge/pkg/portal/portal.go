@@ -182,10 +182,11 @@ func (r Room) identity(bot id.UserID) (id.UserID, id.DeviceID) {
 	return r.Ghost, GhostDevice
 }
 
-// videoLimit is the VideoMode of a call in r that the owner's setting allows as m:
-// group calls are voice calls (m8-plan D48).
+// videoLimit is the VideoMode of a call in r that the owner's setting allows as m: a group
+// call is a video call or bridges no video, neither of yours nor of theirs (m8-plan D48,
+// m8b-plan 4.1).
 func (r Room) videoLimit(m bridge.VideoMode) bridge.VideoMode {
-	if r.group() {
+	if r.group() && m != bridge.VideoCall {
 		return bridge.VideoNone
 	}
 	return m

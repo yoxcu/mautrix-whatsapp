@@ -70,32 +70,35 @@ func lids(n int) []types.JID {
 	return out
 }
 
-// DialGroup by size (m8-plan D51): one target is a 1:1 voice call to it, 2 and 31 one
-// group voice call bound to the group, 0 and 32 meowcaller's bound errors; every error
-// masked, errors.Is through it.
+// DialGroup by size (m8-plan D51): one target is a 1:1 call to it, 2 and 31 one group call
+// bound to the group, voice or video as asked (m8b-plan 4.1), 0 and 32 meowcaller's bound
+// errors; every error masked, errors.Is through it.
 func TestDialGroupDispatch(t *testing.T) {
 	for _, c := range []struct {
 		n    int
 		call string
 		is   error
 	}{
-		{0, "group 0 " + oldGroup.String() + " video=false", errTooSmall},
-		{1, "1:1 " + lids(1)[0].String() + " video=false", errDial},
-		{2, "group 2 " + oldGroup.String() + " video=false", errDial},
-		{31, "group 31 " + oldGroup.String() + " video=false", errDial},
-		{32, "group 32 " + oldGroup.String() + " video=false", errTooLarge},
+		{0, "group 0 " + oldGroup.String(), errTooSmall},
+		{1, "1:1 " + lids(1)[0].String(), errDial},
+		{2, "group 2 " + oldGroup.String(), errDial},
+		{31, "group 31 " + oldGroup.String(), errDial},
+		{32, "group 32 " + oldGroup.String(), errTooLarge},
 	} {
-		d := &fakeDialer{}
-		s := &Session{dial: d}
-		leg, err := s.DialGroup(context.Background(), oldGroup, lids(c.n), zerolog.Nop())
-		if leg != nil || !errors.Is(err, c.is) || !slices.Equal(d.calls, []string{c.call}) {
-			t.Errorf("%d targets: leg %v, err %v, calls %q; want %q and %v", c.n, leg, err, d.calls, c.call, c.is)
-			continue
+		for _, video := range []bool{false, true} {
+			d := &fakeDialer{}
+			s := &Session{dial: d}
+			want := fmt.Sprintf("%s video=%v", c.call, video)
+			leg, err := s.DialGroup(context.Background(), oldGroup, lids(c.n), video, zerolog.Nop())
+			if leg != nil || !errors.Is(err, c.is) || !slices.Equal(d.calls, []string{want}) {
+				t.Errorf("%d targets: leg %v, err %v, calls %q; want %q and %v", c.n, leg, err, d.calls, want, c.is)
+				continue
+			}
+			noLeak(t, []byte(err.Error()))
 		}
 		if IsGroupCall(lids(c.n)) != strings.HasPrefix(c.call, "group ") {
 			t.Errorf("%d targets: IsGroupCall %v disagrees with the dial", c.n, IsGroupCall(lids(c.n)))
 		}
-		noLeak(t, []byte(err.Error()))
 	}
 }
 
@@ -457,13 +460,14 @@ func TestSilenceLimits(t *testing.T) {
 
 // After the escalation the call never gets our 0 (m8-plan D59: it would turn the
 // members' call to voice [I]): an escalation while a video call rings gets our 6 at the
-// open instead of nothing or a 0, also when the call was refused (VideoNone); a
-// member's switch to video is not accepted, and a member's 4 (meowcaller's 1) gets our
-// 6, not a 0.
+// open instead of nothing or a 0, also when the call was refused (VideoNone); no
+// member's video state gets a stanza of ours, also not a switch to video that came just
+// before the escalation.
 func TestEscalationNeverMutes(t *testing.T) {
 	escalate := func(st *sendTest) {
 		st.l.groupState(meowcaller.GroupCallState{TransactionID: 2, Participants: []meowcaller.GroupCallParticipant{
 			participant(peerLID, peerPN, "connected", 1), participant(memberLID, memberPN, "invited")}})
+		st.f.group = true
 		st.settle()
 	}
 	for _, refused := range []bool{false, true} {
@@ -485,12 +489,15 @@ func TestEscalationNeverMutes(t *testing.T) {
 	st := newSendTest(t, false)
 	st.open()
 	escalate(st)
-	st.l.videoState(meowcaller.VideoState{Upgrade: true, Raw: 11}) // a member's camera switch
-	st.settle()
-	st.f.peer4()
-	st.settle()
-	if got, want := st.stanzas(), []string{"their 4: meowcaller's 1", "stop video"}; !slices.Equal(got, want) {
-		t.Errorf("after the escalation: %v, want %v", got, want)
+	for _, raw := range memberStates {
+		st.memberState(raw)
+	}
+	st.l.acceptUpgrade(st.clk.Now()) // queued before the escalation
+	if got := st.stanzas(); len(got) != 0 {
+		t.Errorf("after the escalation: %v", got)
+	}
+	if n := len((&fixture{logs: st.logs}).lines(t, "not accepting a switch to video: the call is a group call")); n != 1 {
+		t.Errorf("%d refusal lines:\n%s", n, st.logs)
 	}
 	if s, _ := st.l.VideoStats(); s.Upgrades != 0 {
 		t.Errorf("upgrades %d", s.Upgrades)
@@ -511,72 +518,144 @@ func TestEscalationNeverMutes(t *testing.T) {
 // it gets our 6, and the phone's late 4 or 1 no longer makes the call video, so no frame
 // of ours reaches the members (D59 over D31).
 func TestEscalationForgetsOurUpgrade(t *testing.T) {
-	for _, c := range []struct {
-		raw  int
-		want []string
-	}{
-		{4, []string{"start video", "stop video", "their 4: meowcaller's 1", "stop video"}},
-		{1, []string{"start video", "stop video"}},
-	} {
+	for _, raw := range []int{4, 1} {
 		st := newSendTest(t, false)
 		st.open()
 		st.frames(3)
 		st.l.groupState(meowcaller.GroupCallState{TransactionID: 2, Participants: []meowcaller.GroupCallParticipant{
 			participant(peerLID, peerPN, "connected", 1), participant(memberLID, memberPN, "invited")}})
+		st.f.group = true
 		st.settle()
-		if c.raw == 4 {
-			st.f.peer4()
-		} else {
-			st.l.videoState(meowcaller.VideoState{Active: true, Raw: c.raw})
-		}
-		st.settle()
+		st.memberState(raw)
 		st.frames(30)
-		if got := st.stanzas(); !slices.Equal(got, c.want) {
-			t.Errorf("the phone's %d: %v, want %v", c.raw, got, c.want)
+		if got, want := st.stanzas(), []string{"start video", "stop video"}; !slices.Equal(got, want) {
+			t.Errorf("the phone's %d: %v, want %v", raw, got, want)
 		}
 		if got := st.keys(0); got != "" || st.l.snd.video {
-			t.Errorf("the phone's %d: packetized %q, video %v", c.raw, got, st.l.snd.video)
+			t.Errorf("the phone's %d: packetized %q, video %v", raw, got, st.l.snd.video)
 		}
 	}
 }
 
-// A group call we placed takes no video from its start (D48, D59, R78's fallback),
-// also when the bridge refused video (VideoNone): a member's switch to video is not
-// accepted, a member's 4 (meowcaller's 1) gets our 6, never a 0, and the members' frames
-// never reach a sink; our own camera's ask for no switch to video (11).
+// memberStates are every video state a member's phone sends (mc/signaling/video.go).
+var memberStates = []int{0, 1, 3, 4, 5, 6, 8, 11}
+
+// memberState is a member's state raw, through meowcaller.
+func (st *sendTest) memberState(raw int) {
+	if raw == 4 {
+		st.f.peer4()
+	} else {
+		st.f.peer(raw)
+	}
+	st.settle()
+}
+
+// groupSendTest is a sendTest on a group call we placed, its media started and a member in it.
+func groupSendTest(t *testing.T, video bool) (*sendTest, *videoSink) {
+	st := newSendTest(t, video)
+	st.l.setGroup(testLID)
+	st.f.group = true
+	sink := &videoSink{}
+	st.l.SendVideoTo(sink)
+	return st, sink
+}
+
+// A group voice call takes no video from its start (D48, D59, R78's fallback), also when
+// the bridge refused video (VideoNone): no member's video state gets a stanza of ours, the
+// members' frames never reach a sink, and our own camera's ask for no switch to video (11).
 func TestGroupLegNoVideo(t *testing.T) {
 	for _, refused := range []bool{false, true} {
-		st := newSendTest(t, false)
-		st.l.setGroup(testLID)
+		st, sink := groupSendTest(t, false)
 		if refused {
 			st.l.RefuseVideo()
 		}
-		sink := &videoSink{}
-		st.l.SendVideoTo(sink)
 		st.open()
 		st.frames(2)
-		st.l.videoState(meowcaller.VideoState{Upgrade: true, Raw: 11}) // a member's camera switch
-		st.settle()
-		st.f.peer4()
-		st.settle()
+		for _, raw := range memberStates {
+			st.memberState(raw)
+			st.frames(1)
+		}
 		st.l.videoFrame(st.clk.Now(), meowcaller.ParticipantVideoFrame{AccessUnit: mainClip(t)[0], Orientation: -1})
-		st.frames(2)
-		if got, want := st.stanzas(), []string{"their 4: meowcaller's 1", "stop video"}; !slices.Equal(got, want) {
-			t.Errorf("refused %v: %v, want %v (no accept video, no video enabled false)", refused, got, want)
+		if got := st.stanzas(); len(got) != 0 {
+			t.Errorf("refused %v: stanzas %v", refused, got)
 		}
 		if got := sink.got(); len(got) != 0 {
 			t.Errorf("refused %v: the sink got %v", refused, got)
 		}
-		if s, _ := st.l.VideoStats(); s.Upgrades != 0 {
-			t.Errorf("refused %v: upgrades %d", refused, s.Upgrades)
+		if s, _ := st.l.VideoStats(); s.Upgrades != 0 || s.States != len(memberStates) {
+			t.Errorf("refused %v: %d upgrades, %d states", refused, s.Upgrades, s.States)
 		}
 		if len(st.f.sent()) != 0 {
 			t.Errorf("refused %v: our camera's frames packetized: %d", refused, len(st.f.sent()))
 		}
-		f := &fixture{logs: st.logs}
-		if n := len(f.lines(t, "not accepting a switch to video: the call is a group call")); n != 1 {
-			t.Errorf("refused %v: %d refusal lines:\n%s", refused, n, st.logs)
+	}
+}
+
+// A group call dialled as video sends our camera as a 1:1 video call does (m8b-plan 4.1):
+// from the first member's answer on, off (6) and on (1) with its source, with an IDR for any
+// member's request. No member's video state changes that, on or off: none gets a stanza,
+// and every frame of ours goes on. The members' frames never reach the call's own tile.
+func TestGroupLegVideo(t *testing.T) {
+	st, sink := groupSendTest(t, true)
+	st.l.mediaReady(st.clk.Now()) // also the first member's join (D59)
+	st.frames(2)
+	if got := st.keys(0); got != "IP" {
+		t.Fatalf("packetized %s, want IP", got)
+	}
+	for _, raw := range memberStates {
+		n := len(st.f.sent())
+		st.memberState(raw)
+		st.frames(2)
+		if got := st.keys(n); got != "PP" || len(st.stanzas()) != 0 {
+			t.Errorf("after a member's %d: packetized %q, stanzas %v; want PP and none", raw, got, st.stanzas())
 		}
+	}
+	n := len(st.f.sent())
+	st.f.pli()
+	st.frames(2)
+	if got := st.keys(n); got != "IP" {
+		t.Errorf("after a member's PLI: %s, want IP", got)
+	}
+
+	st.cam.sink.SetVideoActive(false)
+	st.settle()
+	for _, raw := range memberStates { // our camera is off, and stays off
+		n := len(st.f.sent())
+		st.memberState(raw)
+		if got := st.stanzas(); !slices.Equal(got, []string{"stop video"}) || len(st.f.sent()) != n {
+			t.Errorf("our camera off, a member's %d: stanzas %v", raw, got)
+		}
+	}
+	st.cam.sink.SetVideoActive(true)
+	n = len(st.f.sent())
+	st.frames(3)
+	if got, want := st.stanzas(), []string{"stop video", "video enabled true"}; !slices.Equal(got, want) || st.keys(n) != "IP" {
+		t.Errorf("our camera on again: stanzas %v, packetized %s; want %v and IP", got, st.keys(n), want)
+	}
+
+	st.l.videoFrame(st.clk.Now(), meowcaller.ParticipantVideoFrame{AccessUnit: mainClip(t)[0], Orientation: -1})
+	if got := sink.got(); len(got) != 0 {
+		t.Errorf("the members' cameras reached the call's own tile: %v", got)
+	}
+}
+
+// The 1:1 video call to a group's one other member (D51): our camera follows that phone's
+// states as in any 1:1 call, and its camera never reaches the call's own tile.
+func TestGroupLegVideoOneMember(t *testing.T) {
+	st := newSendTest(t, true)
+	st.l.setMember(memberLID, testLID)
+	sink := &videoSink{}
+	st.l.SendVideoTo(sink)
+	st.open()
+	st.frames(2)
+	st.l.videoFrame(st.clk.Now(), meowcaller.ParticipantVideoFrame{AccessUnit: mainClip(t)[0], Orientation: -1})
+	st.memberState(0)
+	st.frames(2)
+	if got := st.keys(0); got != "IP" || st.tx().DroppedVoice != 2 {
+		t.Errorf("packetized %s, want IP: the phone's 0 makes a 1:1 call voice", got)
+	}
+	if got := sink.got(); len(got) != 0 {
+		t.Errorf("the member's camera reached the call's own tile: %v", got)
 	}
 }
 
