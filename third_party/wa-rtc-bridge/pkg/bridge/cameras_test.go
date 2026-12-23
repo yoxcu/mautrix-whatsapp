@@ -2,21 +2,28 @@ package bridge
 
 import (
 	"cmp"
+	"os"
+	"os/exec"
 	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/rs/zerolog"
+
+	"wa-rtc-bridge/pkg/internal/fakeffmpeg"
 	"wa-rtc-bridge/pkg/media"
+	"wa-rtc-bridge/pkg/rotate"
 )
 
-// tileCam is a tile's camera track: which frames it got, by their RTP time, and the camera
-// states.
+// tileCam is a tile's camera track: which frames it got, by their RTP time, the camera
+// states, and how often it was stopped.
 type tileCam struct {
 	mu     sync.Mutex
 	frames []uint32
 	states []bool
+	stops  int
 }
 
 func (c *tileCam) WriteVideo(f media.VideoFrame) {
@@ -29,6 +36,13 @@ func (c *tileCam) SetVideoActive(on bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.states = append(c.states, on)
+}
+
+func (c *tileCam) StopVideo() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.stops++
+	c.frames = nil // whoever counts these saw the showing that ended
 }
 
 func (c *tileCam) take() []uint32 {
@@ -126,7 +140,19 @@ func TestTileCameraPlaces(t *testing.T) {
 		}
 		check("C off for less than 5 s", film(4500*time.Millisecond, "ABDEFGH"), "ABDEH")
 		check("C on again", film(time.Second, "ABCDEFGH"), "ABCDEH")
+		stops := func() (n int) {
+			for _, p := range all {
+				n += c.call(p.name).cam.stops
+			}
+			return n
+		}
+		if n := stops(); n != 0 {
+			t.Errorf("%d showings stopped before any camera was off for 5 s", n)
+		}
 		check("C off", film(6*time.Second, "ABDEFGH"), "ABDEFH")
+		if n := stops(); n != 1 || c.call("C").cam.stops != 1 {
+			t.Errorf("%d showings stopped, C's %d times, want C's once", n, c.call("C").cam.stops)
+		}
 		check("C back", film(time.Second, "ABCDEFGH"), "ABDEFH")
 		c.leave(all[0])
 		check("A leaves with the camera on", film(tileGrace+2*time.Second, "ABCDEFGH"), "BDEFGH")
@@ -137,6 +163,9 @@ func TestTileCameraPlaces(t *testing.T) {
 		bot.Stats()
 		if s := bot.Stats().Tiles; s.Cameras != 0 {
 			t.Errorf("all cameras off: stats %+v", s)
+		}
+		if n := stops(); n != 8 { // C, A, and the six at the end
+			t.Errorf("%d showings stopped, want 8: as many as were shown", n)
 		}
 		if n := len(logs.lines("a person's camera waits for a place")); n != 3 {
 			t.Errorf("%d lines of a camera that waits, want 3", n)
@@ -194,6 +223,140 @@ func TestTileCameraLine(t *testing.T) {
 		}
 	})
 }
+
+// A camera that comes back in mid-stream, after it waited for a place or from the person's
+// other device, starts at a key frame, though its tile had an ffmpeg turning it before; and
+// no ffmpeg runs for a camera that is off, so there is one per place at most.
+func TestTileCameraBackInMidStream(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("no ffmpeg")
+	}
+	data, err := os.ReadFile("../media/testdata/wa-main-320x212.h264")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clip := media.SplitAccessUnits(data) // key frames: 0 and 60
+	var line cameras
+	at := time.Unix(1000, 0)
+	who := &crowdPerson{}
+	place := line.place(who, zerolog.Nop())
+	shown := &tileCam{}
+	stage := rotate.New(shown, place.RequestKeyframe, zerolog.Nop())
+	defer stage.Close()
+	var tile media.VideoSwitch // as matrixCall's VideoIn
+	tile.Set(stage)
+	place.SendVideoTo(&tile)
+	n := uint32(0)
+	film := func(au []byte) {
+		n++
+		at = at.Add(66 * time.Millisecond)
+		who.cam.WriteVideo(media.VideoFrame{AU: au, RTPTime: n, At: at, Orientation: 1})
+		time.Sleep(10 * time.Millisecond)
+	}
+	out := func(what string, want int) []uint32 {
+		t.Helper()
+		var got []uint32
+		for end := time.Now().Add(5 * time.Second); len(got) < want && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+			got = append(got, shown.take()...)
+		}
+		if len(got) != want {
+			t.Fatalf("%s: %d frames shown, want %d", what, len(got), want)
+		}
+		return got
+	}
+	noFFmpeg := func() {
+		t.Helper()
+		var kids []string
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+			if kids, _ = fakeffmpeg.Children(); len(kids) == 0 {
+				return
+			}
+		}
+		t.Errorf("%d ffmpeg processes for a camera that is off", len(kids))
+	}
+	for _, au := range clip[:20] {
+		film(au)
+	}
+	out("the first showing", 20)
+
+	// Off for 6 s: six others take the places, and the first frames back, a key frame among
+	// them, only wait.
+	at = at.Add(6 * time.Second)
+	var others []*crowdPerson
+	for range maxCameras {
+		o := &crowdPerson{}
+		line.place(o, zerolog.Nop()).SendVideoTo(&tileCam{})
+		others = append(others, o)
+		o.cam.WriteVideo(media.VideoFrame{At: at})
+	}
+	noFFmpeg()
+	for _, au := range clip[:20] {
+		film(au)
+	}
+	at = at.Add(4 * time.Second) // the others are off, this one paused for less than 5 s
+	asked := who.asked.Load()
+	for _, au := range clip[20:60] {
+		film(au)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if got := shown.take(); len(got) != 0 {
+		t.Errorf("%d frames shown without their reference picture", len(got))
+	}
+	if who.asked.Load() == asked {
+		t.Error("nobody asked for a key frame")
+	}
+	first := n + 1
+	for _, au := range clip[60:80] {
+		film(au)
+	}
+	if got := out("the second showing", 20); got[0] != first {
+		t.Errorf("starts with frame %d, want the key frame %d", got[0], first)
+	}
+
+	// Another device goes on after media.CameraIdle.
+	at = at.Add(media.CameraIdle)
+	for _, au := range clip[40:60] {
+		film(au)
+	}
+	first = n + 1
+	film(clip[60])
+	if got := out("the other device", 1); got[0] != first {
+		t.Errorf("starts with frame %d, want the key frame %d", got[0], first)
+	}
+
+	line.take(at.Add(media.CameraIdle)) // nobody films: the stats end the showing
+	noFFmpeg()
+}
+
+// A tile asks for key frames from inside its WriteVideo, under its own lock, while another
+// goroutine ends showings.
+func TestTileCameraAsksWhileOthersStop(t *testing.T) {
+	var line cameras
+	who := &crowdPerson{}
+	place := line.place(who, zerolog.Nop())
+	var tile media.VideoSwitch
+	tile.Set(sinkFunc(func(f media.VideoFrame) {
+		go line.take(f.At.Add(media.CameraIdle))
+		time.Sleep(50 * time.Millisecond) // take is at the tile's lock now
+		place.RequestKeyframe()
+	}))
+	place.SendVideoTo(&tile)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		who.film(1)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a key frame request and the end of a showing wait for each other")
+	}
+}
+
+type sinkFunc func(media.VideoFrame)
+
+func (f sinkFunc) WriteVideo(v media.VideoFrame) { f(v) }
+func (sinkFunc) SetVideoActive(bool)             {}
 
 // Tiles joined with VideoNone show no camera and count none.
 func TestTileCameraVideoNone(t *testing.T) {

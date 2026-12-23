@@ -198,7 +198,8 @@ func (p *people) packet(f meowcaller.ParticipantAudioFrame) {
 
 // video is meowcaller's OnParticipantVideoFrame of a group call, on its relay goroutine: f
 // to its sender's camera. A camera is one device's at a time: another's frames are dropped
-// until it has been off, after which the sink starts from a key frame of the other's. No
+// until it has been off, by when bridge's cameras have ended the first's showing: the
+// other's starts at a key frame. No
 // stanza says a camera's state or orientation here (videoState): its frames do.
 func (p *people) video(now time.Time, f meowcaller.ParticipantVideoFrame) {
 	if who := p.films(now, f); who != nil {

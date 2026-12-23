@@ -706,10 +706,11 @@ func (v viewer) shows(t *testing.T, since time.Time, i, w, h int, timeout time.D
 // testPeopleCameras (m8b-plan 4.2), in a plain `!wa call`: each of three people's cameras
 // is on their ghost's tile alone, also one that needs a turn, and a viewer's key frame request
 // reaches its person alone. Of seven the seventh waits until one is off, without a word from
-// WhatsApp, for 5 s; whoever comes back waits in turn, until someone leaves with the camera on.
+// WhatsApp, for 5 s, and nothing turns that picture any more; whoever comes back waits in turn,
+// until someone leaves with the camera on.
 // Someone without a ghost has their voice on the bot, and no camera.
 func (e *e2eEnv) testPeopleCameras(t *testing.T, x *e2eHub) {
-	const outsider, turned = 7, 1
+	const outsider, turned = 7, 0 // who is turned also goes off and comes back
 	e.res.mu.Lock()
 	delete(e.res.members, tilesPerson(outsider))
 	e.res.mu.Unlock()
@@ -798,6 +799,9 @@ func (e *e2eEnv) testPeopleCameras(t *testing.T, x *e2eHub) {
 	t.Logf("muted %v after the last frame, the seventh is shown after %v", muted.Round(10*time.Millisecond), moved.Round(10*time.Millisecond))
 	if muted < 4900*time.Millisecond || muted > 6*time.Second || moved < 4900*time.Millisecond || moved > 7*time.Second {
 		t.Errorf("muted after %v and moved up after %v, want 5 to 6 s and up to 7 s", muted, moved)
+	}
+	if n := childrenOf(os.Getpid(), "ffmpeg"); len(n) != 0 {
+		t.Errorf("%d ffmpeg processes turn a camera that is off", len(n))
 	}
 	back := time.Now()
 	r.people[0].Start(false)

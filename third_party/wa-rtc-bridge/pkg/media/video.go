@@ -110,6 +110,12 @@ type VideoSink interface {
 	SetVideoActive(on bool)
 }
 
+// VideoStopper is a VideoSink that keeps something running for its camera (the rotate
+// stage's ffmpeg). StopVideo ends that, once the camera has been off: the next picture
+// starts at a key frame, whatever the frames until then are. It does not block, and asks for
+// no key frame before a frame comes.
+type VideoStopper interface{ StopVideo() }
+
 // VideoSwitch is a VideoSink that forwards to whichever VideoSink was set last; with
 // none it drops. The video analogue of Switch: a producer wired once (a leg) follows a
 // consumer that comes later (the LiveKit track). Seal ends it for good. The zero value
@@ -157,6 +163,15 @@ func (s *VideoSwitch) SetVideoActive(on bool) {
 	defer s.mu.Unlock()
 	if s.dst != nil {
 		s.dst.SetVideoActive(on)
+	}
+}
+
+// StopVideo implements VideoStopper, for a sink that is one.
+func (s *VideoSwitch) StopVideo() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if dst, ok := s.dst.(VideoStopper); ok {
+		dst.StopVideo()
 	}
 }
 

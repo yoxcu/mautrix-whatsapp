@@ -104,6 +104,8 @@ type Stats struct {
 	Failed  bool // ffmpeg failed; the rest of the call passes through
 }
 
+var _ media.VideoStopper = (*Stage)(nil)
+
 // Stage is one camera track's rotate stage, a media.VideoSink in front of the camera's.
 type Stage struct {
 	next            media.VideoSink
@@ -266,6 +268,21 @@ func (s *Stage) resized(f media.VideoFrame) bool {
 func (s *Stage) bump() {
 	s.gen++
 	s.pipe.Kill()
+}
+
+// StopVideo implements media.VideoStopper: ffmpeg ends, and the next frame written is a key
+// frame. A decoder that went on after the pause would show its old picture, smeared by
+// frames that belong to another one, and the encoder would even call that a key frame.
+func (s *Stage) StopVideo() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	if s.route != "" {
+		s.restart()
+	}
+	s.needKey, s.lastRequest = true, time.Time{} // the first frame asks
 }
 
 // SetVideoActive implements media.VideoSink: the camera state goes straight to next.

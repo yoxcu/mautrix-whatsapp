@@ -18,9 +18,10 @@ const maxCameras = 6
 
 // cameras gives the people's cameras their places, first come first served: whoever sends
 // stands in line, and the first maxCameras are shown. A camera that sent no frame for
-// media.CameraIdle is off and leaves the line, so the next one moves up.
+// media.CameraIdle is off and leaves the line, so the next one moves up. What turned its
+// picture ends with its showing, so there are never more than maxCameras of those.
 type cameras struct {
-	mu     sync.Mutex
+	mu     sync.Mutex     // taken before a tile's own locks, and before a cameraPlace's
 	line   []*cameraPlace // in the order of their first frame
 	most   int            // shown at the same time, since the last take
 	waited int            // cameras that came when all places were taken, since the last take
@@ -37,7 +38,9 @@ type cameraPlace struct {
 	// Under of.mu:
 	last  time.Time // the last frame's
 	shown bool      // logged as shown
-	run   cameraRun // since then; what is counted while it is not shown is dropped
+
+	mu  sync.Mutex // the tile asks for key frames under its own locks, so not of.mu
+	run cameraRun  // since it is shown; what is counted while it is not is dropped
 }
 
 // cameraRun is what one showing of a camera was like, for its line in the log: call over
@@ -96,14 +99,15 @@ func (p *cameraPlace) SendVideoTo(out media.VideoSink) {
 }
 
 func (p *cameraPlace) RequestKeyframe() {
-	p.of.mu.Lock()
+	p.mu.Lock()
 	p.run.ask(time.Now())
-	p.of.mu.Unlock()
+	p.mu.Unlock()
 	p.who.RequestKeyframe()
 }
 
-// WriteVideo implements media.VideoSink. A camera that moves up is in mid-stream: the
-// tile's track asks for the key frame it then lacks.
+// WriteVideo implements media.VideoSink. A camera that moves up is in mid-stream. Its
+// picture starts at a key frame all the same: the tile asks for one, whether it is new or its
+// last showing was stopped (off).
 func (p *cameraPlace) WriteVideo(f media.VideoFrame) {
 	if p.of.shows(p, f.At, f.Key()) {
 		p.out.WriteVideo(f)
@@ -127,6 +131,8 @@ func (c *cameras) shows(p *cameraPlace, now time.Time, key bool) bool {
 	p.last = now
 	show := at < maxCameras
 	c.most = max(c.most, min(len(c.line), maxCameras))
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	switch {
 	case show && !p.shown:
 		p.shown, p.run = true, cameraRun{since: now}
@@ -159,13 +165,19 @@ func (c *cameras) leave(p *cameraPlace) {
 	p.off()
 }
 
-// off ends p's showing, if it is shown; of.mu must be held. A request still open then was
-// not answered up to the last frame.
+// off ends p's showing, if it is shown; of.mu must be held, so no frame of its next one
+// comes before the tile has stopped. A request still open then was not answered up to the
+// last frame.
 func (p *cameraPlace) off() {
 	if !p.shown {
 		return
 	}
 	p.shown = false
+	if out, ok := p.out.(media.VideoStopper); ok {
+		out.StopVideo()
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.run.answered(p.last)
 	secs, fps := p.last.Sub(p.run.since).Seconds(), 0.0
 	if secs > 0 {
