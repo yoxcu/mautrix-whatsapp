@@ -74,11 +74,27 @@ const (
 	tileGrace  = 5 * time.Second  // how long a person may be missing before their tile goes: rosters flicker
 	tileBound  = 10 * time.Second // how long a tile's published track may take to be bound
 	tileHeard  = 3 * time.Second  // and then to reach a first listener, if anyone listens
+	tileSettle = time.Second      // how long everyone's tile must have had their voice before our own hides
+	tileLack   = 5 * time.Second  // how long someone may be without a tile before our own comes back
 )
 
 // tileRetry are the waits after a failed open or a lost LiveKit connection; the last one
 // repeats. A tile that was up for longer than that starts over.
 var tileRetry = []time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second, time.Minute}
+
+// backoff is where someone is in tileRetry.
+type backoff struct {
+	fails int       // in a row
+	next  time.Time // no attempt before
+}
+
+// again counts a failure at now and returns how long the next attempt waits.
+func (b *backoff) again(now time.Time) time.Duration {
+	wait := tileRetry[min(b.fails, len(tileRetry)-1)]
+	b.fails++
+	b.next = now.Add(wait)
+	return wait
+}
 
 // TileStats count the tiles of a call's people since the previous Stats.
 type TileStats struct {
@@ -100,10 +116,12 @@ func (s *TileStats) Add(o TileStats) {
 
 // tiles gives every connected person a tile (m8b-plan §1.4). loop owns the state; joins
 // and hangups run on goroutines of their own, one at a time per person (a ghost's state key
-// is the same each time), and report through ops.
+// is the same each time), and report through ops. It also hides our own tile while theirs
+// carry everyone (moveOwn).
 type tiles struct {
 	people People
 	join   PersonJoin
+	own    *ownTile
 	codec  media.VideoCodec
 	log    zerolog.Logger
 
@@ -114,6 +132,9 @@ type tiles struct {
 
 	all  map[Person]*tile // loop only: who is connected, or was within tileGrace, or has a tile
 	seen int              // loop only: people so far, for the log
+
+	moving   bool    // loop only: own hides or comes back
+	ownRetry backoff // loop only: of own's coming back
 
 	mu    sync.Mutex
 	up    int
@@ -135,27 +156,33 @@ type tile struct {
 	log     zerolog.Logger // names them by number: an ID may be a phone number
 	state   tileState
 	missing time.Time // since when they are not connected; zero while they are
+	since   time.Time // since when they are here and have the voice on the tile (tileUp), or have not
 	noGhost bool      // ErrNoGhost: no open until they left
-	fails   int       // in a row, for tileRetry
-	retry   time.Time // no open before
+	retry   backoff   // of the opens
 
 	// Of the open since tileOpening:
 	ctx    context.Context // cancelled to give the open up; the call may hold it, so also once it is hung up
 	cancel context.CancelFunc
 	call   MatrixCall
 	unmark func()
-	since  time.Time // tileUp's start
 }
 
-// showPeople starts the tiles of people; codec is the bot's ConnectMedia's.
-func showPeople(people People, join PersonJoin, codec media.VideoCodec, log zerolog.Logger) *tiles {
-	t := &tiles{people: people, join: join, codec: codec, log: log, stopping: make(chan struct{}),
+// gone reports whether they have left the call at now: missing for longer than a roster
+// flickers.
+func (x *tile) gone(now time.Time) bool {
+	return !x.missing.IsZero() && now.Sub(x.missing) >= tileGrace
+}
+
+// showPeople starts the tiles of people; own and codec (ConnectMedia's) are the call's.
+func showPeople(people People, join PersonJoin, own *ownTile, codec media.VideoCodec, log zerolog.Logger) *tiles {
+	t := &tiles{people: people, join: join, own: own, codec: codec, log: log, stopping: make(chan struct{}),
 		over: make(chan struct{}), ops: make(chan func()), all: map[Person]*tile{}}
 	go t.loop()
 	return t
 }
 
-// stop closes every tile with reason; over is closed when all are gone. Call it once.
+// stop closes every tile with reason; over is closed when all are gone. Call it once, and
+// then own's end, which is what leaves our own.
 func (t *tiles) stop(reason string) {
 	t.reason = reason
 	close(t.stopping)
@@ -168,7 +195,7 @@ func (t *tiles) loop() {
 	stopping, stopped := t.stopping, false
 	for {
 		t.pass(time.Now(), stopped)
-		if stopped && len(t.all) == 0 {
+		if stopped && len(t.all) == 0 && !t.moving {
 			return
 		}
 		select {
@@ -197,18 +224,21 @@ func (t *tiles) pass(now time.Time, stopped bool) {
 		in[who] = true
 		if t.all[who] == nil {
 			t.seen++
-			t.all[who] = &tile{who: who, log: t.log.With().Int("person", t.seen).Logger()}
+			t.all[who] = &tile{who: who, since: now, log: t.log.With().Int("person", t.seen).Logger()}
 		}
 	}
 	opening := 0
 	for who, x := range t.all {
 		switch {
 		case in[who]:
+			if x.gone(now) { // back while the old tile closes
+				x.since = now
+			}
 			x.missing = time.Time{}
 		case x.missing.IsZero():
 			x.missing = now
 		}
-		if stopped || !x.missing.IsZero() && now.Sub(x.missing) >= tileGrace {
+		if stopped || x.gone(now) {
 			switch x.state {
 			case tileNone:
 				delete(t.all, who)
@@ -223,11 +253,66 @@ func (t *tiles) pass(now time.Time, stopped bool) {
 		}
 	}
 	for _, who := range connected {
-		if x := t.all[who]; opening < maxOpening && x.state == tileNone && !x.noGhost && !now.Before(x.retry) {
+		if x := t.all[who]; opening < maxOpening && x.state == tileNone && !x.noGhost && !now.Before(x.retry.next) {
 			t.open(x)
 			opening++
 		}
 	}
+	if !stopped {
+		t.moveOwn(now)
+	}
+}
+
+// moveOwn hides our own tile once everyone here has theirs, and brings it back once someone
+// in the call has been without for tileLack, or nobody is left (m8b-plan D70). In between it
+// stays as it is, so it does not flap with people who come and go. Element plays our track
+// only while our tile is there: whoever gets on it meanwhile is not heard until one of the
+// two is up. The hiding waits for tileSettle, until what the last voice left on our track
+// has been played.
+func (t *tiles) moveOwn(now time.Time) {
+	if t.moving {
+		return
+	}
+	here, carried, lacking := 0, true, false
+	for _, x := range t.all {
+		if x.gone(now) {
+			continue
+		}
+		here++
+		if x.state != tileUp {
+			carried = false
+			lacking = lacking || x.missing.IsZero() && now.Sub(x.since) >= tileLack
+		} else if now.Sub(x.since) < tileSettle {
+			carried = false
+		}
+	}
+	hidden := t.own.isHidden()
+	switch {
+	case !hidden && here > 0 && carried:
+		t.moving = true
+		go func() {
+			t.own.hide()
+			t.ops <- func() { t.moving = false }
+		}()
+	case hidden && (here == 0 || lacking) && !now.Before(t.ownRetry.next):
+		t.moving = true
+		go func() {
+			err := t.own.show()
+			t.ops <- func() { t.shown(err) }
+		}()
+	}
+}
+
+// shown is the end of own's show.
+func (t *tiles) shown(err error) {
+	t.moving = false
+	if err == nil {
+		t.ownRetry = backoff{}
+		return
+	}
+	wait := t.ownRetry.again(time.Now())
+	t.log.Warn().Str(zerolog.ErrorFieldName, logid.Mask(err.Error())).Float64("retry_s", wait.Seconds()).
+		Msg("bringing our own tile back failed: whoever has none is not heard")
 }
 
 // open joins the call as x's ghost and connects the media; the person is on the bot's
@@ -309,13 +394,13 @@ func (t *tiles) failed(x *tile, err error) {
 	case errors.Is(err, ErrNoGhost):
 		x.noGhost = true
 		t.count(func(s *TileStats) { s.NoGhost++ })
-		x.log.Info().Msg("the room has no ghost for this person: they are heard on the bot's track")
+		x.log.Info().Bool("own_tile_hidden", t.own.isHidden()).Msg("the room has no ghost for this person: they are heard on the bot's track")
 	case given:
 	default:
-		wait := x.again(time.Now())
+		wait := x.retry.again(time.Now())
 		t.count(func(s *TileStats) { s.Failed++ })
 		x.log.Warn().Str(zerolog.ErrorFieldName, logid.Mask(err.Error())).Float64("retry_s", wait.Seconds()).
-			Msg("opening a person's tile failed: they are heard on the bot's track")
+			Bool("own_tile_hidden", t.own.isHidden()).Msg("opening a person's tile failed: they are heard on the bot's track")
 	}
 }
 
@@ -326,21 +411,13 @@ func (t *tiles) lost(x *tile, call MatrixCall) {
 	}
 	now := time.Now()
 	if now.Sub(x.since) > tileRetry[len(tileRetry)-1] {
-		x.fails = 0
+		x.retry.fails = 0
 	}
-	wait := x.again(now)
+	wait := x.retry.again(now)
 	t.count(func(s *TileStats) { s.Lost++ })
 	x.log.Warn().Str("reason", call.EndReason()).Float64("retry_s", wait.Seconds()).
-		Msg("a person's tile was lost: they are heard on the bot's track")
+		Bool("own_tile_hidden", t.own.isHidden()).Msg("a person's tile was lost: they are heard on the bot's track")
 	t.close(x, "the tile was lost")
-}
-
-// again counts a failure at now and returns how long the next open waits.
-func (x *tile) again(now time.Time) time.Duration {
-	wait := tileRetry[min(x.fails, len(tileRetry)-1)]
-	x.fails++
-	x.retry = now.Add(wait)
-	return wait
 }
 
 // close takes x's voice back, if the tile has it, and hangs the tile up. The tile stops
@@ -349,6 +426,7 @@ func (t *tiles) close(x *tile, reason string) {
 	if x.state == tileUp {
 		x.call.Play(nil)
 		x.who.Return()
+		x.since = time.Now()
 		t.count(func(*TileStats) { t.up-- })
 	}
 	x.state = tileClosing

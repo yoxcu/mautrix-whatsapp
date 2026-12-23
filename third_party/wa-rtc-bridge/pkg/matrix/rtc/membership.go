@@ -57,6 +57,16 @@ type MembershipStats struct {
 	LastError     string // of the most recent failure in the interval, masked (errText)
 }
 
+// Add sums o, the later interval, into s.
+func (s *MembershipStats) Add(o MembershipStats) {
+	s.Restarts += o.Restarts
+	s.RestartErrors += o.RestartErrors
+	s.Rejoins += o.Rejoins
+	if o.LastError != "" {
+		s.LastError = o.LastError
+	}
+}
+
 // Join cancels delayed leaves an earlier run left on the same state key, schedules the
 // delayed leave, sends the join content and restarts the leave right away (proving it
 // survived) and then every RestartEvery until Leave, in the order js-sdk uses. ctx
@@ -142,14 +152,11 @@ func (m *Membership) keepAlive(life context.Context) {
 	ctx, cancel := context.WithTimeout(life, keepAliveTimeout)
 	defer cancel()
 	var round MembershipStats // counted once the round is over
-	defer m.count(func(s *MembershipStats) {
-		s.Restarts += round.Restarts
-		s.RestartErrors += round.RestartErrors
-		s.Rejoins += round.Rejoins
-		if round.LastError != "" {
-			s.LastError = round.LastError
-		}
-	})
+	defer func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.acc.Add(round)
+	}()
 	fail := func(err error) {
 		if life.Err() != nil { // just Leave cutting a request short
 			return
@@ -323,12 +330,6 @@ func (m *Membership) delayed(ctx context.Context, delayID id.DelayID, action str
 		return fmt.Errorf("%s delayed leave: %w", action, err)
 	}
 	return nil
-}
-
-func (m *Membership) count(f func(*MembershipStats)) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	f(&m.acc)
 }
 
 // Leave stops the keep-alive and fires the delayed leave now, which removes it from

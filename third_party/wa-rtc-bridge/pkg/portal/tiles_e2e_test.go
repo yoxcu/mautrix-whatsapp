@@ -177,8 +177,10 @@ func (l *e2eLeg) People() bridge.People {
 var _ bridge.PeopleSource = (*e2eLeg)(nil)
 
 // e2eEar is a Matrix user in the room's call with real media: it says a tone and keeps every
-// frame it hears, by the sender's identity.
+// frame it gets, by the sender's identity.
 type e2eEar struct {
+	e     *e2eEnv
+	call  id.RoomID
 	room  *lk.Room
 	leave func() // its membership, then LiveKit
 
@@ -207,7 +209,7 @@ func (s earSink) WritePCM(pcm []float32) {
 func (e *e2eEnv) attend(t *testing.T, cli *mautrix.Client, room id.RoomID, device id.DeviceID, hz int) *e2eEar {
 	t.Helper()
 	key, _ := e.rawJoinAs(t, cli, room, device)
-	ear := &e2eEar{heard: map[string][]e2eFrame{}}
+	ear := &e2eEar{e: e, call: room, heard: map[string][]e2eFrame{}}
 	sfu := e.sfu(t, cli, room, device)
 	var err error
 	ear.room, err = lk.Join(t.Context(), lk.Options{URL: sfu.URL, Token: sfu.JWT,
@@ -227,8 +229,42 @@ func (e *e2eEnv) attend(t *testing.T, cli *mautrix.Client, room id.RoomID, devic
 	return ear
 }
 
-// frames are what identity sent from since on.
+// shown are the times from which identity had a membership in room's call and from which it
+// had none, in turn, as the room's events came.
+func (e *e2eEnv) shown(room id.RoomID, identity string) []time.Time {
+	at := strings.LastIndexByte(identity, ':')
+	key := rtc.StateKey(id.UserID(identity[:at]), id.DeviceID(identity[at+1:]), "10")
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out []time.Time
+	for _, m := range e.tapped {
+		if m.RoomID == room && *m.StateKey == key && (len(m.Content.Raw) > 0) == (len(out)%2 == 0) {
+			out = append(out, m.at)
+		}
+	}
+	return out
+}
+
+// shownAt reports whether times (shown's) have a membership at at.
+func shownAt(times []time.Time, at time.Time) bool {
+	n := 0
+	for _, t := range times {
+		if !t.After(at) {
+			n++
+		}
+	}
+	return n%2 == 1
+}
+
+// frames are what is heard of identity from since on: Element plays a track only while its
+// sender has a membership.
 func (r *e2eEar) frames(identity string, since time.Time) []e2eFrame {
+	times := r.e.shown(r.call, identity)
+	return slices.DeleteFunc(r.track(identity, since), func(f e2eFrame) bool { return !shownAt(times, f.at) })
+}
+
+// track is everything identity sent from since on.
+func (r *e2eEar) track(identity string, since time.Time) []e2eFrame {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	fs := r.heard[identity]
@@ -307,16 +343,41 @@ func (r *tilesRun) on(t *testing.T, identity string, i int, timeout time.Duratio
 	e2eWaitFor(t, fmt.Sprintf("person %d on %s", i, identity), timeout, func() bool { return r.bob.hears(identity, i) })
 }
 
+// bot reports whether the bot's tile is there.
+func (r *tilesRun) bot() bool {
+	return shownAt(r.e.shown(r.e.rooms["G"].ID, r.e.botIdentity()), time.Now())
+}
+
+// hides waits until the bot's tile is hidden, and is how often it has been.
+func (r *tilesRun) hides(t *testing.T, timeout time.Duration) int {
+	t.Helper()
+	e2eWaitFor(t, "the bot's tile to hide", timeout, func() bool { return !r.bot() })
+	return r.botMoves() / 2
+}
+
+// botMoves counts the bot's joins and leaves in this call.
+func (r *tilesRun) botMoves() int {
+	times := r.e.shown(r.e.rooms["G"].ID, r.e.botIdentity())
+	return len(slices.DeleteFunc(times, func(at time.Time) bool { return at.Before(r.start) }))
+}
+
 // clean checks d of what bob hears from now on: each of people's ghosts carries that person's
-// voice alone, and the bot's track exactly the voices of bots, which is silence for none.
+// voice alone, and the bot's track exactly the voices of bots. For none it is silent, and
+// the bot's tile hidden: from soon on, and then all the time.
 func (r *tilesRun) clean(t *testing.T, d time.Duration, people, bots []int) {
 	t.Helper()
-	from := time.Now()
+	if len(bots) == 0 {
+		r.hides(t, 4*time.Second)
+	}
+	from, moves := time.Now(), r.botMoves()
 	time.Sleep(d)
+	if n := r.botMoves(); n != moves || r.bot() != (len(bots) > 0) {
+		t.Errorf("the bot's tile joined or left %d times in %v; it is there: %v", n-moves, d, r.bot())
+	}
 	check := func(identity string, want ...int) {
 		t.Helper()
 		var pcm []float32
-		for _, f := range r.bob.frames(identity, from) {
+		for _, f := range r.bob.track(identity, from) {
 			pcm = append(pcm, f.pcm...)
 		}
 		secs := len(pcm) / media.SampleRate
@@ -343,41 +404,44 @@ func (r *tilesRun) clean(t *testing.T, d time.Duration, people, bots []int) {
 	check(r.e.botIdentity(), bots...)
 }
 
-// gaps are for how long bob heard each of people nowhere while they moved from the bot's
-// track to their tile, sorted; negative: both at once.
-func (r *tilesRun) gaps(t *testing.T, people []int, since time.Time) []time.Duration {
+// lost checks that bob missed none of people for longer than most at a time from since to now,
+// wherever they were: the longest time between two frames with their voice.
+func (r *tilesRun) lost(t *testing.T, people []int, since time.Time, most time.Duration) {
 	t.Helper()
 	var out []time.Duration
 	for _, i := range people {
-		var first, last time.Time
-		for _, f := range r.bob.frames(r.e.ghostID(i), since) {
-			if f.says(i) {
-				first = f.at
-				break
+		at := []time.Time{since, time.Now()}
+		for _, identity := range []string{r.e.botIdentity(), r.e.ghostID(i)} {
+			for _, f := range r.bob.frames(identity, since) {
+				if f.says(i) {
+					at = append(at, f.at)
+				}
 			}
 		}
-		for _, f := range r.bob.frames(r.e.botIdentity(), since) {
-			if f.says(i) {
-				last = f.at
-			}
+		slices.SortFunc(at, time.Time.Compare)
+		var gap time.Duration
+		for k := range at[1:] {
+			gap = max(gap, at[k+1].Sub(at[k]))
 		}
-		if first.IsZero() || last.IsZero() {
-			t.Errorf("person %d: on the bot until %v, on the tile from %v", i, last, first)
-			continue
+		out = append(out, gap.Round(time.Millisecond))
+		if gap > most {
+			t.Errorf("person %d was not heard for %v", i, gap)
 		}
-		out = append(out, (first.Sub(last) - 20*time.Millisecond).Round(time.Millisecond))
 	}
 	slices.Sort(out)
-	return out
+	t.Logf("not heard for at most: min %v, median %v, max %v of %d people", out[0], out[len(out)/2], out[len(out)-1], len(out))
 }
 
-// end ends the call by bob's leave and checks what it leaves behind. The far side heard bob
-// alone.
-func (r *tilesRun) end(t *testing.T, opened, noGhost int) {
+// end ends the call by bob's leave and checks what it leaves behind; the bot's tile was hidden
+// hides times. The far side heard bob alone, and all the time.
+func (r *tilesRun) end(t *testing.T, opened, noGhost, hides int) {
 	t.Helper()
 	r.bob.leave()
 	r.x.idle(t, r.e.rooms["G"].ID, 20*time.Second)
 	r.e.checkTiles(t, r.start, opened, noGhost)
+	if l := r.e.callOverLine(t, r.start); e2eCount(l["tiles_own_hides"]) != hides || l["rejoins"] != 0.0 || l["keepalive_errors"] != 0.0 {
+		t.Errorf("call over %v, want tiles_own_hides %d and no keep-alive trouble", l, hides)
+	}
 	others := []int{e2eSecondHz}
 	for i := range r.people {
 		others = append(others, tilesHz(i))
@@ -443,12 +507,13 @@ func TestE2ETiles(t *testing.T) {
 	f := &faults{}
 	x := e.newHub(t, f.client(e), nil, nil)
 	for _, n := range []int{1, 3, 8, tilesMost} {
-		t.Run(fmt.Sprintf("%d people: a tile each, the bot silent, WhatsApp hears you alone", n), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%d people: a tile each, the bot hidden, WhatsApp hears you alone", n), func(t *testing.T) {
 			e.testTiles(t, x, n)
 		})
 	}
 	t.Run("no ghost: heard on the bot; a failed ghost: there until the retry", func(t *testing.T) { e.testTileFails(t, x, f) })
 	t.Run("leave and return, also during the close", func(t *testing.T) { e.testTileReturns(t, x, f) })
+	t.Run("the bot's tile: back for an outsider and for nobody, hung up while hidden", func(t *testing.T) { e.testBotTile(t, x) })
 	t.Run("a killed tile connection", func(t *testing.T) { e.testTileLost(t, x) })
 	t.Run("burst: people come and go", func(t *testing.T) { e.testTileBurst(t, x) })
 	t.Run("detach with 31 tiles, one of them stuck", func(t *testing.T) { e.testTileStuck(t, x, f) })
@@ -458,7 +523,7 @@ func TestE2ETiles(t *testing.T) {
 }
 
 // testTiles: n people connect at once. Each gets a tile with their voice alone, the bot falls
-// silent, and nobody is heard twice or lost for long meanwhile. With three, alice is in the
+// silent and hides, and nobody is lost for long meanwhile. With three, alice is in the
 // call as well, invited by hand: she hears the tiles, and WhatsApp never hears her.
 func (e *e2eEnv) testTiles(t *testing.T, x *e2eHub, n int) {
 	r := e.tilesCall(t, x, n)
@@ -470,14 +535,12 @@ func (e *e2eEnv) testTiles(t *testing.T, x *e2eHub, n int) {
 		r.onTile(t, i, 60*time.Second)
 	}
 	t.Logf("%d people: the last tile is heard %v after the accept", n, time.Since(r.accepted).Round(10*time.Millisecond))
+	last := time.Now()
+	r.hides(t, 4*time.Second)
+	t.Logf("%d people: the bot's tile is hidden %v later", n, time.Since(last).Round(10*time.Millisecond))
 	r.clean(t, 5*time.Second, upTo(n), nil)
-	gaps := r.gaps(t, upTo(n), r.accepted)
-	if len(gaps) > 0 {
-		t.Logf("%d people: heard nowhere during the hand-over: min %v, median %v, max %v", n, gaps[0], gaps[len(gaps)/2], gaps[len(gaps)-1])
-		if gaps[len(gaps)-1] > 600*time.Millisecond { // 1.1 s if the voice moves once the tile is bound
-			t.Error("a person's speech was lost at the hand-over")
-		}
-	}
+	// 1.1 s if the voice moves once the tile is bound.
+	r.lost(t, upTo(n), r.accepted, 600*time.Millisecond)
 	if alice != nil {
 		for i := range n {
 			if !alice.hears(e.ghostID(i), i) {
@@ -488,19 +551,19 @@ func (e *e2eEnv) testTiles(t *testing.T, x *e2eHub, n int) {
 	}
 	if n == tilesMost {
 		for user, m := range e.present(t, e.rooms["G"].ID) {
-			if !m.Active && user != e.second.UserID {
+			if !m.Active && user != e.second.UserID && user != e.botID {
 				t.Errorf("%s has no membership", user)
 			}
 		}
 	}
 	left := time.Now()
-	r.end(t, n, 0)
+	r.end(t, n, 0, 1)
 	t.Logf("%d people: the call and its tiles were over %v after bob left", n, (time.Since(left) - e2ePause).Round(10*time.Millisecond))
 }
 
 // testTileFails: of three people, the first one's ghost gets no LiveKit token once, the third
 // has no ghost in the room. Both are heard on the bot; the first moves to a tile after the
-// retry, the third stays and never joins the room.
+// retry, the third stays and never joins the room, and so does the bot's tile.
 func (e *e2eEnv) testTileFails(t *testing.T, x *e2eHub, f *faults) {
 	outsider := tilesPerson(2)
 	e.res.mu.Lock()
@@ -529,7 +592,7 @@ func (e *e2eEnv) testTileFails(t *testing.T, x *e2eHub, f *faults) {
 		t.Errorf("tried again %v after the failure", d)
 	}
 	r.clean(t, 4*time.Second, []int{0, 1}, []int{2})
-	r.end(t, 2, 1)
+	r.end(t, 2, 1, 0)
 	if l := e.callOverLine(t, r.start); e2eCount(l["tiles_failed"]) != 1 {
 		t.Errorf("call over %v, want tiles_failed 1", l)
 	}
@@ -548,12 +611,14 @@ func (r *tilesRun) memberEvent(t *testing.T, i int) (id.EventID, bool) {
 
 // testTileReturns: a person gone for 2 s keeps their tile (rosters flicker), one gone for
 // longer loses it and gets a new one when they return, also when they return while the old one
-// is still leaving. The others' tiles stay.
+// is still leaving. The others' tiles stay, and the bot's is hidden until one who returned has
+// been without for 5 s.
 func (e *e2eEnv) testTileReturns(t *testing.T, x *e2eHub, f *faults) {
 	r := e.tilesCall(t, x, 3)
 	for i := range 3 {
 		r.onTile(t, i, 20*time.Second)
 	}
+	r.hides(t, 4*time.Second)
 	first, _ := r.memberEvent(t, 0)
 	other, _ := r.memberEvent(t, 1)
 	r.leg.people.exit(r.people[0])
@@ -570,6 +635,9 @@ func (e *e2eEnv) testTileReturns(t *testing.T, x *e2eHub, f *faults) {
 	e2eWaitFor(t, "the tile of who left to go", 15*time.Second, gone)
 	r.leg.people.enter(r.people[0])
 	r.onTile(t, 0, 15*time.Second)
+	if n := r.botMoves(); n != 2 {
+		t.Errorf("the bot joined and left %d times, want a join and the hiding", n)
+	}
 
 	// Again, with the leave held back until they have returned.
 	left, back := make(chan struct{}), make(chan struct{})
@@ -592,15 +660,65 @@ func (e *e2eEnv) testTileReturns(t *testing.T, x *e2eHub, f *faults) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("the tile of who left never closed")
 	}
+	returned := time.Now()
 	r.leg.people.enter(r.people[0])
-	r.onBot(t, 0, 5*time.Second)
+	r.onBot(t, 0, 10*time.Second)
+	if d := time.Since(returned); d < 5*time.Second {
+		t.Errorf("the bot's tile was back after %v", d)
+	}
 	close(back)
 	r.onTile(t, 0, 15*time.Second)
 	r.clean(t, 4*time.Second, upTo(3), nil)
 	if now, _ := r.memberEvent(t, 1); now != other {
 		t.Error("another person's tile was touched")
 	}
-	r.end(t, 5, 0)
+	r.end(t, 5, 0, 2)
+}
+
+// testBotTile: the bot's tile comes back for someone without a ghost, who joined the running
+// call, hides once they have left, and comes back when nobody is left; whoever returns then is
+// heard at once. The others are heard all the time, and bob to the end, which comes while it
+// is hidden.
+func (e *e2eEnv) testBotTile(t *testing.T, x *e2eHub) {
+	outsider := tilesPerson(2)
+	e.res.mu.Lock()
+	delete(e.res.members, outsider)
+	e.res.mu.Unlock()
+	defer func() { e.res.mu.Lock(); e.res.members[outsider] = e.tilesGhost(2); e.res.mu.Unlock() }()
+	r := e.tilesCall(t, x, 3)
+	r.onBot(t, 2, 5*time.Second)
+	r.leg.people.exit(r.people[2])
+	r.onTile(t, 0, 15*time.Second)
+	r.onTile(t, 1, 15*time.Second)
+	r.hides(t, 10*time.Second)
+
+	from := time.Now()
+	r.leg.people.enter(r.people[2])
+	r.onBot(t, 2, 10*time.Second)
+	t.Logf("a newcomer without a ghost is heard after %v", time.Since(from).Round(10*time.Millisecond))
+	r.clean(t, 4*time.Second, upTo(2), []int{2})
+	r.leg.people.exit(r.people[2])
+	left := time.Now()
+	r.hides(t, 10*time.Second)
+	t.Logf("the bot's tile is hidden %v after they left", time.Since(left).Round(10*time.Millisecond))
+	r.clean(t, 4*time.Second, upTo(2), nil)
+	r.lost(t, upTo(2), from, 300*time.Millisecond)
+
+	r.leg.people.exit(r.people[:2]...)
+	e2eWaitFor(t, "the bot's tile to be back", 10*time.Second, r.bot)
+	times := e.shown(e.rooms["G"].ID, e.botIdentity())
+	for i := range 2 {
+		gone := e.shown(e.rooms["G"].ID, e.ghostID(i))
+		t.Logf("nobody is left: the bot's tile is back %v after ghost %d's went", times[len(times)-1].Sub(gone[len(gone)-1]).Round(time.Millisecond), i)
+	}
+	time.Sleep(2 * time.Second)
+	back := time.Now()
+	r.leg.people.enter(r.people[:2]...)
+	r.onTile(t, 0, 15*time.Second)
+	r.onTile(t, 1, 15*time.Second)
+	r.clean(t, 4*time.Second, upTo(2), nil)
+	r.lost(t, upTo(2), back, 600*time.Millisecond)
+	r.end(t, 4, 2, 3)
 }
 
 // livekit is the SFU's admin API and the LiveKit room of G.
@@ -623,45 +741,40 @@ func (e *e2eEnv) livekit(t *testing.T) (*lksdk.RoomServiceClient, string) {
 	return nil, ""
 }
 
-// testTileLost: the SFU throws one tile out. The person is on the bot at once and back on a
-// tile after the retry, and nobody else notices.
+// testTileLost: the SFU throws one tile out. The person's voice is on the bot's track at once
+// and back on a tile after the retry; that is too soon for the bot's tile to come back, so
+// they are not heard in between. Nobody else notices.
 func (e *e2eEnv) testTileLost(t *testing.T, x *e2eHub) {
 	r := e.tilesCall(t, x, 3)
 	for i := range 3 {
 		r.onTile(t, i, 20*time.Second)
 	}
+	r.hides(t, 4*time.Second)
 	rs, room := e.livekit(t)
 	killed := time.Now()
 	if _, err := rs.RemoveParticipant(t.Context(), &livekit.RoomParticipantIdentity{Room: room, Identity: e.ghostID(0)}); err != nil {
 		t.Fatal(err)
 	}
-	r.onBot(t, 0, 5*time.Second)
-	for _, fr := range r.bob.frames(e.botIdentity(), killed) {
-		if fr.says(0) {
-			t.Logf("heard on the bot %v after the kill", fr.at.Sub(killed).Round(time.Millisecond))
-			break
-		}
-	}
+	var onBot []e2eFrame // the bot's track, which nobody plays now
+	e2eWaitFor(t, "the voice on the bot's track", 5*time.Second, func() bool {
+		onBot = slices.DeleteFunc(r.bob.track(e.botIdentity(), killed), func(f e2eFrame) bool { return !f.says(0) })
+		return len(onBot) > 0
+	})
+	t.Logf("on the bot's track %v after the kill", onBot[0].at.Sub(killed).Round(time.Millisecond))
+	e2eWaitFor(t, "the old tile to fall silent", 5*time.Second, func() bool { return !r.bob.hears(e.ghostID(0), 0) })
 	r.onTile(t, 0, 15*time.Second)
 	t.Logf("back on a tile %v after the kill", time.Since(killed).Round(10*time.Millisecond))
+	r.lost(t, []int{0}, killed.Add(-time.Second), 6*time.Second)
+	r.lost(t, []int{1, 2}, killed.Add(-time.Second), 500*time.Millisecond)
 	r.clean(t, 4*time.Second, upTo(3), nil)
-	for _, i := range []int{1, 2} {
-		quiet := killed
-		for _, fr := range r.bob.frames(e.ghostID(i), killed) {
-			if d := fr.at.Sub(quiet); d > 500*time.Millisecond {
-				t.Errorf("person %d was not heard for %v", i, d)
-			}
-			quiet = fr.at
-		}
-	}
-	r.end(t, 4, 0)
+	r.end(t, 4, 0, 1)
 	if l := e.callOverLine(t, r.start); e2eCount(l["tiles_lost"]) != 1 {
 		t.Errorf("call over %v, want tiles_lost 1", l)
 	}
 }
 
 // testTileBurst: for 12 s eight people come and go, each at a pace of their own; then those
-// who are there have a tile each and the others none.
+// who are there have a tile each and the others none. The bot's tile does not flap with them.
 func (e *e2eEnv) testTileBurst(t *testing.T, x *e2eHub) {
 	r := e.tilesCall(t, x, 8)
 	in := make([]bool, 8)
@@ -711,7 +824,10 @@ func (e *e2eEnv) testTileBurst(t *testing.T, x *e2eHub) {
 	x.idle(t, e.rooms["G"].ID, 20*time.Second)
 	l := e.callOverLine(t, r.start)
 	e.checkTiles(t, r.start, e2eCount(l["tiles_opened"]), 0)
-	t.Logf("call over: tiles_opened %v, tiles_failed %v", l["tiles_opened"], l["tiles_failed"])
+	t.Logf("call over: tiles_opened %v, tiles_failed %v, tiles_own_hides %v", l["tiles_opened"], l["tiles_failed"], l["tiles_own_hides"])
+	if n := e2eCount(l["tiles_own_hides"]); n < 1 || n > 2 {
+		t.Errorf("the bot's tile hid %d times", n)
+	}
 	if e2eCount(l["tiles_failed"]) != 0 {
 		t.Error("a tile failed")
 	}
@@ -731,13 +847,14 @@ func (e *e2eEnv) active(t *testing.T) []id.UserID {
 }
 
 // testTileStuck: the bridge shuts down (Detach) in a call with 31 tiles, one of which gets no
-// answer from the homeserver any more. Detach keeps its 3 s, by when the bot and the 30 others
-// have left; the stuck one follows once it is answered.
+// answer from the homeserver any more. Detach keeps its 3 s, by when the 30 others have left,
+// and the bot, whose tile is hidden, has nothing to leave; the stuck one follows once it is answered.
 func (e *e2eEnv) testTileStuck(t *testing.T, x *e2eHub, f *faults) {
 	r := e.tilesCall(t, x, tilesMost)
 	for i := range tilesMost {
 		r.onTile(t, i, 60*time.Second)
 	}
+	r.hides(t, 4*time.Second)
 	stuck, release := e.tilesGhost(7), make(chan struct{})
 	f.set(func(r *http.Request) (*http.Response, error) {
 		if as(r) == stuck {
@@ -860,8 +977,8 @@ func TestE2ETilesChild(t *testing.T) {
 	time.Sleep(5 * time.Minute) // until the kill
 }
 
-// testTilesKilled: a bridge process with 31 tiles is killed (kill -9). The next one's sweep
-// clears all 32 memberships before their delayed leaves would, and the next call works, on the
+// testTilesKilled: a bridge process with 31 tiles and the bot's hidden is killed (kill -9). The
+// next one's sweep, which has the bot's marker as well, clears all 31 memberships before their delayed leaves would, and the next call works, on the
 // same state keys and LiveKit identities.
 func (e *e2eEnv) testTilesKilled(t *testing.T) {
 	g := e.rooms["G"]
@@ -895,6 +1012,7 @@ func (e *e2eEnv) testTilesKilled(t *testing.T) {
 	for i := range tilesMost {
 		e2eWaitFor(t, fmt.Sprintf("person %d's tile", i), 60*time.Second, func() bool { return bob.hears(e.ghostID(i), i) })
 	}
+	e2eWaitFor(t, "the bot's tile to hide", 4*time.Second, func() bool { return !shownAt(e.shown(g.ID, e.botIdentity()), time.Now()) })
 	time.Sleep(5 * time.Second) // each delayed leave restarted once more
 	e.forward.Store(nil)
 	if err := cmd.Process.Kill(); err != nil {
@@ -902,8 +1020,8 @@ func (e *e2eEnv) testTilesKilled(t *testing.T) {
 	}
 	_ = cmd.Wait()
 	killed := time.Now()
-	if n := len(e.active(t)); n != tilesMost+2 {
-		t.Fatalf("%d in the call right after the kill, want 31 ghosts, the bot and bob", n)
+	if n := len(e.active(t)); n != tilesMost+1 {
+		t.Fatalf("%d in the call right after the kill, want 31 ghosts and bob", n)
 	}
 	e.kv.m, err = kv.load()
 	if err != nil {
@@ -916,7 +1034,7 @@ func (e *e2eEnv) testTilesKilled(t *testing.T) {
 	x := e.newHub(t, e.as.NewMautrixClient, nil, nil) // waits for the sweep
 	took := time.Since(restart)
 	left := e.active(t)
-	t.Logf("the sweep of 32 memberships took %v and was over %v after the kill", took.Round(time.Millisecond),
+	t.Logf("the sweep of 31 memberships took %v and was over %v after the kill", took.Round(time.Millisecond),
 		time.Since(killed).Round(time.Millisecond))
 	if since := time.Since(killed); since > rtc.DelayedLeave-2*rtc.RestartEvery {
 		t.Errorf("%v after the kill the delayed leaves may have done the sweep's work", since)
@@ -934,7 +1052,7 @@ func (e *e2eEnv) testTilesKilled(t *testing.T) {
 		r.onTile(t, i, 20*time.Second)
 	}
 	r.clean(t, 5*time.Second, upTo(3), nil)
-	r.end(t, 3, 0)
+	r.end(t, 3, 0, 1)
 	x.h.Detach(x.l.key)
 }
 

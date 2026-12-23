@@ -262,6 +262,7 @@ type totals struct {
 	keepAliveErrors int           // failed delayed-leave keep-alive requests
 	rejoins         int           // memberships re-sent after they were found gone
 	tiles           TileStats     // the tiles of the far side's people
+	hides           int           // of our own tile behind them
 	video           videoTotals
 }
 
@@ -389,7 +390,7 @@ func (r *callState) over() {
 		Int("rejoins", t.rejoins)
 	if p := t.tiles; p != (TileStats{}) {
 		e.Int("tiles_opened", p.Opened).Int("tiles_most", p.Most).Int("tiles_failed", p.Failed).
-			Int("tiles_lost", p.Lost).Int("tiles_no_ghost", p.NoGhost)
+			Int("tiles_lost", p.Lost).Int("tiles_no_ghost", p.NoGhost).Int("tiles_own_hides", t.hides)
 	}
 	v := t.video
 	e.Bool("lk_camera_published", v.lkPublished).Bool("lk_camera_bound", v.lkBound)
@@ -764,6 +765,7 @@ func (r *callState) stats(now time.Time) Stats {
 	r.totals.keepAliveErrors += s.Matrix.Membership.RestartErrors
 	r.totals.rejoins += s.Matrix.Membership.Rejoins
 	r.totals.tiles.Add(s.Matrix.Tiles)
+	r.totals.hides += s.Matrix.Hides
 	r.totals.video.add(s)
 	if r.o.OnStats != nil {
 		r.o.OnStats(now, s)

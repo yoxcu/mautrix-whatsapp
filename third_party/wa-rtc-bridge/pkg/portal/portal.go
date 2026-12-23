@@ -174,7 +174,7 @@ func (r Room) group() bool { return r.Peer.Server == types.GroupServer }
 
 // identity is the call identity (m8-plan D45): the contact's ghost in a DM portal, the
 // bridge bot in a group portal, which hears you and carries the voices of the people
-// without a tile (portalRoom.joinPerson). It joins the call and posts the core's notices.
+// without a tile (portalRoom.joinPerson), and whose own tile hides when there are none. It joins the call and posts the core's notices.
 func (r Room) identity(bot id.UserID) (id.UserID, id.DeviceID) {
 	if r.group() {
 		return bot, BotDevice

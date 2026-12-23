@@ -141,6 +141,7 @@ func newTestCall(t *testing.T, cli *mautrix.Client, members []id.UserID) (*matri
 	}
 	o := &order{}
 	c := newMatrixCall(cli, "!room:hs", &rtc.RoomInfo{Members: members}, fakeMembership{o}, VideoBridged, zerolog.Nop())
+	c.own.join = func(context.Context) (membership, error) { o.add("join"); return fakeMembership{o}, nil }
 	l := newFakeLK(o)
 	c.lk = l
 	go c.watch()
@@ -218,7 +219,8 @@ func TestMatrixLeaveErrorMasked(t *testing.T) {
 	for _, superseded := range []bool{false, true} {
 		c, l, o := newTestCall(t, nil, nil)
 		var log bytes.Buffer
-		c.log, c.mem = zerolog.New(&log), failingMembership{fakeMembership{o}}
+		c.log = zerolog.New(&log)
+		c.own = newOwnTile(failingMembership{fakeMembership{o}}, c.log)
 		if superseded {
 			l.disconnect("DUPLICATE_IDENTITY", true)
 			waitDone(t, c)

@@ -96,7 +96,13 @@ type e2eEnv struct {
 	groupGhosts    []id.UserID // setupGroup's, in its order
 
 	mu     sync.Mutex
-	tapped []*event.Event // bob's call.member events as the appservice got them
+	tapped []tappedMember // the call.member events as the appservice got them
+}
+
+// tappedMember is a call.member event and when it came.
+type tappedMember struct {
+	*event.Event
+	at time.Time
 }
 
 // e2eHub is a hub with loginA attached on a fake session.
@@ -212,9 +218,9 @@ func (e *e2eEnv) startAppservice(t *testing.T) {
 	ep.ExecMode = appservice.Sync
 	for _, typ := range eventTypes {
 		ep.On(typ, func(ctx context.Context, evt *event.Event) {
-			if evt.Type.Type == rtc.CallMemberType && evt.Sender == e.human.UserID {
+			if evt.Type.Type == rtc.CallMemberType {
 				e.mu.Lock()
-				e.tapped = append(e.tapped, evt)
+				e.tapped = append(e.tapped, tappedMember{evt, time.Now()})
 				e.mu.Unlock()
 			}
 			if h := e.cur.Load(); h != nil {
@@ -918,8 +924,8 @@ func (e *e2eEnv) testReplay(t *testing.T, x *e2eHub) {
 	e.mu.Lock()
 	var join *event.Event
 	for _, evt := range slices.Backward(e.tapped) {
-		if len(evt.Content.Raw) > 0 {
-			join = evt
+		if evt.Sender == e.human.UserID && len(evt.Content.Raw) > 0 {
+			join = evt.Event
 			break
 		}
 	}

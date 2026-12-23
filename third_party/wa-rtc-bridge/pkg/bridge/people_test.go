@@ -27,6 +27,7 @@ import (
 // for each step's outcome.
 type crowd struct {
 	order
+	own     *order // the call's own: "leave" when its tile hides, "join" when it is back
 	changed chan struct{}
 
 	mu       sync.Mutex
@@ -200,8 +201,8 @@ func crowdTest(t *testing.T, f func(t *testing.T, c *crowd, bot *matrixCall, log
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		c, logs := newCrowd(), &logBuf{}
-		bot, _, _ := newTestCall(t, nil, nil)
-		bot.log = zerolog.New(logs)
+		bot, _, own := newTestCall(t, nil, nil)
+		c.own, bot.log, bot.own.log = own, zerolog.New(logs), zerolog.New(logs)
 		bot.person, bot.codec = c.join, media.VP8
 		bot.ShowPeople(c)
 		f(t, c, bot, logs)
@@ -648,9 +649,20 @@ func TestConnectPeople(t *testing.T) {
 	}
 }
 
-// JoinCall hands WithCallers' and WithPeople's functions to the call it joins.
+// JoinCall hands WithCallers' and WithPeople's functions to the call it joins, and its own
+// tile what it needs to leave and join again: the same content on the same state key.
 func TestWithPeople(t *testing.T) {
+	var mu sync.Mutex
+	var sent []string // the call.member requests: the joins with path and content, and "leave"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/state/org.matrix.msc3401.call.member/") {
+			sent = append(sent, r.URL.Path+" "+string(body))
+		} else if strings.HasSuffix(r.URL.Path, "/delayed_events/d1/send") {
+			sent = append(sent, "leave")
+		}
+		mu.Unlock()
 		switch {
 		case r.URL.Path == "/_matrix/client/versions":
 			io.WriteString(w, `{"versions":["v1.11"],"unstable_features":{"org.matrix.msc4140":true,"org.matrix.msc4143":true}}`)
@@ -691,18 +703,30 @@ func TestWithPeople(t *testing.T) {
 		if c := call.(*matrixCall); (c.person != nil) != tc.want || (c.callers != nil) != tc.want {
 			t.Errorf("want %v: person %v callers %v", tc.want, c.person != nil, c.callers != nil)
 		}
+		own := call.(*matrixCall).own
+		own.hide()
+		if err := own.show(); err != nil {
+			t.Error(err)
+		}
+		own.hide()
 		call.Hangup("over")
+		mu.Lock()
+		if len(sent) != 4 || !strings.Contains(sent[0], `"m.call"`) || sent[1] != "leave" || sent[2] != sent[0] || sent[3] != "leave" {
+			t.Errorf("sent %q, want a join, a leave and both again", sent)
+		}
+		sent = nil
+		mu.Unlock()
 	}
 }
 
 // The call over line has the tiles' totals, and none of their fields for a call without
 // tiles.
 func TestCallOverTiles(t *testing.T) {
-	keys := []string{"tiles_opened", "tiles_most", "tiles_failed", "tiles_lost", "tiles_no_ghost"}
-	for _, stats := range []TileStats{{}, {Opened: 5, Most: 4, Failed: 3, Lost: 2, NoGhost: 1}} {
+	keys := []string{"tiles_opened", "tiles_most", "tiles_failed", "tiles_lost", "tiles_no_ghost", "tiles_own_hides"}
+	for _, stats := range []TileStats{{}, {Opened: 6, Most: 5, Failed: 4, Lost: 3, NoGhost: 2}} {
 		o, logs := logged()
 		r := newRun()
-		r.call.stats.Tiles = stats
+		r.call.stats.Tiles, r.call.stats.Hides = stats, 1
 		r.dialOut(o, nil, nil)
 		r.rang(t)
 		r.events <- joined(alice, key1)
@@ -717,7 +741,7 @@ func TestCallOverTiles(t *testing.T) {
 				if ok {
 					t.Errorf("%s without tiles: %v", key, line)
 				}
-			} else if v != float64(5-i) {
+			} else if v != float64(6-i) {
 				t.Errorf("%s = %v", key, v)
 			}
 		}
