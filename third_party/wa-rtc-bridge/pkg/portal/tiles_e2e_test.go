@@ -676,9 +676,9 @@ func (e *e2eEnv) testTileReturns(t *testing.T, x *e2eHub, f *faults) {
 	r.end(t, 5, 0, 2)
 }
 
-// testBotTile: the bot's tile comes back for someone without a ghost, who joined the running
-// call, hides once they have left, and comes back when nobody is left; whoever returns then is
-// heard at once. The others are heard all the time, and bob to the end, which comes while it
+// testBotTile: the bot's tile comes back at once for someone without a ghost, who joined the
+// running call, stays while the roster flickers, hides once they have left, and comes back
+// when nobody is left; whoever returns then is heard at once. The others are heard all the time, and bob to the end, which comes while it
 // is hidden.
 func (e *e2eEnv) testBotTile(t *testing.T, x *e2eHub) {
 	outsider := tilesPerson(2)
@@ -695,8 +695,18 @@ func (e *e2eEnv) testBotTile(t *testing.T, x *e2eHub) {
 
 	from := time.Now()
 	r.leg.people.enter(r.people[2])
-	r.onBot(t, 2, 10*time.Second)
+	r.onBot(t, 2, 3*time.Second)
 	t.Logf("a newcomer without a ghost is heard after %v", time.Since(from).Round(10*time.Millisecond))
+	moves := r.botMoves()
+	for range 3 {
+		r.leg.people.exit(r.people[2])
+		time.Sleep(time.Second)
+		r.leg.people.enter(r.people[2])
+		time.Sleep(time.Second)
+	}
+	if n := r.botMoves(); n != moves {
+		t.Errorf("the bot's tile joined or left %d times while the roster flickered", n-moves)
+	}
 	r.clean(t, 4*time.Second, upTo(2), []int{2})
 	r.leg.people.exit(r.people[2])
 	left := time.Now()
@@ -796,7 +806,7 @@ func (e *e2eEnv) testGhostLeaves(t *testing.T, x *e2eHub) {
 	if _, err := ghost.LeaveRoom(t.Context(), room); err != nil {
 		t.Fatal(err)
 	}
-	r.onBot(t, 0, 10*time.Second)
+	r.onBot(t, 0, 5*time.Second) // the tile's first retry finds no ghost
 	t.Logf("on the bot's tile %v after the ghost left the room", time.Since(left).Round(10*time.Millisecond))
 	r.clean(t, 4*time.Second, []int{1, 2}, []int{0})
 	r.lost(t, []int{1, 2}, left.Add(-time.Second), 500*time.Millisecond)

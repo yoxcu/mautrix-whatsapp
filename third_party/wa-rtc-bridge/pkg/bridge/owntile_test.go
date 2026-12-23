@@ -72,11 +72,17 @@ func TestOwnTileHides(t *testing.T) {
 	})
 }
 
-// It comes back once someone in the call has been without a tile for tileLack, hides again
-// when they are gone, and comes back when nobody is left.
+// It comes back once someone in the call has been without a tile for tileLack, though the
+// next try may give them one, hides again when they are gone, and comes back when nobody is
+// left.
 func TestOwnTileReturns(t *testing.T) {
 	crowdTest(t, func(t *testing.T, c *crowd, bot *matrixCall, logs *logBuf) {
-		c.noGhost("B")
+		c.onJoin = func(_ context.Context, name string, _ int) error {
+			if name == "B" {
+				return errors.New("503")
+			}
+			return nil
+		}
 		a, b := c.person("A"), c.person("B")
 		c.enter(a)
 		time.Sleep(3 * time.Second)
@@ -86,7 +92,7 @@ func TestOwnTileReturns(t *testing.T) {
 		c.wantOwn(t, "B is new", "leave")
 		time.Sleep(time.Second)
 		c.wantOwn(t, "B has no tile", "leave", "join")
-		if l := logs.line("the room has no ghost for this person: they are heard on the bot's track"); l["own_tile_hidden"] != true {
+		if l := logs.lines("opening a person's tile failed: they are heard on the bot's track")[0]; l["own_tile_hidden"] != true {
 			t.Errorf("B's line %v", l)
 		}
 		time.Sleep(time.Minute)
@@ -109,6 +115,71 @@ func TestOwnTileReturns(t *testing.T) {
 	})
 }
 
+// Someone without a ghost gets no tile, so it comes back for them as soon as that is known.
+// It does not blink with them: a roster that flickers, before the answer or after it, brings
+// it back once, and a short visit once, until they have been gone for tileGrace. A visit that
+// is over before the answer does not.
+func TestOwnTileNoGhost(t *testing.T) {
+	crowdTest(t, func(t *testing.T, c *crowd, _ *matrixCall, logs *logBuf) {
+		const lookup = 300 * time.Millisecond
+		c.onJoin = func(_ context.Context, name string, _ int) error {
+			if name == "B" {
+				time.Sleep(lookup)
+				return ErrNoGhost
+			}
+			return nil
+		}
+		b := c.person("B")
+		c.enter(c.person("A"))
+		time.Sleep(3 * time.Second)
+		want := []string{"leave"}
+		c.wantOwn(t, "everyone has a tile", want...)
+
+		c.enter(b)
+		time.Sleep(lookup / 3)
+		c.leave(b)
+		time.Sleep(time.Minute)
+		c.wantOwn(t, "B left before the answer", want...)
+
+		c.enter(b)
+		time.Sleep(lookup - time.Millisecond)
+		c.wantOwn(t, "no answer yet", want...)
+		time.Sleep(time.Millisecond)
+		want = append(want, "join")
+		c.wantOwn(t, "B has no ghost", want...)
+		if l := logs.lines("the room has no ghost for this person: they are heard on the bot's track")[1]; l["own_tile_hidden"] != true {
+			t.Errorf("B's line %v", l)
+		}
+		for i := range 50 {
+			c.leave(b)
+			time.Sleep(time.Duration(i) * tileGrace / 50)
+			c.enter(b)
+			time.Sleep(time.Duration(i%7) * time.Second / 2)
+		}
+		c.wantOwn(t, "a flickering roster", want...)
+
+		c.leave(b)
+		for range 5 {
+			time.Sleep(tileGrace - time.Millisecond)
+			c.wantOwn(t, "B may be back", want...)
+			time.Sleep(time.Second)
+			want = append(want, "leave")
+			c.wantOwn(t, "B left", want...)
+			time.Sleep(time.Minute)
+			c.enter(b)
+			time.Sleep(lookup - time.Millisecond)
+			c.leave(b)
+			time.Sleep(time.Second)
+			c.wantOwn(t, "B was gone at the answer", want...)
+			c.enter(b)
+			want = append(want, "join")
+			c.wantOwn(t, "B is back", want...)
+			time.Sleep(time.Second / 2)
+			c.leave(b)
+		}
+	})
+}
+
 // It stays hidden while people come and go: with a tile up within tileLack, without one for
 // a shorter visit, missing from the roster for less than tileGrace, or with a tile that was
 // lost and is back after the first retry.
@@ -119,7 +190,7 @@ func TestOwnTileSteadyHidden(t *testing.T) {
 				time.Sleep(4 * time.Second)
 			}
 			if name == "short" {
-				return ErrNoGhost
+				return errors.New("503")
 			}
 			return nil
 		}
@@ -301,8 +372,7 @@ func TestOwnTileErrors(t *testing.T) {
 }
 
 // However long the homeserver was away, our own tile is back at most ownRetry after it, and a
-// failure for someone who has left since does not hold it up for the next one: they wait for
-// tileLack, as ever.
+// failure for someone who has left since does not hold it up for the next one for longer.
 func TestOwnTileAfterOutage(t *testing.T) {
 	const tick = time.Second // the loop's
 	crowdTest(t, func(t *testing.T, c *crowd, bot *matrixCall, _ *logBuf) {
@@ -336,9 +406,7 @@ func TestOwnTileAfterOutage(t *testing.T) {
 		time.Sleep(tileGrace)
 		down.Store(false)
 		c.enter(d)
-		time.Sleep(tileLack - tick)
-		c.wantOwn(t, "D is new", "leave", "join", "leave")
-		time.Sleep(2 * tick)
+		time.Sleep(tileLack + tick) // not ownRetry, which could grow
 		c.wantOwn(t, "D has no tile", "leave", "join", "leave", "join")
 	})
 }

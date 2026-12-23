@@ -80,10 +80,10 @@ const (
 	tileBound  = 10 * time.Second // how long a tile's published track may take to be bound
 	tileHeard  = 3 * time.Second  // and then to reach a first listener, if anyone listens
 	tileSettle = time.Second      // how long everyone's tile must have had their voice before our own hides
-	tileLack   = 5 * time.Second  // how long someone may be without a tile before our own comes back
+	tileLack   = 5 * time.Second  // how long someone whose tile opens or was lost may be without before our own comes back
 	// ownRetry is the wait after our own failed to come back: always the same, since nothing
-	// else carries whoever needs it, and not longer than tileLack, so that a failure for
-	// someone who has left since never holds it up for the next one.
+	// else carries whoever needs it. A failure for someone who has left since may hold it up
+	// for the next one, but no longer than the wait for a tile would.
 	ownRetry = tileLack
 )
 
@@ -293,11 +293,12 @@ func (t *tiles) pass(now time.Time, stopped bool) {
 }
 
 // moveOwn hides our own tile once everyone here has theirs, and brings it back once someone
-// in the call has been without for tileLack, or nobody is left (m8b-plan D70). In between it
-// stays as it is, so it does not flap with people who come and go. Element plays our track
-// only while our tile is there: whoever gets on it meanwhile is not heard until one of the
-// two is up. The hiding waits for tileSettle, until what the last voice left on our track
-// has been played.
+// in the call has been without for tileLack, or will get none (noGhost), or nobody is left
+// (m8b-plan D70). In between it stays as it is, so it does not flap with people who come and
+// go: whoever has left counts as here for tileGrace, so a visit without a ghost shows it
+// once, and a flickering roster no more often. Element plays our track only while our tile
+// is there: whoever gets on it meanwhile is not heard until one of the two is up. The hiding
+// waits for tileSettle, until what the last voice left on our track has been played.
 func (t *tiles) moveOwn(now time.Time) {
 	if t.moving {
 		return
@@ -310,7 +311,7 @@ func (t *tiles) moveOwn(now time.Time) {
 		here++
 		if x.state != tileUp {
 			carried = false
-			lacking = lacking || x.missing.IsZero() && now.Sub(x.since) >= tileLack
+			lacking = lacking || x.missing.IsZero() && (x.noGhost || now.Sub(x.since) >= tileLack)
 		} else if now.Sub(x.since) < tileSettle {
 			carried = false
 		}

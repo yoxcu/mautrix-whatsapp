@@ -500,7 +500,7 @@ func TestTileGhostLeavesRoom(t *testing.T) {
 
 		gone = true
 		bot.RoomMember(ghostOf("A"), false)
-		time.Sleep(tileLack + time.Second)
+		time.Sleep(5 * time.Second) // the second retry
 		c.want(t, "A", steps(opened, lost, opened, lost, []string{"join"})...)
 		c.want(t, "B", opened...)
 		c.wantOwn(t, "A has no tile", "leave", "join")
