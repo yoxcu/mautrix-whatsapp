@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"cmp"
 	"slices"
 	"sync"
 	"testing"
@@ -142,6 +143,54 @@ func TestTileCameraPlaces(t *testing.T) {
 		}
 		if n := len(logs.lines("a person's camera is on their tile")); n != 8 { // six, F, G
 			t.Errorf("%d lines of a camera that is shown, want 8", n)
+		}
+	})
+}
+
+// What a showing was like is logged when it ends, per person: the frame rate while the camera
+// sent, and how long a key frame request waited for its answer (docs/m8.md block 10).
+func TestTileCameraLine(t *testing.T) {
+	crowdTest(t, func(t *testing.T, c *crowd, bot *matrixCall, logs *logBuf) {
+		a, b := c.person("A"), c.person("B")
+		c.enter(a, b)
+		key := []byte{0, 0, 0, 1, 0x65, 0}
+		// Ten seconds at 10 fps: a request after 2 s, answered 300 ms later, and one repeated
+		// after 5 s that is answered 700 ms after the first.
+		c.call("A").ask() // not shown yet: not counted
+		for n := range 101 {
+			f := media.VideoFrame{RTPTime: uint32(n), At: time.Now()}
+			if n == 0 || n == 23 || n == 57 {
+				f.AU = key
+			}
+			a.cam.WriteVideo(f)
+			if n == 20 || n == 50 || n == 53 {
+				c.call("A").ask()
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		// B's request is never answered.
+		b.film(1)
+		c.call("B").ask()
+		time.Sleep(4 * time.Second)
+		b.film(2)
+		c.leave(b)
+		time.Sleep(tileGrace + time.Second)
+		synctest.Wait()
+		bot.Stats()
+		got := logs.lines("a person's camera is off their tile")
+		if len(got) != 2 {
+			t.Fatalf("%d lines, want A's and B's: %v", len(got), got)
+		}
+		slices.SortFunc(got, func(x, y map[string]any) int { return cmp.Compare(x["person"].(float64), y["person"].(float64)) })
+		for i, want := range []map[string]any{
+			{"shown_s": 10.0, "frames": 101.0, "fps": 10.0, "key_frames": 3.0, "key_requests": 3.0, "key_wait_max_ms": 700.0},
+			{"shown_s": 4.0, "frames": 2.0, "key_frames": 0.0, "key_requests": 1.0, "key_wait_max_ms": 4000.0},
+		} {
+			for k, v := range want {
+				if got[i][k] != v {
+					t.Errorf("line %d: %s = %v, want %v", i, k, got[i][k], v)
+				}
+			}
 		}
 	})
 }
