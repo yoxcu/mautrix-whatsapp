@@ -516,6 +516,7 @@ func TestE2ETiles(t *testing.T) {
 	t.Run("the bot's tile: back for an outsider and for nobody, hung up while hidden", func(t *testing.T) { e.testBotTile(t, x) })
 	t.Run("a killed tile connection", func(t *testing.T) { e.testTileLost(t, x) })
 	t.Run("a ghost leaves the room", func(t *testing.T) { e.testGhostLeaves(t, x) })
+	t.Run("your connection lost and back: the tiles stay", func(t *testing.T) { e.testTilesHeld(t, x) })
 	t.Run("burst: people come and go", func(t *testing.T) { e.testTileBurst(t, x) })
 	t.Run("detach with 31 tiles, one of them stuck", func(t *testing.T) { e.testTileStuck(t, x, f) })
 	x.h.Detach(x.l.key)
@@ -822,6 +823,26 @@ func (e *e2eEnv) testGhostLeaves(t *testing.T, x *e2eHub) {
 	r.end(t, 3, 1, 1)
 	if l := e.callOverLine(t, r.start); e2eCount(l["tiles_lost"]) != 1 {
 		t.Errorf("call over %v, want tiles_lost 1", l)
+	}
+}
+
+// testTilesHeld: your membership ends without a goodbye in LiveKit, and 5 s later it is back
+// (D75). The call is held, and everyone's tile and voice stay as they are.
+func (e *e2eEnv) testTilesHeld(t *testing.T, x *e2eHub) {
+	r := e.tilesCall(t, x, 3)
+	for i := range 3 {
+		r.onTile(t, i, 20*time.Second)
+	}
+	r.hides(t, 4*time.Second)
+	room, lost := e.rooms["G"].ID, time.Now()
+	e.rawLost(t, e.human, room, rtc.StateKey(e.human.UserID, "E2ERAW", "10"))
+	r.clean(t, 5*time.Second, upTo(3), nil)
+	e.rawJoinAs(t, e.human, room, "E2ERAW")
+	r.clean(t, 4*time.Second, upTo(3), nil)
+	r.lost(t, upTo(3), lost.Add(-time.Second), 500*time.Millisecond)
+	r.end(t, 3, 0, 1)
+	if l := e.callOverLine(t, r.start); e2eCount(l["tiles_lost"]) != 0 || l["holds"] == nil || l["reason"] != "everyone left the Matrix call" {
+		t.Errorf("call over %v, want no lost tile, a hold and the hangup", l)
 	}
 }
 

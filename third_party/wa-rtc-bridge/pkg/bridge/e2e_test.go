@@ -1051,27 +1051,8 @@ func (e *e2eEnv) testRotateVideo(t *testing.T) {
 // identity). It sends no call.member: the bridge does not count it as in the call.
 func (e *e2eEnv) subscribe(t *testing.T, device id.DeviceID) *e2evideo.Subscriber {
 	t.Helper()
-	sfu := e.sfu(t, device)
-	return e2evideo.Join(t, sfu.URL, sfu.JWT, e.log.With().Str("leg", string(device)).Logger())
-}
-
-// sfu is the LiveKit server and token of the human on device.
-func (e *e2eEnv) sfu(t *testing.T, device id.DeviceID) rtc.SFU {
-	t.Helper()
-	cli, err := mautrix.NewClient(e.hs, e.human.UserID, e.human.AccessToken)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cli.DeviceID = device
-	svc, err := rtc.ServiceURL(t.Context(), cli)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sfu, err := rtc.GetSFU(t.Context(), &http.Client{}, cli, svc, e.room)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return sfu
+	url, token := e.sfuAs(t, device)
+	return e2evideo.Join(t, url, token, e.log.With().Str("leg", string(device)).Logger())
 }
 
 // botIdentity is the bot's LiveKit identity (lk-jwt: user:device).
@@ -1700,8 +1681,8 @@ func (e *e2eEnv) rawJoin(t *testing.T) string {
 // rawLeave ends rawJoin's membership as a hangup: the participant leaves LiveKit first.
 func (e *e2eEnv) rawLeave(t *testing.T, key string) {
 	t.Helper()
-	sfu := e.sfu(t, "E2ERAW")
-	e2evideo.HangUp(t, sfu.URL, sfu.JWT)
+	url, token := e.sfuAs(t, "E2ERAW")
+	e2evideo.HangUp(t, url, token)
 	e.rawLost(t, key)
 }
 

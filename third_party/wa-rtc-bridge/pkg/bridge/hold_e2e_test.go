@@ -161,8 +161,8 @@ func (e *e2eEnv) testHoldHangupOrder(t *testing.T, lead time.Duration, microphon
 // holdJoin joins LiveKit as the human on device, without a membership.
 func (e *e2eEnv) holdJoin(t *testing.T, device id.DeviceID, microphone bool) *lk.Room {
 	t.Helper()
-	sfu := e.sfu(t, device)
-	room, err := lk.Join(t.Context(), lk.Options{URL: sfu.URL, Token: sfu.JWT, Log: e.log.With().Str("leg", string(device)).Logger()})
+	url, token := e.sfuAs(t, device)
+	room, err := lk.Join(t.Context(), lk.Options{URL: url, Token: token, Log: e.log.With().Str("leg", string(device)).Logger()})
 	if err != nil {
 		t.Fatal(err)
 	}
