@@ -117,6 +117,12 @@ type CallOptions struct {
 	NoMediaTimeout time.Duration // default 30 s
 	MaxDuration    time.Duration // default MaxCallDuration
 	StatsEvery     time.Duration // default 1 s
+	// Hold is how long an answered call waits for a human whose connection was lost
+	// (hold.go); default DefaultHold.
+	Hold time.Duration
+	// NoHoldPause keeps sending media (silence) to the far side during a hold. Without it
+	// the far leg pauses, if it is a Pausable, so that the far side sees a lost connection.
+	NoHoldPause bool
 	// Video is the call's VideoMode; the zero value bridges the far side's camera into a
 	// voice call (D21's voice gives VideoNone). An outgoing call is dialled as a WhatsApp
 	// video call exactly when it is VideoCall (m7-plan D32: OutgoingVideo of its trigger).
@@ -157,6 +163,7 @@ func (o *CallOptions) defaults() {
 	set(&o.NoMediaTimeout, 30*time.Second)
 	set(&o.MaxDuration, MaxCallDuration)
 	set(&o.StatsEvery, time.Second)
+	set(&o.Hold, DefaultHold)
 	o.Network.defaults()
 }
 
@@ -201,7 +208,7 @@ const (
 type Outcome struct {
 	Result Result
 	// Reason is why it ended: a leg's EndReason ("whatsapp: …", "livekit: …"),
-	// "everyone left the Matrix call", "watchdog: …", …
+	// "everyone left the Matrix call", "connection lost: …", "watchdog: …", …
 	Reason string
 	// Zero = did not happen. Joining: JoinCall started; Bound: our LiveKit track bound;
 	// Rang: notification sent; FirstJoin: first human membership seen; Dialed: the
@@ -210,6 +217,9 @@ type Outcome struct {
 	// decoded (outbound possibly before the accept); Ended: the end was decided (before
 	// the teardown).
 	Joining, Bound, Rang, FirstJoin, Dialed, Answered, Ready, Ended time.Time
+	// Lost is when the last human's connection was lost, if the call ended before anyone
+	// came back, whatever ended it (hold.go): their client may still rejoin by itself.
+	Lost time.Time
 	// Err is set for Failed, and for an inbound Declined when sending the reject failed.
 	Err error
 	// RingErr is why no ring was sent when one was due (nobody was in the call at
@@ -247,6 +257,8 @@ type callState struct {
 
 	notification id.EventID                // our ring, "" if none was sent
 	members      map[string]rtc.CallMember // others' call.member state: state key → the newest event seen
+	lastLeft     string                    // the state key whose membership ended last
+	holdC        <-chan time.Time          // the end of the hold; nil without one (hold.go)
 	waitC        <-chan time.Time          // pre-answer timer: the ring timeout, then outbound the dial timeout
 	maxC         <-chan time.Time          // max duration, once answered
 	lastAudio    time.Time                 // inbound WhatsApp audio, for the watchdog
@@ -263,6 +275,8 @@ type totals struct {
 	rejoins         int           // memberships re-sent after they were found gone
 	tiles           TileStats     // the tiles of the far side's people
 	hides           int           // of our own tile behind them
+	holds           int           // holds begun, a clean hangup's milliseconds included
+	held            time.Duration // in holds that ended before the call did (release)
 	video           videoTotals
 }
 
@@ -385,6 +399,13 @@ func (r *callState) over() {
 	secs("talk_s", o.Answered, o.Ended)
 	if r.answered() {
 		e.Float64("wa_rx_max_gap_s", t.rxMaxGap.Seconds())
+	}
+	if t.holds > 0 {
+		held := t.held
+		if r.held() {
+			held += o.Ended.Sub(o.Lost)
+		}
+		e.Int("holds", t.holds).Float64("held_s", held.Seconds())
 	}
 	e.Int("lk_packets", t.lkPackets).Int("lk_lost", t.lkLost).Int("keepalive_errors", t.keepAliveErrors).
 		Int("rejoins", t.rejoins)
@@ -565,6 +586,10 @@ func (r *callState) loop(events <-chan *event.Event) {
 			r.dir.timedOut()
 		case <-r.maxC:
 			r.end(Answered, "max duration reached", nil)
+		case <-r.holdC:
+			r.recheck(events, true)
+		case <-r.call.Hangups():
+			r.recheck(events, false)
 		case <-r.accepted:
 			if r.ending() {
 				r.acceptPending(time.Now()) // the end's case comes next
@@ -590,7 +615,7 @@ func (r *callState) loop(events <-chan *event.Event) {
 			r.event(evt, time.Now())
 		case now := <-tick.C:
 			s := r.stats(now)
-			if r.answered() {
+			if r.answered() && !r.held() {
 				r.watchdog(now, s.FarRx)
 			}
 		}
@@ -677,12 +702,14 @@ func (r *callState) callMember(evt *event.Event, now time.Time) {
 	if known && evt.Timestamp < old.Timestamp {
 		return
 	}
-	m := rtc.CallMember{Sender: evt.Sender, Timestamp: evt.Timestamp, Active: rtc.ActiveMember(evt, now)}
+	m := rtc.ReadMember(evt, now)
+	m.Identity = cmp.Or(m.Identity, old.Identity) // a leave names no device
 	r.members[key] = m
 	switch {
 	case m.Active && !old.Active:
 		r.log.Info().Str("user", logid.Mask(string(evt.Sender))).Str("state_key", logid.Mask(key)).Msg("joined the Matrix call")
 	case !m.Active && old.Active:
+		r.lastLeft = key
 		r.log.Info().Str("user", logid.Mask(string(evt.Sender))).Str("state_key", logid.Mask(key)).Msg("left the Matrix call")
 	}
 	r.membersChanged(now)
@@ -693,7 +720,8 @@ func (r *callState) callMember(evt *event.Event, now time.Time) {
 // memberships of senders not joined (m3-verify §matrix-wire 3). For the same reason a
 // PeopleTarget hears who joins and leaves: a ghost that left is not played any more.
 // Our own identity's removal is not handled: the room does not hear us then, and the call
-// goes on until someone ends it.
+// goes on until someone ends it. An answered call whose last human leaves the room ends at
+// once, also one held for that human (hold.go): that is no lost connection.
 func (r *callState) roomMember(evt *event.Event, now time.Time) {
 	// Raw, not AsMember: the appservice's state store keeps the parsed content and changes it
 	// when a ghost joins or leaves.
@@ -704,28 +732,37 @@ func (r *callState) roomMember(evt *event.Event, now time.Time) {
 	if joined || r.notHuman(user) {
 		return
 	}
+	last := r.members[r.lastLeft]
+	gone := r.held() && last.Sender == user && last.Timestamp < evt.Timestamp
 	for key, m := range r.members {
 		if m.Sender == user && m.Active && m.Timestamp < evt.Timestamp {
 			m.Active = false
 			r.members[key] = m
+			gone = true
 			r.log.Info().Str("user", logid.Mask(string(user))).Str("state_key", logid.Mask(key)).Msg("left the room: dropped from the Matrix call")
 		}
+	}
+	if gone && r.answered() && r.inCall() == 0 {
+		r.hungUp()
+		return
 	}
 	r.membersChanged(now)
 }
 
-// membersChanged hands the first human in the call to the direction, and ends the
-// call once the last one has left: answered, or (outbound, while WhatsApp rings) as
-// caller gone. Inbound never reaches the last case: its result is set whenever it
-// joined without an answer.
+// membersChanged hands the first human in the call to the direction, and once the last one
+// has left ends or holds the answered call (hold.go), or ends the unanswered one
+// (outbound, while WhatsApp rings) as caller gone. Inbound never reaches the last case: its
+// result is set whenever it joined without an answer.
 func (r *callState) membersChanged(now time.Time) {
 	switch n := r.inCall(); {
 	case r.out.FirstJoin.IsZero() && n > 0:
 		r.dir.firstJoin(now)
+	case n > 0 && r.held():
+		r.resume(now)
 	case n == 0 && r.answered():
-		r.end(Answered, "everyone left the Matrix call", nil)
+		r.nobodyLeft(now)
 	case n == 0 && !r.out.FirstJoin.IsZero():
-		r.end(CallerGone, "everyone left the Matrix call", nil)
+		r.end(CallerGone, reasonEveryoneLeft, nil)
 	}
 }
 

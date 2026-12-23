@@ -102,6 +102,8 @@ type Room struct {
 	reconnects     int
 	reason         string
 	superseded     bool
+	hangups        hangups
+	hangup         chan struct{} // wakes on hangups; holds one
 }
 
 // SetSDKLogger sends the LiveKit SDK's and pion's logs to z, tagged mod=lksdk. They
@@ -115,7 +117,8 @@ func SetSDKLogger(z zerolog.Logger) {
 // Join connects to the room with auto-subscribe off: audio tracks are subscribed, and a
 // camera only from SubscribeCamera on, at the quality it sets first (subscribe.go).
 func Join(ctx context.Context, o Options) (*Room, error) {
-	r := &Room{o: o, bound: make(chan struct{}), heard: make(chan struct{}), done: make(chan struct{})}
+	r := &Room{o: o, bound: make(chan struct{}), heard: make(chan struct{}), done: make(chan struct{}),
+		hangup: make(chan struct{}, 1)}
 	r.lk = lksdk.NewRoom(r.callbacks())
 	r.remote = sdkRemote{r.lk}
 	if err := r.lk.JoinWithContextAndToken(ctx, o.URL, o.Token,
@@ -171,11 +174,14 @@ func (r *Room) callbacks() *lksdk.RoomCallback {
 				r.o.Log.Warn().Str("identity", logid.Mask(rp.Identity())).Str("track_sid", sid).Msg("track subscription failed")
 			},
 		},
+		// On a goroutine of its own, as the next one.
+		OnParticipantConnected: r.participantJoined,
 		// The SDK unpublishes a leaving participant's tracks without OnTrackUnpublished.
 		// It runs this on a goroutine of its own, maybe after the same participant's new
 		// session published again: only the cameras of this participant object go.
 		OnParticipantDisconnected: func(rp *lksdk.RemoteParticipant) {
 			r.camerasGone(rp.Identity(), func(_ string, c *remoteCamera) bool { return c.owner == rp })
+			r.participantLeft(rp)
 		},
 		// Tells the camera from the microphone by the track, as OnLocalTrackPublished does.
 		OnLocalTrackSubscribed: func(pub *lksdk.LocalTrackPublication, _ *lksdk.LocalParticipant) {

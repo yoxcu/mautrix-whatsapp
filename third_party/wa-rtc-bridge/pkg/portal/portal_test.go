@@ -89,7 +89,7 @@ func TestConfig(t *testing.T) {
 	if err := yaml.Unmarshal([]byte(mawExample+ExampleConfig), &cfg); err != nil {
 		t.Fatal(err)
 	}
-	want := Config{RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse,
+	want := Config{RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse, HoldPauseMedia: true,
 		GroupCalls: GroupCalls{Users: []id.UserID{}}} // the example's users: []
 	if !reflect.DeepEqual(cfg.Calls, want) {
 		t.Errorf("example config = %+v, want %+v", cfg.Calls, want)
@@ -111,18 +111,20 @@ func TestConfig(t *testing.T) {
 		want      Config
 	}{
 		{"before the fork", "os_name: mine\ncall_start_notices: false\n",
-			Config{RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse}},
+			Config{RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse, HoldPauseMedia: true}},
 		{"set", "os_name: mine\ncalls:\n    enabled: true\n    ring_recipient_pulse: 3s\n",
-			Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: 3 * time.Second}},
+			Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: 3 * time.Second, HoldPauseMedia: true}},
 		{"workaround off", "calls:\n    enabled: true\n    ring_recipient_workaround: false\n",
-			Config{Enabled: true, RingRecipientPulse: DefaultRingRecipientPulse}},
+			Config{Enabled: true, RingRecipientPulse: DefaultRingRecipientPulse, HoldPauseMedia: true}},
 		// A time.Duration does not decode from an integer: the example's value replaces it,
 		// so a typo in a tuning key cannot stop the bridge.
 		{"integer pulse", "calls:\n    enabled: true\n    ring_recipient_pulse: 2\n",
+			Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse, HoldPauseMedia: true}},
+		{"no pause during a hold", "calls:\n    enabled: true\n    hold_pause_media: false\n",
 			Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse}},
 		// m8-plan D65: the group switch is kept; a lone list item is one user.
 		{"group calls", "calls:\n    enabled: true\n    group_calls:\n        users: [\"@alice:hs\"]\n        multi: true\n",
-			Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse,
+			Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse, HoldPauseMedia: true,
 				GroupCalls: GroupCalls{Users: []id.UserID{owner}, Multi: true}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -417,7 +419,7 @@ func TestAnsweredElsewhere(t *testing.T) {
 	e.noNumbers(t)
 }
 
-func TestAnswerableUntil(t *testing.T) {
+func TestBelongsUntil(t *testing.T) {
 	h := New(Config{Enabled: true}, Deps{}, zerolog.Nop())
 	now := time.Now()
 	for _, tc := range []struct {
@@ -430,8 +432,10 @@ func TestAnswerableUntil(t *testing.T) {
 		{"ended while ringing", bridge.Outcome{Rang: now.Add(-time.Minute)}, now.Add(LateAnswerWindow)},
 		{"ring expired first", bridge.Outcome{Rang: now.Add(-100 * time.Second)},
 			now.Add(-100*time.Second + bridge.MaxRingTimeout + LateAnswerWindow)},
+		{"your connection was lost", bridge.Outcome{Rang: now.Add(-time.Minute), FirstJoin: now.Add(-50 * time.Second),
+			Lost: now.Add(-30 * time.Second)}, now.Add(LateRejoinWindow)},
 	} {
-		got := h.answerableUntil(tc.out)
+		got := h.belongsUntil(tc.out)
 		if tc.want.IsZero() != got.IsZero() || got.Sub(tc.want).Abs() > time.Second {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
 		}

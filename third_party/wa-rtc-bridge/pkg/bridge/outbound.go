@@ -116,8 +116,7 @@ func (c *outbound) leave(reason string) { c.hangupFar(reason) }
 func (c *outbound) endNotice() (kind, text string) {
 	switch {
 	case c.answered():
-		return "end_answered", fmt.Sprintf("%s call to %s ended after %s", c.o.Network.Name, c.o.Peer,
-			minSec(c.out.Ended.Sub(c.out.Answered)))
+		return "end_answered", fmt.Sprintf("%s call to %s %s", c.o.Network.Name, c.o.Peer, c.endedAfter())
 	case c.out.Result == Declined:
 		return "declined", c.o.Peer + " declined the " + c.o.Network.Name + " call"
 	case c.out.Result == Missed:

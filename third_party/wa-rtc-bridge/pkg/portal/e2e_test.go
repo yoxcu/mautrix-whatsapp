@@ -1446,7 +1446,7 @@ func (e *e2eEnv) rawJoinAs(t *testing.T, cli *mautrix.Client, room id.RoomID, de
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { e.rawLeaveAs(t, cli, room, key) })
+	t.Cleanup(func() { e.rawLost(t, cli, room, key) })
 	return key, resp.EventID
 }
 
@@ -1454,7 +1454,17 @@ func (e *e2eEnv) rawLeave(t *testing.T, room id.RoomID, key string) {
 	e.rawLeaveAs(t, e.human, room, key)
 }
 
+// rawLeaveAs ends rawJoinAs's membership as a hangup: the participant leaves LiveKit first.
 func (e *e2eEnv) rawLeaveAs(t *testing.T, cli *mautrix.Client, room id.RoomID, key string) {
+	t.Helper()
+	device := strings.TrimSuffix(strings.TrimPrefix(key, "_"+string(cli.UserID)+"_"), "_m.call")
+	sfu := e.sfu(t, cli, room, id.DeviceID(device))
+	e2evideo.HangUp(t, sfu.URL, sfu.JWT)
+	e.rawLost(t, cli, room, key)
+}
+
+// rawLost ends a membership as the homeserver does for a client it lost.
+func (e *e2eEnv) rawLost(t *testing.T, cli *mautrix.Client, room id.RoomID, key string) {
 	if _, err := cli.SendStateEvent(context.Background(), room, rtc.CallMemberEventType, key, map[string]any{}); err != nil {
 		t.Error(err)
 	}
@@ -1643,6 +1653,7 @@ func (e *e2eEnv) recording(t *testing.T, dir string) []float32 {
 
 // e2eLKTest is lk-test running as bob.
 type e2eLKTest struct {
+	cmd  *exec.Cmd
 	log  string
 	done chan error
 }
@@ -1678,7 +1689,7 @@ func (e *e2eEnv) lkTestIn(t *testing.T, room id.RoomID, password string, tone in
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	l := &e2eLKTest{log: logf.Name(), done: make(chan error, 1)}
+	l := &e2eLKTest{log: logf.Name(), cmd: cmd, done: make(chan error, 1)}
 	go func() { l.done <- cmd.Wait(); logf.Close() }()
 	t.Cleanup(func() { cmd.Process.Kill() })
 	return l

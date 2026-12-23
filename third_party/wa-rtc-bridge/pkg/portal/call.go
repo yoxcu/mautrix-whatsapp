@@ -97,26 +97,35 @@ func (h *Hub) runInbound(l *login, room Room, peer types.JID, c *activeCall, leg
 	defer l.wg.Done()
 	pr := &portalRoom{h: h, l: l, room: room, log: log}
 	var out bridge.Outcome
-	defer func() { h.callOver(l, room, c, nil, h.answerableUntil(out)) }()
+	defer func() { h.callOver(l, room, c, nil, h.belongsUntil(out)) }()
 	defer pr.unmarkCall()
-	o := bridge.CallOptions{Peer: l.sess.Label(l.ctx, peer), NoStartNotice: true, RingTimeout: h.t.ring,
-		Video: video, Log: log}
-	out = bridge.RunInbound(l.ctx, leg, pr, c.events, o)
+	out = bridge.RunInbound(l.ctx, leg, pr, c.events, h.callOptions(l.sess.Label(l.ctx, peer), video, log))
 }
 
-// answerableUntil is until when your Matrix client may still send its answer to our
-// ring of a call that ended with out (an incoming call's, or `!wa call`'s, m7-plan D42):
-// when the ring went out and nobody joined, LateAnswerWindow after the call ended or the
-// ring expired, whichever came first; zero otherwise, also for a call that never rang.
-func (h *Hub) answerableUntil(out bridge.Outcome) time.Time {
+// callOptions are the core's options of a call in either direction.
+func (h *Hub) callOptions(peer string, video bridge.VideoMode, log zerolog.Logger) bridge.CallOptions {
+	return bridge.CallOptions{Peer: peer, NoStartNotice: true, RingTimeout: h.t.ring, Hold: h.t.hold,
+		NoHoldPause: !h.cfg.HoldPauseMedia, Video: video, Log: log}
+}
+
+// belongsUntil is until when a new membership of yours may still belong to the call that
+// ended with out, and must not start another. Your connection was lost when it ended:
+// your client may rejoin by itself, for LateRejoinWindow (D75). Its ring (an incoming
+// call's, or `!wa call`'s, m7-plan D42) went out and nobody joined: your client may still
+// send its answer, for LateAnswerWindow after the call ended or the ring expired,
+// whichever came first. Zero otherwise, also for a call that never rang.
+func (h *Hub) belongsUntil(out bridge.Outcome) time.Time {
+	now := time.Now()
+	if !out.Lost.IsZero() {
+		return now.Add(h.t.lateRejoin)
+	}
 	if out.Rang.IsZero() || !out.FirstJoin.IsZero() {
 		return time.Time{}
 	}
-	stopped := time.Now()
-	if expired := out.Rang.Add(h.t.ring); expired.Before(stopped) {
-		stopped = expired
+	if expired := out.Rang.Add(h.t.ring); expired.Before(now) {
+		now = expired
 	}
-	return stopped.Add(h.t.lateAnswer)
+	return now.Add(h.t.lateAnswer)
 }
 
 // outboundRefusal is why an outgoing call in room on l (nil: the login is not attached),
@@ -134,7 +143,7 @@ func (h *Hub) outboundRefusal(room id.RoomID, l *login, s callSetting, settingEr
 	return notice{}
 }
 
-// callRefusal is outboundRefusal without the gate: a late answer to a ring of ours
+// callRefusal is outboundRefusal without the gate: a late answer or rejoin to the last call
 // (condition 4), the setting could not be read or is off, the login is not connected or
 // sweeps. h.mu must be held. `!wa call` in a group portal checks it before it asks
 // WhatsApp for the roster (m8-plan D51), and outboundRefusal again at the admission.
@@ -209,14 +218,14 @@ func (h *Hub) runOutbound(l *login, room Room, c *activeCall, p *pending, target
 	log zerolog.Logger) {
 	defer l.wg.Done()
 	var out bridge.Outcome
-	defer func() { h.callOver(l, room, c, p, h.answerableUntil(out)) }()
+	defer func() { h.callOver(l, room, c, p, h.belongsUntil(out)) }()
 	ctx := l.ctx
 	var pulses sync.WaitGroup
 	pctx, stopPulse := context.WithCancel(ctx)
 	defer pulses.Wait() // before the gate opens: the next call's pulse has the same state key
 	defer stopPulse()
-	o := bridge.CallOptions{Peer: room.label(ctx, l.sess), NoRing: p != nil, NoStartNotice: true,
-		RingTimeout: h.t.ring, Video: video, Log: log}
+	o := h.callOptions(room.label(ctx, l.sess), video, log)
+	o.NoRing = p != nil
 	pr := &portalRoom{h: h, l: l, room: room, log: log}
 	defer pr.unmarkCall() // before pulses.Wait, which may take the pulse's whole length
 	if h.cfg.RingRecipientWorkaround && p != nil {
@@ -250,9 +259,9 @@ func (h *Hub) runOutbound(l *login, room Room, c *activeCall, p *pending, target
 }
 
 // callOver frees the gate and the room after a call; p, an outgoing call's pending
-// decline, ends unless a decline still waits for its notification. Until answerable, our
-// ring may still be answered: a trigger or `!wa call` is refused as a late answer.
-func (h *Hub) callOver(l *login, room Room, c *activeCall, p *pending, answerable time.Time) {
+// decline, ends unless a decline still waits for its notification. Until late
+// (belongsUntil) a trigger or `!wa call` is refused as belonging to this call.
+func (h *Hub) callOver(l *login, room Room, c *activeCall, p *pending, late time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	l.gate.Release()
@@ -265,8 +274,8 @@ func (h *Hub) callOver(l *login, room Room, c *activeCall, p *pending, answerabl
 			delete(h.late, r)
 		}
 	}
-	if now.Before(answerable) {
-		h.late[room.ID] = answerable
+	if now.Before(late) {
+		h.late[room.ID] = late
 	}
 	if p != nil && len(p.decliners) == 0 {
 		h.endPending(p)

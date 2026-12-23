@@ -92,6 +92,7 @@ type control interface {
 	SendVideoWithDuration(accessUnit []byte, duration time.Duration) error
 	Receive(sink meowcaller.AudioSink)
 	OnParticipantAudio(fn func(meowcaller.ParticipantAudioFrame))
+	SetMediaPaused(paused bool)
 }
 
 var (
@@ -101,6 +102,7 @@ var (
 	_ bridge.VideoTarget = (*Leg)(nil)
 	_ bridge.FarVideo    = (*Leg)(nil)
 	_ bridge.FarSilence  = (*Leg)(nil)
+	_ bridge.Pausable    = (*Leg)(nil)
 )
 
 // wireLeg wires a call's audio, video and lifecycle, for both directions: Session.NewLeg
@@ -255,6 +257,11 @@ func (l *Leg) acceptBy(by string) {
 
 // Play sets what the caller hears from the next 60 ms frame on; nil = silence.
 func (l *Leg) Play(src media.Source) { l.tx.Set(src) }
+
+// PauseMedia stops or resumes everything we send (bridge.Pausable): the peer gets nothing
+// from us, as if our network were gone, and we still hear it. What we play is pulled all
+// the time, so nothing old is sent at the resume.
+func (l *Leg) PauseMedia(paused bool) { l.call.SetMediaPaused(paused) }
 
 // AudioOut is what we hear; with People, every voice nobody took.
 func (l *Leg) AudioOut() media.Source {

@@ -220,7 +220,7 @@ func (e *e2eEnv) attend(t *testing.T, cli *mautrix.Client, room id.RoomID, devic
 	}
 	var once sync.Once
 	ear.leave = func() {
-		once.Do(func() { e.rawLeaveAs(t, cli, room, key); ear.room.Close() })
+		once.Do(func() { e.rawLost(t, cli, room, key); ear.room.Close() })
 	}
 	t.Cleanup(ear.leave)
 	if err := ear.room.Publish(context.WithoutCancel(t.Context()), "e2e", media.NewClip(e2eSine(hz), true), media.RealClock{}); err != nil {
@@ -818,7 +818,7 @@ func (e *e2eEnv) testGhostLeaves(t *testing.T, x *e2eHub) {
 		t.Fatal(err)
 	}
 	member(true)
-	e.rawLeaveAs(t, ghost, room, rtc.StateKey(ghost.UserID, GhostDevice, "10"))
+	e.rawLost(t, ghost, room, rtc.StateKey(ghost.UserID, GhostDevice, "10"))
 	r.end(t, 3, 1, 1)
 	if l := e.callOverLine(t, r.start); e2eCount(l["tiles_lost"]) != 1 {
 		t.Errorf("call over %v, want tiles_lost 1", l)

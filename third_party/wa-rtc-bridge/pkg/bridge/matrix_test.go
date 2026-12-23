@@ -78,7 +78,11 @@ func (l *fakeLK) disconnect(reason string, superseded bool) {
 func (l *fakeLK) Bound() <-chan struct{} { return nil }
 func (l *fakeLK) Heard() <-chan struct{} { return nil }
 func (l *fakeLK) Done() <-chan struct{}  { return l.done }
-func (l *fakeLK) Reason() string         { <-l.done; return l.reason }
+
+// HungUp names the identity, so that a test sees matrixCall pass it on.
+func (l *fakeLK) HungUp(identity string) bool { return identity == "@gone:hs:DEV" }
+func (l *fakeLK) Hangups() <-chan struct{}    { return l.done }
+func (l *fakeLK) Reason() string              { <-l.done; return l.reason }
 func (l *fakeLK) Superseded() bool {
 	select {
 	case <-l.done:
@@ -597,5 +601,18 @@ func TestMatrixNoticeNotLogged(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "Alice") || !strings.Contains(logs.String(), "<sensitive content omitted>") {
 		t.Errorf("the notice text reached mautrix's log:\n%s", logs.String())
+	}
+}
+
+// HungUp and Hangups are LiveKit's, and nobody's before ConnectMedia joined it.
+func TestMatrixHungUp(t *testing.T) {
+	c := &matrixCall{}
+	if c.HungUp("@gone:hs:DEV") || c.Hangups() != nil {
+		t.Error("someone hung up before LiveKit was joined")
+	}
+	l := newFakeLK(&order{})
+	c.lk = l
+	if !c.HungUp("@gone:hs:DEV") || c.HungUp("@here:hs:DEV") || c.Hangups() != l.Hangups() {
+		t.Error("not what LiveKit says")
 	}
 }

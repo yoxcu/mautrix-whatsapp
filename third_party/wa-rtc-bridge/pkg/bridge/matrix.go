@@ -58,7 +58,11 @@ type MatrixCall interface {
 	Present(ctx context.Context) (map[string]rtc.CallMember, error) // the call.member state now (rtc.CallMembers)
 	Bound() <-chan struct{}                                         // our track bound: media can flow
 	Heard() <-chan struct{}                                         // our track goes to a first listener
-	Stats() MatrixStats                                             // since the previous call; only the state machine calls it
+	// HungUp reports whether the participant left the media on purpose, and did not come
+	// back (rtc.CallMember.Identity, D75); Hangups wakes when that may have changed.
+	HungUp(identity string) bool
+	Hangups() <-chan struct{}
+	Stats() MatrixStats // since the previous call; only the state machine calls it
 }
 
 // MatrixStats are a MatrixCall's counters since the previous Stats.
@@ -331,6 +335,8 @@ type stage interface {
 type lkRoom interface {
 	Bound() <-chan struct{}
 	Heard() <-chan struct{}
+	HungUp(identity string) bool
+	Hangups() <-chan struct{}
 	Done() <-chan struct{}
 	Reason() string
 	Superseded() bool
@@ -519,6 +525,17 @@ func (c *matrixCall) Heard() <-chan struct{} {
 		return nil
 	}
 	return c.lk.Heard()
+}
+
+// HungUp is false before ConnectMedia joined LiveKit.
+func (c *matrixCall) HungUp(identity string) bool { return c.lk != nil && c.lk.HungUp(identity) }
+
+// Hangups is nil (never ready) before ConnectMedia joined LiveKit.
+func (c *matrixCall) Hangups() <-chan struct{} {
+	if c.lk == nil {
+		return nil
+	}
+	return c.lk.Hangups()
 }
 
 // EndReason is "livekit: …" when LiveKit disconnected first, else the reason given

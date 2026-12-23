@@ -35,6 +35,15 @@ type VideoTarget interface {
 	VideoIn(requestKeyframe func()) media.VideoSink
 }
 
+// Pausable is a FarLeg that can stop sending media while the call goes on (wa.Leg). A
+// Signal leg is none: Signal's clients call a call reconnecting when ICE loses its
+// connection, not when no media comes, so its pause would have to stop ICE too.
+type Pausable interface {
+	// PauseMedia stops (true) or resumes (false) all we send, audio and video, as an
+	// outage on our side would. It never blocks.
+	PauseMedia(paused bool)
+}
+
 // Connect glues two legs: each plays the other's AudioOut, video goes from a VideoSource
 // to a VideoTarget in either direction, and b, if it is a PeopleTarget, shows the people of
 // a, the far leg, if it is a PeopleSource.

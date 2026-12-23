@@ -60,6 +60,10 @@ const (
 	// answer from a call (m5-plan §4.5 trigger condition 4). The ring is an incoming
 	// call's or `!wa call`'s (m7-plan D42).
 	LateAnswerWindow = 10 * time.Second
+	// LateRejoinWindow is the same after a call that ended while your connection was lost
+	// (bridge.Outcome.Lost, D75): your client rejoins by itself when it is back, and nothing
+	// in that membership tells it from a new call. It would ring the contact.
+	LateRejoinWindow = 30 * time.Second
 
 	// StickyMemberType is Element Call's Matrix 2.0 membership (a sticky event), which
 	// no Element X sends yet (m5-plan §4.5).
@@ -84,7 +88,7 @@ var (
 	noticeBusy         = notice{"busy", "Another WhatsApp call is active"}
 	noticeNotConnected = notice{"not_connected", "WhatsApp is not connected"}
 	noticeSweeping     = notice{"sweeping", "WhatsApp calls are cleaning up after a restart: try again in a few seconds"}
-	noticeCallEnded    = notice{"call_ended", "The WhatsApp call has already ended. To call back, start a new call in a few seconds"}
+	noticeCallEnded    = notice{"call_ended", "The WhatsApp call has already ended. To call back, start a new call in half a minute"}
 	// noticeSettingUnreadable: the owner's call setting could not be read (the bridge DB),
 	// so the call is not dialled; the log has the error.
 	noticeSettingUnreadable = notice{"setting_unreadable", "Reading your WhatsApp call setting failed: try again in a few seconds"}
@@ -267,7 +271,7 @@ type Hub struct {
 	rooms   map[id.RoomID]*roomState            // rooms with a call or a pending decline
 	members map[id.RoomID]map[string]seenMember // call.member state keys seen, for the trigger's transition
 	bridged map[string]time.Time                // bridged call IDs → when admitted
-	late    map[id.RoomID]time.Time             // rooms whose last ring of ours may still be answered → until when
+	late    map[id.RoomID]time.Time             // rooms where your next membership may still belong to the last call → until when
 	devices map[id.UserID]bool                  // users whose call device exists (this process created it)
 	sticky  map[id.RoomID]bool                  // rooms whose Matrix 2.0 membership was warned about
 }
@@ -280,9 +284,10 @@ type joinOptions struct {
 }
 
 // timing are the constants above, as fields so tests can shorten them; ring is the
-// core's ring timeout (bridge.MaxRingTimeout), which is also the ring's lifetime.
+// core's ring timeout (bridge.MaxRingTimeout), which is also the ring's lifetime, and hold
+// the core's hold of a lost connection.
 type timing struct {
-	triggerMaxAge, pendingWait, sweep, detach, recordMaxAge, lateAnswer, ring time.Duration
+	triggerMaxAge, pendingWait, sweep, detach, recordMaxAge, lateAnswer, lateRejoin, ring, hold time.Duration
 }
 
 // seenMember is the newest call.member seen for a state key.
@@ -312,7 +317,7 @@ func New(cfg Config, d Deps, log zerolog.Logger) *Hub {
 	}
 	h := &Hub{cfg: cfg, d: d, log: log, start: time.Now(),
 		t: timing{TriggerMaxAge, PendingDeclineWait, SweepTimeout, DetachTimeout, RecordMaxAge, LateAnswerWindow,
-			bridge.MaxRingTimeout},
+			LateRejoinWindow, bridge.MaxRingTimeout, bridge.DefaultHold},
 		logins: map[any]*login{}, current: map[LoginKey]*login{}, rooms: map[id.RoomID]*roomState{},
 		members: map[id.RoomID]map[string]seenMember{}, bridged: map[string]time.Time{}, late: map[id.RoomID]time.Time{},
 		devices: map[id.UserID]bool{}, sticky: map[id.RoomID]bool{}}

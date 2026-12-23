@@ -83,6 +83,7 @@ type fakeCall struct {
 	sink        meowcaller.AudioSink        // the Leg's Receive
 	onState     func(meowcaller.VideoState) // the Leg's OnVideoState
 	sendErr     error
+	paused      bool          // SetMediaPaused's last
 	video       bool          // IsVideo
 	acceptErr   error         // AcceptVideo's
 	acceptBlock chan struct{} // non-nil: AcceptVideo waits until it is closed
@@ -151,6 +152,7 @@ func (f *fakeCall) Receive(sink meowcaller.AudioSink) { f.sink = sink }
 func (f *fakeCall) OnParticipantAudio(fn func(meowcaller.ParticipantAudioFrame)) {
 	f.onVoice = fn
 }
+func (f *fakeCall) SetMediaPaused(paused bool) { f.paused = paused }
 func (f *fakeCall) AcceptVideo() error {
 	if f.acceptBlock != nil {
 		<-f.acceptBlock
@@ -521,6 +523,17 @@ func TestLegRefused(t *testing.T) {
 		}
 		if got := l.Refused(); got != want {
 			t.Errorf("end %q: Refused() = %v, want %v", reason, got, want)
+		}
+	}
+}
+
+// PauseMedia is the call's; what the leg plays stays connected.
+func TestLegPauseMedia(t *testing.T) {
+	f := &fakeCall{}
+	var leg bridge.Pausable = newLeg(f, DefaultRing, zerolog.Nop())
+	for _, paused := range []bool{true, false} {
+		if leg.PauseMedia(paused); f.paused != paused {
+			t.Errorf("PauseMedia(%v): the call's media is paused %v", paused, f.paused)
 		}
 	}
 }
