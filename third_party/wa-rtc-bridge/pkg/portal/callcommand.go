@@ -132,7 +132,8 @@ func replyInElementCall(prefix string) notice {
 // dials the members it read before the ring, as one WhatsApp call (one member: a 1:1 call
 // to them), a voice call without your camera, or with the argument video a video call with
 // it (m8b-plan 4.1): only where the config allows it (GroupCalls.Video), and as a voice
-// call if the owner's setting is voice, which the reply says. Group calls are for the users
+// call if the owner's setting is voice, which the reply says. Where GroupCalls.Video allows
+// it and that setting too, the members' tiles show their cameras in either call (4.2). Group calls are for the users
 // D65 lists: anyone else gets replyGroupsOff before any other group reply. The refusals that
 // need no I/O come before groupTargets, in a DM portal's order, so no roster is read for a
 // call refused anyway.
@@ -186,7 +187,11 @@ func (h *Hub) CallCommand(ctx context.Context, room id.RoomID, sender id.UserID,
 	if settingErr != nil {
 		log.Warn().Err(settingErr).Msg("reading the call setting failed")
 	}
-	mode := portal.videoLimit(s.limit(bridge.OutgoingVideo(intent)))
+	people := s.limit(bridge.OutgoingVideo(intent)) // the members' tiles, in a group portal
+	mode := portal.videoLimit(people)
+	if !h.cfg.GroupCalls.Video {
+		people = bridge.VideoNone
+	}
 	var targets []types.JID
 	var readAt time.Time // when D50's state read began; zero in a DM portal
 	reply := ""          // a DM portal's: the ring is the answer
@@ -228,10 +233,11 @@ func (h *Hub) CallCommand(ctx context.Context, room id.RoomID, sender id.UserID,
 	}
 	msg := "call command: ringing you, then calling the contact on WhatsApp"
 	if portal.group() {
+		log = log.With().Stringer("people_video_mode", people).Logger()
 		msg = "call command: ringing you, then calling the group on WhatsApp"
 	}
 	log.Info().Stringer("setting", s).Stringer("video_mode", mode).Msg(msg)
-	go h.runOutbound(l, *portal, c, nil, targets, mode, log)
+	go h.runOutbound(l, *portal, c, nil, targets, mode, people, log)
 	return reply
 }
 

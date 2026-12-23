@@ -183,8 +183,8 @@ func (r Room) identity(bot id.UserID) (id.UserID, id.DeviceID) {
 }
 
 // videoLimit is the VideoMode of a call in r that the owner's setting allows as m: a group
-// call is a video call or bridges no video, neither of yours nor of theirs (m8-plan D48,
-// m8b-plan 4.1).
+// call is a video call or has no video of yours (m8-plan D48, m8b-plan 4.1). The members'
+// cameras are on their own tiles, which have a mode of their own (runOutbound's people).
 func (r Room) videoLimit(m bridge.VideoMode) bridge.VideoMode {
 	if r.group() && m != bridge.VideoCall {
 		return bridge.VideoNone
@@ -275,9 +275,10 @@ type Hub struct {
 
 // joinOptions are how one of our identities is in a room's call.
 type joinOptions struct {
-	mode    bridge.VideoMode
-	callers func(id.UserID) bool // whom the call is for (bridge.Matrix.WithCallers); nil: any human
-	people  bridge.PersonJoin    // the far side's people's tiles (bridge.Matrix.WithPeople); nil: none
+	mode        bridge.VideoMode
+	callers     func(id.UserID) bool // whom the call is for (bridge.Matrix.WithCallers); nil: any human
+	people      bridge.PersonJoin    // the far side's people's tiles (bridge.Matrix.WithPeople); nil: none
+	peopleVideo bridge.VideoMode     // theirs
 }
 
 // timing are the constants above, as fields so tests can shorten them; ring is the
@@ -319,7 +320,7 @@ func New(cfg Config, d Deps, log zerolog.Logger) *Hub {
 		devices: map[id.UserID]bool{}, sticky: map[id.RoomID]bool{}}
 	h.join = func(ctx context.Context, cli *mautrix.Client, room id.RoomID, o joinOptions, log zerolog.Logger) (
 		bridge.MatrixCall, error) {
-		return bridge.OpenMatrix(cli, room, h.d.HTTP, log).WithCallers(o.callers).WithPeople(o.people).JoinCall(ctx, o.mode)
+		return bridge.OpenMatrix(cli, room, h.d.HTTP, log).WithCallers(o.callers).WithPeople(o.people, o.peopleVideo).JoinCall(ctx, o.mode)
 	}
 	return h
 }

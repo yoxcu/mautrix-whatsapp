@@ -451,3 +451,79 @@ func TestPeopleConcurrent(t *testing.T) {
 		t.Error("an error was logged")
 	}
 }
+
+// Each person's camera goes to its own sink with its own orientation, counters and key frame
+// requests (m8b-plan 4.2); nobody's to the leg's own sink, and no member's stanza changes any.
+func TestPeopleCameras(t *testing.T) {
+	pt := newPeopleTest(t)
+	clip := mainClip(t)
+	own := &videoSink{}
+	pt.l.SendVideoTo(own)
+	us := participant(ownLID.ToNonAD(), ownJID.ToNonAD(), "connected", 3)
+	us.Self = true
+	pt.roster(us, participant(peerLID, peerPN, "connected", 1),
+		participant(memberLID, memberPN, "connected", 2))
+	people := pt.l.People().Connected()
+	peer, member := &videoSink{}, &videoSink{}
+	people[0].SendVideoTo(peer)
+	people[1].SendVideoTo(member)
+	people[0].RequestKeyframe() // no frame yet: nobody to ask
+	at := time.Unix(1000, 0)
+	frame := func(device types.JID, ssrc uint32, turned int, au []byte) {
+		pt.l.videoFrame(at, meowcaller.ParticipantVideoFrame{Sender: device.ToNonAD(), Device: device, SSRC: ssrc,
+			Orientation: turned, AccessUnit: au})
+		at = at.Add(100 * time.Millisecond)
+	}
+	pt.l.videoState(meowcaller.VideoState{Raw: 0, Orientation: 4}) // someone's camera off, landscape right
+	phone, desktop := deviceOf(peerLID, 1), deviceOf(peerLID, 5)
+	frame(phone, 11, 1, clip[0])
+	frame(deviceOf(memberPN, 1), 22, -1, clip[1])
+	frame(phone, 11, 0, clip[1])
+	if got := peer.got(); !slices.Equal(got, []string{"key frame", "frame"}) || !slices.Equal(peer.turned(), []int{3, 0}) {
+		t.Errorf("the first person's sink got %v, turned %v", got, peer.turned())
+	}
+	if got := member.got(); !slices.Equal(got, []string{"frame"}) || !slices.Equal(member.turned(), []int{-1}) {
+		t.Errorf("the second person's sink got %v, turned %v", got, member.turned())
+	}
+	people[1].RequestKeyframe()
+	people[0].RequestKeyframe()
+	pt.l.RequestKeyframe() // the call's own tile shows nobody
+	if got := pt.f.got(); !slices.Equal(got, []string{"keyframe of 22", "keyframe of 11"}) {
+		t.Errorf("asked %v", got)
+	}
+	rx, _ := pt.l.VideoStats()
+	if rx.Frames != 3 || rx.KeyFrames != 1 || rx.KeyframeRequests != 2 || rx.States != 1 || rx.StanzaOrientation != -1 || rx.Orientation != 0 {
+		t.Errorf("counted %+v", rx)
+	}
+	if rx, _ = pt.l.VideoStats(); rx.Frames != 0 || rx.KeyframeRequests != 0 || rx.First.IsZero() {
+		t.Errorf("the next take has %+v", rx)
+	}
+
+	// A second device of the same person: only once the first has been silent.
+	n := len(peer.got())
+	frame(desktop, 12, 1, clip[0])
+	frame(phone, 11, 1, clip[1])
+	at = at.Add(media.CameraIdle)
+	frame(desktop, 12, 1, clip[0])
+	frame(phone, 11, 1, clip[1])
+	if got := peer.got()[n:]; !slices.Equal(got, []string{"frame", "key frame"}) {
+		t.Errorf("with two devices: %v, want the phone's P frame, then the other's key frame", got)
+	}
+	people[0].RequestKeyframe()
+	if got := pt.f.got(); got[len(got)-1] != "keyframe of 12" {
+		t.Errorf("asked %v, want the device that is shown", got)
+	}
+
+	frame(deviceOf(ownLID.ToNonAD(), 7), 33, 0, clip[0]) // our own phone
+	n = len(peer.got())
+	people[0].SendVideoTo(nil)
+	frame(desktop, 12, 1, clip[1])
+	if len(peer.got()) != n || len(own.got()) != 0 {
+		t.Errorf("after its tile went %v; the call's own sink %v", peer.got()[n:], own.got())
+	}
+	pt.l.finish("over")
+	frame(phone, 11, 1, clip[0])
+	if rx, _ := pt.l.VideoStats(); rx.Frames != 3 {
+		t.Errorf("%d frames counted, want 3: not our own account's, none after the end", rx.Frames)
+	}
+}

@@ -37,11 +37,8 @@ var cameraCodecs = [...]webrtc.RTPCodecCapability{
 }
 
 const (
-	// cameraIdle without a frame mutes the camera (D17). Above WhatsApp's ~4 s IDR
-	// interval: after a loss meowcaller withholds frames until the next IDR, and a
-	// shorter idle would show the avatar for every loss the phone does not repair at
-	// once. A camera-off stanza still mutes at once. S0 1c/1d may tune it.
-	cameraIdle = 5 * time.Second
+	// cameraIdle without a frame mutes the camera (D17); a camera-off stanza mutes at once.
+	cameraIdle = media.CameraIdle
 	// cameraBindTimeout after the publish without a bind means the SFU took the track
 	// but did not negotiate its codec (room.enabled_codecs): no picture will ever flow.
 	cameraBindTimeout = 5 * time.Second

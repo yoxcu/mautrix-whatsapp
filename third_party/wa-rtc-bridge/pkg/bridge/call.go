@@ -390,7 +390,8 @@ func (r *callState) over() {
 		Int("rejoins", t.rejoins)
 	if p := t.tiles; p != (TileStats{}) {
 		e.Int("tiles_opened", p.Opened).Int("tiles_most", p.Most).Int("tiles_failed", p.Failed).
-			Int("tiles_lost", p.Lost).Int("tiles_no_ghost", p.NoGhost).Int("tiles_own_hides", t.hides)
+			Int("tiles_lost", p.Lost).Int("tiles_no_ghost", p.NoGhost).Int("tiles_own_hides", t.hides).
+			Int("tiles_cameras", p.Cameras).Int("tiles_cameras_waited", p.Waited)
 	}
 	v := t.video
 	e.Bool("lk_camera_published", v.lkPublished).Bool("lk_camera_bound", v.lkBound)

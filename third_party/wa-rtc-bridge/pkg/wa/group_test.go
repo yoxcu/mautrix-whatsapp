@@ -640,21 +640,43 @@ func TestGroupLegVideo(t *testing.T) {
 }
 
 // The 1:1 video call to a group's one other member (D51): our camera follows that phone's
-// states as in any 1:1 call, and its camera never reaches the call's own tile.
+// states as in any 1:1 call, and its camera, with those states too, is its person's: it
+// never reaches the call's own tile. If the call turns into a group call the camera ends.
 func TestGroupLegVideoOneMember(t *testing.T) {
 	st := newSendTest(t, true)
 	st.l.setMember(memberLID, testLID)
-	sink := &videoSink{}
-	st.l.SendVideoTo(sink)
+	own, sink := &videoSink{}, &videoSink{}
 	st.open()
+	st.l.People().(*people).list[0].SendVideoTo(sink)
+	st.l.SendVideoTo(own)
 	st.frames(2)
-	st.l.videoFrame(st.clk.Now(), meowcaller.ParticipantVideoFrame{AccessUnit: mainClip(t)[0], Orientation: -1})
+	show := func() {
+		st.l.videoFrame(st.clk.Now(), meowcaller.ParticipantVideoFrame{AccessUnit: mainClip(t)[0], Orientation: -1})
+	}
+	show()
 	st.memberState(0)
 	st.frames(2)
 	if got := st.keys(0); got != "IP" || st.tx().DroppedVoice != 2 {
 		t.Errorf("packetized %s, want IP: the phone's 0 makes a 1:1 call voice", got)
 	}
-	if got := sink.got(); len(got) != 0 {
+	st.l.videoState(meowcaller.VideoState{Raw: 1, Orientation: 4})
+	show()
+	st.l.RequestKeyframe()
+	st.l.People().(*people).list[0].RequestKeyframe()
+	if got := sink.got(); !slices.Equal(got, []string{"key frame", "off", "on", "key frame"}) || !slices.Equal(sink.turned(), []int{-1, 2}) {
+		t.Errorf("the member's camera: %v, turned %v", got, sink.turned())
+	}
+	if got := st.f.got(); strings.Count(strings.Join(got, ","), "keyframe") != 1 || !slices.Contains(got, "keyframe") {
+		t.Errorf("asked %v, want the 1:1 request once", got)
+	}
+	st.l.groupState(meowcaller.GroupCallState{TransactionID: 1, Participants: []meowcaller.GroupCallParticipant{
+		participant(memberLID, memberPN, "connected", 2), participant(peerLID, peerPN, "connected", 3)}})
+	n := len(sink.got())
+	show()
+	if got := sink.got()[n-1:]; !slices.Equal(got, []string{"off"}) {
+		t.Errorf("after the call turned into a group call: %v, want off and nothing after it", got)
+	}
+	if got := own.got(); len(got) != 0 {
 		t.Errorf("the member's camera reached the call's own tile: %v", got)
 	}
 }

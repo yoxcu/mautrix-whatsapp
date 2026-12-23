@@ -102,6 +102,29 @@ func TestVideoRxStatsKept(t *testing.T) {
 	}
 }
 
+// Add sums the counters and keeps the outer times; the last frame's values are the later
+// frame's, a stanza's those of the camera that got one.
+func TestVideoRxStatsAdd(t *testing.T) {
+	at := func(s int) time.Time { return time.Unix(int64(1000+s), 0) }
+	call := VideoRxStats{VideoOn: at(0), VideoCall: true, States: 2, StanzaOrientation: 1, LastRaw: 6, CameraOff: true,
+		Orientation: -1, RTPOrientation: -1, Upgrades: 1}
+	early := VideoRxStats{Frames: 3, Bytes: 9, KeyFrames: 1, MaxGap: 4 * time.Second, First: at(1), FirstKey: at(3), Last: at(9),
+		Orientation: 3, RTPOrientation: 1, StanzaOrientation: -1, LastRaw: -1, KeyframeRequests: 2}
+	late := VideoRxStats{Frames: 5, Bytes: 10, KeyFrames: 2, MaxGap: time.Second, First: at(2), FirstKey: at(2), Last: at(5),
+		Orientation: 0, RTPOrientation: 0, StanzaOrientation: -1, LastRaw: -1, KeyframeRequests: 1}
+	want := VideoRxStats{Frames: 8, Bytes: 19, KeyFrames: 3, MaxGap: 4 * time.Second, First: at(1), FirstKey: at(2), Last: at(9),
+		VideoOn: at(0), VideoCall: true, Upgrades: 1, Orientation: 3, RTPOrientation: 1, StanzaOrientation: 1, States: 2, LastRaw: 6,
+		CameraOff: true, KeyframeRequests: 3}
+	for _, order := range [][]VideoRxStats{{call, early, late}, {late, early, call}} {
+		got := order[0]
+		got.Add(order[1])
+		got.Add(order[2])
+		if got != want {
+			t.Errorf("%+v, want %+v", got, want)
+		}
+	}
+}
+
 // Key and Size follow the codec: the zero one is H.264.
 func TestVideoFrameKeySize(t *testing.T) {
 	data, err := os.ReadFile("testdata/wa-main-320x212.h264")

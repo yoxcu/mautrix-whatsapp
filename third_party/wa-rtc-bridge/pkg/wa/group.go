@@ -246,6 +246,6 @@ func (l *Leg) setGroup(lid func(types.JID) types.JID) {
 // Seal); our camera stops and no switch to video is accepted (the sender's escalated,
 // whose grouped is the one record of it).
 func (l *Leg) escalated() {
-	l.video.Seal()
+	l.cam.out.Seal()
 	l.sendEvent(func(s *sender) step { return s.escalated() })
 }

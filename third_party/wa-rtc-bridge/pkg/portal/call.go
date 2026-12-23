@@ -195,7 +195,7 @@ func (h *Hub) trigger(ctx context.Context, evt *event.Event, room Room, login Lo
 	log = log.With().Str("peer_jid", l.sess.LogJID(ctx, room.Peer)).Logger()
 	video := s.limit(bridge.OutgoingVideo(rtc.MemberIntent(evt))) // D32: Element's button decides
 	log.Info().Stringer("setting", s).Stringer("video_mode", video).Msg("outbound trigger: calling the contact on WhatsApp")
-	go h.runOutbound(l, room, c, p, nil, video, log)
+	go h.runOutbound(l, room, c, p, nil, video, bridge.VideoNone, log)
 }
 
 // runOutbound runs an admitted outgoing call as the room's identity (the ghost; the bot in
@@ -204,8 +204,9 @@ func (h *Hub) trigger(ctx context.Context, evt *event.Event, room Room, login Lo
 // the accept and declines at an unanswered end. Without one (`!wa call`, D42) nobody rang:
 // the identity rings the room, the first human to join (in a group portal: the owner,
 // m8-plan D46) is the answer, and an unanswered ring opens the late-answer window. In a
-// group portal the answer dials targets, the members `!wa call` read (D51).
-func (h *Hub) runOutbound(l *login, room Room, c *activeCall, p *pending, targets []types.JID, video bridge.VideoMode,
+// group portal the answer dials targets, the members `!wa call` read (D51), and the
+// members' tiles join with people as their mode.
+func (h *Hub) runOutbound(l *login, room Room, c *activeCall, p *pending, targets []types.JID, video, people bridge.VideoMode,
 	log zerolog.Logger) {
 	defer l.wg.Done()
 	var out bridge.Outcome
@@ -217,7 +218,7 @@ func (h *Hub) runOutbound(l *login, room Room, c *activeCall, p *pending, target
 	defer stopPulse()
 	o := bridge.CallOptions{Peer: room.label(ctx, l.sess), NoRing: p != nil, NoStartNotice: true,
 		RingTimeout: h.t.ring, Video: video, Log: log}
-	pr := &portalRoom{h: h, l: l, room: room, log: log}
+	pr := &portalRoom{h: h, l: l, room: room, people: people, log: log}
 	defer pr.unmarkCall() // before pulses.Wait, which may take the pulse's whole length
 	if h.cfg.RingRecipientWorkaround && p != nil {
 		o.OnAnswered = func() {
@@ -297,10 +298,11 @@ func (h *Hub) pulse(ctx context.Context, l *login, room Room, log zerolog.Logger
 // portalRoom is a portal as the core's MatrixRoom: the room's identity (Room.identity)
 // posts the notices and joins the call.
 type portalRoom struct {
-	h    *Hub
-	l    *login
-	room Room
-	log  zerolog.Logger
+	h      *Hub
+	l      *login
+	room   Room
+	people bridge.VideoMode // of the tiles in a group portal
+	log    zerolog.Logger
 	// unmark drops the identity's sweep marker; set once JoinCall succeeded, run by
 	// unmarkCall after the core hung the call up. Only the call's goroutine touches it.
 	unmark func()
@@ -337,7 +339,7 @@ func (r *portalRoom) JoinCall(ctx context.Context, video bridge.VideoMode) (brid
 	user, device := r.room.identity(r.h.d.Bot)
 	o := joinOptions{mode: video, callers: r.room.callers()}
 	if r.room.group() {
-		o.people = r.joinPerson
+		o.people, o.peopleVideo = r.joinPerson, r.people
 	}
 	call, unmark, err := r.h.joinCall(ctx, r.l, r.room.ID, user, device, o, r.log)
 	r.unmark = unmark
@@ -345,9 +347,9 @@ func (r *portalRoom) JoinCall(ctx context.Context, video bridge.VideoMode) (brid
 }
 
 // joinPerson is a group call's bridge.PersonJoin (m8b-plan D66): person, a WhatsApp JID,
-// joins as their ghost in the room, for nobody, voice only. Only one of the call's people
+// joins as their ghost in the room, for nobody. Only one of the call's people
 // has a ghost at a time: two joins would share a state key.
-func (r *portalRoom) joinPerson(ctx context.Context, person string) (bridge.MatrixCall, func(), error) {
+func (r *portalRoom) joinPerson(ctx context.Context, person string, video bridge.VideoMode) (bridge.MatrixCall, func(), error) {
 	jid, err := types.ParseJID(person)
 	if err != nil { // no ghost can have such a name
 		return nil, nil, bridge.ErrNoGhost
@@ -363,7 +365,7 @@ func (r *portalRoom) joinPerson(ctx context.Context, person string) (bridge.Matr
 	}
 	nobody := func(id.UserID) bool { return false }
 	call, unmark, err := r.h.joinCall(ctx, r.l, r.room.ID, ghost, GhostDevice,
-		joinOptions{mode: bridge.VideoNone, callers: nobody}, log)
+		joinOptions{mode: video, callers: nobody}, log)
 	if err != nil {
 		r.release(ghost)
 		return nil, nil, err

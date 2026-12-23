@@ -70,6 +70,16 @@ func (s *videoSink) got() []string {
 	return slices.Clone(s.events)
 }
 
+// turned are the frames' orientations.
+func (s *videoSink) turned() (got []int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, f := range s.frames {
+		got = append(got, f.Orientation)
+	}
+	return got
+}
+
 // mainClip is the WhatsApp-shaped test clip's access units: IDRs at 0 and 60.
 func mainClip(t *testing.T) [][]byte {
 	t.Helper()

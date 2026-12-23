@@ -1108,6 +1108,7 @@ type e2eSession struct {
 	groups  map[types.JID][]types.JID // the groups' members, as GroupCallTargets reads them
 	dialErr error                     // the next DialGroup's error, then nil
 	voice   func(i int) []float32     // what the i-th target says; nil: a sine of e2eGroupHz
+	film    func(i int) [][]byte      // the i-th target's camera, off until it is started; nil: nobody has one
 }
 
 // e2eDial is one dial: Dial's peer, or DialGroup's group and targets.
@@ -1163,7 +1164,7 @@ func (s *e2eSession) DialGroup(_ context.Context, group types.JID, targets []typ
 	_ zerolog.Logger) (bridge.OutboundLeg, error) {
 	d := e2eDial{peer: group, video: video, targets: slices.Clone(targets)}
 	s.mu.Lock()
-	err, voice := s.dialErr, s.voice
+	err, voice, film := s.dialErr, s.voice, s.film
 	s.dialErr = nil
 	if err != nil {
 		s.dialed = append(s.dialed, d)
@@ -1179,6 +1180,9 @@ func (s *e2eSession) DialGroup(_ context.Context, group types.JID, targets []typ
 	people := newE2EPeople()
 	for i, t := range targets {
 		people.all = append(people.all, people.person(t.String(), voice(i)))
+		if film != nil {
+			people.all[i].Source = e2evideo.NewSource(film(i))
+		}
 	}
 	leg := newE2ELegSaying(s.clip, people.out)
 	leg.people = people
@@ -1300,6 +1304,11 @@ func (l *e2eLeg) close() {
 	}
 	l.mu.Unlock()
 	l.Source.Close()
+	if l.people != nil {
+		for _, who := range l.people.all {
+			who.Source.Close()
+		}
+	}
 }
 
 func (l *e2eLeg) Play(src media.Source) {

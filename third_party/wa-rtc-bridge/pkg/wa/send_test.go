@@ -20,10 +20,10 @@ import (
 // sender: the tests assert what the fake would packetize, and that the Leg's taken is
 // that count, not the order of calls.
 
-// camera is a source for VideoIn as the VP8 stage is (D25): the Main clip's P frames,
+// testCamera is a source for VideoIn as the VP8 stage is (D25): the Main clip's P frames,
 // its IDR for the first frame and the first frame after a request; it ignores the
 // first lose requests (lost ones).
-type camera struct {
+type testCamera struct {
 	sink media.VideoSink
 	aus  [][]byte // the Main clip: an IDR, then P frames up to 59
 
@@ -34,7 +34,7 @@ type camera struct {
 	n        int // frames written
 }
 
-func (c *camera) request() {
+func (c *testCamera) request() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.requests++
@@ -45,14 +45,14 @@ func (c *camera) request() {
 	c.want = true
 }
 
-func (c *camera) asked() int {
+func (c *testCamera) asked() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.requests
 }
 
 // frame writes the next frame with RTP time rtp.
-func (c *camera) frame(rtp uint32) {
+func (c *testCamera) frame(rtp uint32) {
 	c.mu.Lock()
 	au := c.aus[1+c.n%59]
 	if c.want {
@@ -71,7 +71,7 @@ type sendTest struct {
 	l    *Leg
 	f    *fakeCall
 	clk  *media.FakeClock
-	cam  *camera
+	cam  *testCamera
 	rtp  uint32 // the next frame's
 	logs *syncBuffer
 }
@@ -108,7 +108,7 @@ func newSendTest(t *testing.T, video bool) *sendTest {
 	clk := &media.FakeClock{}
 	clk.Advance(time.Hour) // the sender's zero times mean "none yet"
 	l.clk = clk
-	st := &sendTest{t: t, l: l, f: f, clk: clk, cam: &camera{aus: mainClip(t), want: true}, logs: &logs}
+	st := &sendTest{t: t, l: l, f: f, clk: clk, cam: &testCamera{aus: mainClip(t), want: true}, logs: &logs}
 	st.cam.sink = l.VideoIn(st.cam.request)
 	t.Cleanup(func() { l.finish("test over") })
 	return st

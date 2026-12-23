@@ -36,17 +36,17 @@ func groupCall(t *testing.T) (*env, *fakeCall) {
 }
 
 // A group call's person joins as their ghost in the room (m8b-plan D66): its call device,
-// voice only, for nobody, without people of its own, marked for the sweep until unmark. A
-// DM portal's call has no people.
+// with the mode the bridge asks for, for nobody, without people of its own, marked for the
+// sweep until unmark. A DM portal's call has no people.
 func TestGroupPersonJoins(t *testing.T) {
 	e, bots := groupCall(t)
-	call, unmark, err := bots.people(t.Context(), membersG[0].String())
+	call, unmark, err := bots.people(t.Context(), membersG[0].String(), bridge.VideoBridged)
 	if err != nil {
 		t.Fatal(err)
 	}
 	c := e.ghostJoined(t)
 	if call != bridge.MatrixCall(c) || c.cli.UserID != ghostA || c.cli.DeviceID != GhostDevice ||
-		c.mode != bridge.VideoNone || c.people != nil {
+		c.mode != bridge.VideoBridged || c.people != nil {
 		t.Errorf("joined as %s %s with %v, people %v", c.cli.UserID, c.cli.DeviceID, c.mode, c.people != nil)
 	}
 	for _, u := range []id.UserID{owner, carol, bot, ghostB} {
@@ -94,7 +94,7 @@ func TestGroupPersonNoGhost(t *testing.T) {
 	e, bots := groupCall(t)
 	ctx := t.Context()
 	for _, person := range []string{membersG[2].String(), "", "@lid", "not.a.valid.jid@lid"} {
-		if _, _, err := bots.people(ctx, person); !errors.Is(err, bridge.ErrNoGhost) {
+		if _, _, err := bots.people(ctx, person, bridge.VideoNone); !errors.Is(err, bridge.ErrNoGhost) {
 			t.Errorf("person %q: %v, want ErrNoGhost", person, err)
 		}
 	}
@@ -102,12 +102,12 @@ func TestGroupPersonNoGhost(t *testing.T) {
 	e.res.mu.Lock()
 	e.res.members[number] = ghostA
 	e.res.mu.Unlock()
-	call, unmark, err := bots.people(ctx, membersG[0].String())
+	call, unmark, err := bots.people(ctx, membersG[0].String(), bridge.VideoNone)
 	if err != nil {
 		t.Fatal(err)
 	}
 	e.ghostJoined(t)
-	if _, _, err := bots.people(ctx, number.String()); !errors.Is(err, bridge.ErrNoGhost) {
+	if _, _, err := bots.people(ctx, number.String(), bridge.VideoNone); !errors.Is(err, bridge.ErrNoGhost) {
 		t.Errorf("a second person with the ghost: %v, want ErrNoGhost", err)
 	}
 	if line := e.logs.line("two people of the call have the same ghost: the second one gets no tile"); line["level"] != "warn" {
@@ -118,7 +118,7 @@ func TestGroupPersonNoGhost(t *testing.T) {
 	}
 	call.Hangup("left the call")
 	unmark()
-	if _, unmark, err := bots.people(ctx, number.String()); err != nil {
+	if _, unmark, err := bots.people(ctx, number.String(), bridge.VideoNone); err != nil {
 		t.Errorf("the second person once the ghost is free: %v", err)
 	} else {
 		e.ghostJoined(t).Hangup("left the call")
@@ -128,7 +128,7 @@ func TestGroupPersonNoGhost(t *testing.T) {
 	e.res.mu.Lock()
 	e.res.err = errors.New("database is locked")
 	e.res.mu.Unlock()
-	if _, _, err := bots.people(ctx, membersG[1].String()); err == nil || errors.Is(err, bridge.ErrNoGhost) {
+	if _, _, err := bots.people(ctx, membersG[1].String(), bridge.VideoNone); err == nil || errors.Is(err, bridge.ErrNoGhost) {
 		t.Errorf("a failed lookup: %v", err)
 	}
 	e.res.mu.Lock()
@@ -149,7 +149,7 @@ func TestGroupPersonJoinFails(t *testing.T) {
 	e.h.join = func(context.Context, *mautrix.Client, id.RoomID, joinOptions, zerolog.Logger) (bridge.MatrixCall, error) {
 		return nil, fail
 	}
-	if _, _, err := bots.people(t.Context(), person); !errors.Is(err, fail) {
+	if _, _, err := bots.people(t.Context(), person, bridge.VideoNone); !errors.Is(err, fail) {
 		t.Fatalf("error %v", err)
 	}
 	e.h.join = join
@@ -164,7 +164,7 @@ func TestGroupPersonJoinFails(t *testing.T) {
 		}
 	})
 	start := time.Now()
-	if _, _, err := bots.people(ctx, person); !errors.Is(err, context.Canceled) {
+	if _, _, err := bots.people(ctx, person, bridge.VideoNone); !errors.Is(err, context.Canceled) {
 		t.Errorf("a join given up: %v", err)
 	}
 	if d := time.Since(start); d > 3*time.Second {
@@ -175,7 +175,7 @@ func TestGroupPersonJoinFails(t *testing.T) {
 	if ms := e.kv.markers(t); len(ms) != 1 || ms[0].User != bot {
 		t.Errorf("markers %+v, want the bot's alone", ms)
 	}
-	_, unmark, err := bots.people(t.Context(), person)
+	_, unmark, err := bots.people(t.Context(), person, bridge.VideoNone)
 	if err != nil {
 		t.Fatalf("the retry: %v", err)
 	}
@@ -188,6 +188,9 @@ func TestGroupPersonJoinFails(t *testing.T) {
 // onePerson is a call's People with one person, who is always there.
 type onePerson struct{ id string }
 
+func (p onePerson) SendVideoTo(media.VideoSink) {}
+func (p onePerson) RequestKeyframe()            {}
+
 func (p onePerson) People() bridge.People      { return p }
 func (p onePerson) Connected() []bridge.Person { return []bridge.Person{p} }
 func (p onePerson) Changed() <-chan struct{}   { return nil }
@@ -195,8 +198,8 @@ func (p onePerson) ID() string                 { return p.id }
 func (p onePerson) Take() media.Source         { return media.NewMixer() }
 func (p onePerson) Return()                    {}
 
-// Hub.join, New's own, hands the options' people to the call: showing one asks for their
-// join.
+// Hub.join, New's own, hands the options' people and their mode to the call: showing one
+// asks for their join with it.
 func TestGroupJoinPeople(t *testing.T) {
 	e := newGroupEnv(t, groupCalls(true), false)
 	e.realGroup = make(chan bridge.MatrixCall, 1)
@@ -205,9 +208,9 @@ func TestGroupJoinPeople(t *testing.T) {
 		t.Fatal(err)
 	}
 	asked := make(chan string, 1)
-	call, err := e.h.join(t.Context(), cli, roomG, joinOptions{mode: bridge.VideoNone,
-		people: func(_ context.Context, person string) (bridge.MatrixCall, func(), error) {
-			asked <- person
+	call, err := e.h.join(t.Context(), cli, roomG, joinOptions{mode: bridge.VideoNone, peopleVideo: bridge.VideoCall,
+		people: func(_ context.Context, person string, video bridge.VideoMode) (bridge.MatrixCall, func(), error) {
+			asked <- person + " " + video.String()
 			return nil, nil, bridge.ErrNoGhost
 		}}, e.h.log)
 	if err != nil {
@@ -217,8 +220,8 @@ func TestGroupJoinPeople(t *testing.T) {
 	call.(bridge.PeopleTarget).ShowPeople(onePerson{"P1"})
 	select {
 	case p := <-asked:
-		if p != "P1" {
-			t.Errorf("asked for %q", p)
+		if want := "P1 " + bridge.VideoCall.String(); p != want {
+			t.Errorf("asked for %q, want %q", p, want)
 		}
 	case <-time.After(5 * time.Second):
 		t.Error("nobody was asked for")

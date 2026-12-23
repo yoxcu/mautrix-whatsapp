@@ -205,6 +205,11 @@ func (f *fakeCall) RequestPeerKeyframe() error {
 	return f.keyframeErr
 }
 
+func (f *fakeCall) RequestParticipantKeyframe(ssrc uint32) error {
+	f.record(fmt.Sprintf("keyframe of %d", ssrc))
+	return f.keyframeErr
+}
+
 func (f *fakeCall) SendVideoWithDuration(au []byte, d time.Duration) error {
 	if f.block != nil {
 		<-f.block

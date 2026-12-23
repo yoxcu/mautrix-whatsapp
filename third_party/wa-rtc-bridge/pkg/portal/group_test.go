@@ -215,26 +215,28 @@ func TestGroupCallCommandOneMember(t *testing.T) {
 
 // `!wa call video` in a group portal (m8b-plan 4.1): the bot joins and dials as a video call,
 // also to a group's one other member; with the "calls voice" setting it is a voice call and
-// the reply says why. Group video switched on changes nothing for a plain `!wa call`.
+// the reply says why. The members' tiles show their cameras also in a plain `!wa call`, but
+// not with that setting, nor while group video is off.
 func TestGroupCallCommandVideo(t *testing.T) {
 	for _, tc := range []struct {
 		name, setting string
 		args          []string
 		members       int
 		reply         string
-		mode          bridge.VideoMode
+		mode, people  bridge.VideoMode
 	}{
 		{"video", "", []string{"video"}, len(membersG), "Answer the ring here to call this group on WhatsApp as a " +
-			"video call. Every member's phone rings.", bridge.VideoCall},
-		{"any case, one member", "video", []string{"Video"}, 1, replyGroupVideoRing, bridge.VideoCall},
+			"video call. Every member's phone rings.", bridge.VideoCall, bridge.VideoCall},
+		{"any case, one member", "video", []string{"Video"}, 1, replyGroupVideoRing, bridge.VideoCall, bridge.VideoCall},
 		{"the voice setting", "voice", []string{"video"}, len(membersG), "Answer the ring here to call this group on " +
 			"WhatsApp. Every member's phone rings. It is a voice call and nobody sees your camera: video is off for you " +
-			"(`!wa calls voice`).", bridge.VideoNone},
-		{"no argument", "video", nil, len(membersG), replyGroupRing, bridge.VideoNone},
+			"(`!wa calls voice`).", bridge.VideoNone, bridge.VideoNone},
+		{"no argument", "video", nil, len(membersG), replyGroupRing, bridge.VideoNone, bridge.VideoBridged},
+		{"group video off", "video", nil, len(membersG), replyGroupRing, bridge.VideoNone, bridge.VideoNone},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := groupCalls(true)
-			cfg.GroupCalls.Video = true
+			cfg.GroupCalls.Video = tc.name != "group video off"
 			e := newGroupEnv(t, cfg, false)
 			e.sess.targets = membersG[:tc.members]
 			if tc.setting != "" {
@@ -247,6 +249,9 @@ func TestGroupCallCommandVideo(t *testing.T) {
 			if c.mode != tc.mode || c.For(carol) || !c.For(owner) {
 				t.Errorf("joined with %v, want %v, for the owner alone", c.mode, tc.mode)
 			}
+			if c.peopleVideo != tc.people {
+				t.Errorf("the members' tiles join with %v, want %v", c.peopleVideo, tc.people)
+			}
 			rung(t, c)
 			e.ownerJoins(roomG)
 			leg := e.dialled(t)
@@ -257,7 +262,7 @@ func TestGroupCallCommandVideo(t *testing.T) {
 			leg.end("hung up by the peer")
 			e.waitCallOver(roomG)
 			line := e.logs.line("call command: ringing you, then calling the group on WhatsApp")
-			if line["video_mode"] != tc.mode.String() {
+			if line["video_mode"] != tc.mode.String() || line["people_video_mode"] != tc.people.String() {
 				t.Errorf("command line %v", line)
 			}
 			e.groupLogClean(t)

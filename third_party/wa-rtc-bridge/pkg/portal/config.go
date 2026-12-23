@@ -32,8 +32,9 @@ type GroupCalls struct {
 	// Multi allows groups with 2 to 31 other members too (a WhatsApp group call); false
 	// = only groups with one other member, called 1:1 (D51).
 	Multi bool `yaml:"multi"`
-	// Video allows `call video`, a video call with your camera, to the groups Users and
-	// Multi allow (m8b-plan 4.1); false = group calls are voice calls.
+	// Video allows video to the groups Users and Multi allow: `call video`, a video call
+	// with your camera (m8b-plan 4.1), and the members' cameras on their tiles in every group
+	// call (4.2); false = group calls are voice calls.
 	Video bool `yaml:"video"`
 }
 
@@ -68,8 +69,9 @@ calls:
         # false = only groups with one other member, called 1:1. true = groups with up to 31 other members too:
         # every member's phone rings.
         multi: false
-        # true = "!wa call video" calls a group as a WhatsApp video call, with your camera. Not tried with real
-        # WhatsApp groups yet. false = the command refuses it and rings nobody; "!wa call" never sends your camera.
+        # true = "!wa call video" calls a group as a WhatsApp video call, with your camera, and every group call shows
+        # the members' cameras on their tiles, at most 6 at once. Not tried with real WhatsApp groups yet.
+        # false = the command refuses it and rings nobody, and nobody's camera is shown. "!wa call" never sends yours.
         video: false
 `
 

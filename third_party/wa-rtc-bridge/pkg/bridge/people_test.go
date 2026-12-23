@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -49,17 +50,29 @@ type crowdPerson struct {
 	c     *crowd
 	name  string
 	voice *media.Mixer
+	cam   media.VideoSwitch // where SendVideoTo's frames go
+	asked atomic.Int32      // RequestKeyframe calls
 }
 
-func (p *crowdPerson) ID() string         { return p.name }
-func (p *crowdPerson) Take() media.Source { p.c.add(p.name + " take"); return p.voice }
-func (p *crowdPerson) Return()            { p.c.add(p.name + " return") }
+func (p *crowdPerson) SendVideoTo(sink media.VideoSink) { p.cam.Set(sink) }
+func (p *crowdPerson) RequestKeyframe()                 { p.asked.Add(1) }
+func (p *crowdPerson) ID() string                       { return p.name }
+func (p *crowdPerson) Take() media.Source               { p.c.add(p.name + " take"); return p.voice }
+func (p *crowdPerson) Return()                          { p.c.add(p.name + " return") }
 
 // crowdCall is a tile's MatrixCall.
 type crowdCall struct {
 	*fakeCall
-	c    *crowd
-	name string
+	c     *crowd
+	name  string
+	video VideoMode // PersonJoin's
+	cam   tileCam
+	ask   func() // VideoIn's
+}
+
+func (l *crowdCall) VideoIn(requestKeyframe func()) media.VideoSink {
+	l.ask = requestKeyframe
+	return &l.cam
 }
 
 // ghostOf is the user name's tile joins as.
@@ -136,7 +149,7 @@ func (c *crowd) leave(who *crowdPerson) {
 	synctest.Wait()
 }
 
-func (c *crowd) join(ctx context.Context, name string) (MatrixCall, func(), error) {
+func (c *crowd) join(ctx context.Context, name string, video VideoMode) (MatrixCall, func(), error) {
 	c.add(name + " join")
 	c.mu.Lock()
 	c.joins[name] = append(c.joins[name], time.Now())
@@ -150,7 +163,7 @@ func (c *crowd) join(ctx context.Context, name string) (MatrixCall, func(), erro
 			return nil, nil, err
 		}
 	}
-	call := &crowdCall{fakeCall: newFakeCall(), c: c, name: name}
+	call := &crowdCall{fakeCall: newFakeCall(), c: c, name: name, video: video}
 	if !c.unbound {
 		close(call.bound)
 	}
@@ -780,7 +793,7 @@ func TestWithPeople(t *testing.T) {
 	}
 	cli.DeviceID, cli.Log = "BOT", zerolog.Nop()
 	m := OpenMatrix(cli, "!room:hs", &http.Client{}, zerolog.Nop())
-	with := m.WithCallers(func(u id.UserID) bool { return u == alice }).WithPeople(newCrowd().join)
+	with := m.WithCallers(func(u id.UserID) bool { return u == alice }).WithPeople(newCrowd().join, VideoCall)
 	if m.person != nil || with.callers == nil {
 		t.Error("WithPeople changed its receiver or lost the callers")
 	}
@@ -792,8 +805,9 @@ func TestWithPeople(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if c := call.(*matrixCall); (c.person != nil) != tc.want || (c.callers != nil) != tc.want {
-			t.Errorf("want %v: person %v callers %v", tc.want, c.person != nil, c.callers != nil)
+		if c := call.(*matrixCall); (c.person != nil) != tc.want || (c.callers != nil) != tc.want ||
+			(c.personVideo == VideoCall) != tc.want {
+			t.Errorf("want %v: person %v with %v, callers %v", tc.want, c.person != nil, c.personVideo, c.callers != nil)
 		}
 		own := call.(*matrixCall).own
 		own.hide()
@@ -814,8 +828,8 @@ func TestWithPeople(t *testing.T) {
 // The call over line has the tiles' totals, and none of their fields for a call without
 // tiles.
 func TestCallOverTiles(t *testing.T) {
-	keys := []string{"tiles_opened", "tiles_most", "tiles_failed", "tiles_lost", "tiles_no_ghost", "tiles_own_hides"}
-	for _, stats := range []TileStats{{}, {Opened: 6, Most: 5, Failed: 4, Lost: 3, NoGhost: 2}} {
+	keys := []string{"tiles_cameras", "tiles_cameras_waited", "tiles_opened", "tiles_most", "tiles_failed", "tiles_lost", "tiles_no_ghost", "tiles_own_hides"}
+	for _, stats := range []TileStats{{}, {Cameras: 8, Waited: 7, Opened: 6, Most: 5, Failed: 4, Lost: 3, NoGhost: 2}} {
 		o, logs := logged()
 		r := newRun()
 		r.call.stats.Tiles, r.call.stats.Hides = stats, 1
@@ -833,14 +847,14 @@ func TestCallOverTiles(t *testing.T) {
 				if ok {
 					t.Errorf("%s without tiles: %v", key, line)
 				}
-			} else if v != float64(6-i) {
+			} else if v != float64(8-i) {
 				t.Errorf("%s = %v", key, v)
 			}
 		}
 	}
-	s := TileStats{Opened: 1, Most: 3, Failed: 1, Lost: 1, NoGhost: 1}
-	s.Add(TileStats{Opened: 2, Most: 2, Failed: 3, Lost: 4, NoGhost: 5})
-	if s != (TileStats{Opened: 3, Most: 3, Failed: 4, Lost: 5, NoGhost: 6}) {
+	s := TileStats{Opened: 1, Most: 3, Failed: 1, Lost: 1, NoGhost: 1, Cameras: 6, Waited: 1}
+	s.Add(TileStats{Opened: 2, Most: 2, Failed: 3, Lost: 4, NoGhost: 5, Cameras: 2, Waited: 6})
+	if s != (TileStats{Opened: 3, Most: 3, Failed: 4, Lost: 5, NoGhost: 6, Cameras: 6, Waited: 7}) {
 		t.Errorf("sum %+v", s)
 	}
 }
