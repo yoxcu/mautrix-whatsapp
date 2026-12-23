@@ -10,7 +10,8 @@ import (
 )
 
 // Subscriptions (m7-plan D35). Every remote audio track is subscribed when it is
-// published, unless OnAudio refused it; a camera from SubscribeCamera on. The SDK fires
+// published, unless OnAudio refused it; a camera from SubscribeCamera on; nothing of an
+// identity Options.Hears refuses. The SDK fires
 // OnTrackPublished again after a restart only if it ran OnRestarting, and a restart
 // after a failed resume skips that (lksdk engine.go:868-905): the remote participants
 // stay, a track whose SID survived gets no event, and its subscription went with the
@@ -19,9 +20,10 @@ import (
 // connected and the track is still listed. Subscribing a live subscription again is a
 // no-op at the SFU.
 
-// remotePublication is the part of *lksdk.RemoteTrackPublication the subscriptions use.
+// remotePublication is what the subscriptions use of a remote track: sdkPublication.
 type remotePublication interface {
 	SID() string
+	Identity() string // its participant's
 	Kind() lksdk.TrackKind
 	SetSubscribed(subscribed bool) error
 	// Each setter sends all of the track's settings: the quality and the enabled state.
@@ -29,6 +31,15 @@ type remotePublication interface {
 	SetEnabled(enabled bool)
 	IsEnabled() bool
 }
+
+// sdkPublication is the SDK's publication, which does not name its participant, with rp's
+// identity.
+type sdkPublication struct {
+	*lksdk.RemoteTrackPublication
+	rp *lksdk.RemoteParticipant
+}
+
+func (p sdkPublication) Identity() string { return p.rp.Identity() }
 
 // remoteRoom is what the subscriptions read of the SDK room (an interface so tests can
 // fake it): the remote publications it lists now, and whether it is connected.
@@ -45,7 +56,7 @@ func (s sdkRemote) publications() []remotePublication {
 	for _, rp := range s.GetRemoteParticipants() {
 		for _, pub := range rp.TrackPublications() {
 			if p, ok := pub.(*lksdk.RemoteTrackPublication); ok {
-				out = append(out, p)
+				out = append(out, sdkPublication{p, rp})
 			}
 		}
 	}
@@ -77,9 +88,12 @@ func (r *Room) assert(pub remotePublication) error {
 }
 
 // wanted reports whether the room keeps pub subscribed, while it is open: an audio track
-// we read, or a camera since SubscribeCamera. The one rule of OnTrackPublished,
-// OnReconnected and a reader's EOF.
+// we read, or a camera since SubscribeCamera, of an identity we hear. The one rule of
+// OnTrackPublished, OnReconnected and a reader's EOF.
 func (r *Room) wanted(pub remotePublication) bool {
+	if !r.hears(pub.Identity()) {
+		return false
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed || r.ignored[pub.SID()] {
@@ -91,6 +105,9 @@ func (r *Room) wanted(pub remotePublication) bool {
 	}
 	return pub.Kind() == lksdk.TrackKindAudio
 }
+
+// hears is Options.Hears.
+func (r *Room) hears(identity string) bool { return r.o.Hears == nil || r.o.Hears(identity) }
 
 // reassert subscribes every wanted track the SDK lists (OnReconnected).
 func (r *Room) reassert() {

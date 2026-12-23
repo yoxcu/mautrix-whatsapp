@@ -18,7 +18,8 @@ package connector
 
 // The glue between mautrix-whatsapp and wa-rtc-bridge's call layer (pkg/portal), which
 // bridges 1:1 WhatsApp voice and video calls into the DM portals and, from a group
-// portal's `call` command, WhatsApp group voice calls (m8-plan D43-D65). Everything here is
+// portal's `call` command, WhatsApp group voice calls (m8-plan D43-D65), whose people join
+// as their ghosts (m8b-plan). Everything here is
 // reached from the one-line hooks tagged "wa-rtc-bridge" in the upstream files; with
 // network.calls.enabled false the hub is nil and every hook does what upstream does.
 
@@ -193,7 +194,7 @@ func convertMissedCall(_ context.Context, _ *bridgev2.Portal, _ bridgev2.MatrixA
 	}, nil
 }
 
-// callResolver finds the DM and group portals for the hub, from bridgev2's caches (and
+// callResolver finds the DM and group portals and the ghosts of a group's people for the hub, from bridgev2's caches (and
 // its DB on a cache miss, and for a group portal's logins).
 type callResolver struct {
 	wa *WhatsAppConnector
@@ -206,13 +207,9 @@ var _ portal.Resolver = callResolver{}
 // handleWACallStart posts its notice in, since the offer's LID-PN mapping is stored
 // before either runs.
 func (r callResolver) Inbound(ctx context.Context, login portal.LoginKey, peer types.JID) (*portal.Room, error) {
-	ul := r.wa.Bridge.GetCachedUserLoginByID(networkid.UserLoginID(login))
-	if ul == nil {
-		return nil, fmt.Errorf("login %s is not loaded", login)
-	}
-	w, ok := ul.Client.(*WhatsAppClient)
-	if !ok {
-		return nil, fmt.Errorf("login %s has no WhatsApp client", login)
+	ul, w, err := r.login(login)
+	if err != nil {
+		return nil, err
 	}
 	key := w.makeWAPortalKey(w.maybeConvertJIDToLID(ctx, peer.ToNonAD()))
 	p, err := r.wa.Bridge.GetExistingPortalByKey(ctx, key)
@@ -226,6 +223,52 @@ func (r callResolver) Inbound(ctx context.Context, login portal.LoginKey, peer t
 		return nil, portal.ErrNoPortal
 	}
 	return room, nil
+}
+
+// login is a loaded login and its client.
+func (r callResolver) login(key portal.LoginKey) (*bridgev2.UserLogin, *WhatsAppClient, error) {
+	ul := r.wa.Bridge.GetCachedUserLoginByID(networkid.UserLoginID(key))
+	if ul == nil {
+		return nil, nil, fmt.Errorf("login %s is not loaded", key)
+	}
+	w, ok := ul.Client.(*WhatsAppClient)
+	if !ok {
+		return nil, nil, fmt.Errorf("login %s has no WhatsApp client", key)
+	}
+	return ul, w, nil
+}
+
+// Member finds the ghost of a group call's person that is joined in the group's portal
+// (m8b-plan, the user's answer to question 6): their LID's, else their phone number's,
+// which a room from before WhatsApp's LIDs may still have. It never makes one join.
+func (r callResolver) Member(ctx context.Context, login portal.LoginKey, room id.RoomID, person types.JID) (id.UserID, error) {
+	_, w, err := r.login(login)
+	if err != nil {
+		return "", err
+	}
+	lid, pn := person, person
+	switch person.Server {
+	case types.HiddenUserServer:
+		pn, err = w.GetStore().LIDs.GetPNForLID(ctx, person)
+	case types.DefaultUserServer:
+		lid, err = w.GetStore().LIDs.GetLIDForPN(ctx, person)
+	}
+	if err != nil {
+		return "", fmt.Errorf("looking up a person's other ID: %w", err)
+	}
+	if w.IsOwnJID(lid) || w.IsOwnJID(pn) {
+		return "", bridge.ErrNoGhost
+	}
+	for _, jid := range []types.JID{lid, pn} { // an unknown one is the ghost of "", in no room
+		ghost := r.mc.FormatGhostMXID(waid.MakeUserID(jid))
+		member, err := r.mc.GetMemberInfo(ctx, room, ghost)
+		if err != nil {
+			return "", fmt.Errorf("reading a ghost's membership: %w", err)
+		} else if member != nil && member.Membership == event.MembershipJoin {
+			return ghost, nil
+		}
+	}
+	return "", bridge.ErrNoGhost
 }
 
 // Outbound finds the DM or group portal with the Matrix room ID roomID and its login: a

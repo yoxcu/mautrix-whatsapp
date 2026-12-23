@@ -9,6 +9,7 @@ import (
 	"github.com/rs/zerolog"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
+	"maunium.net/go/mautrix/id"
 
 	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/logid"
@@ -138,7 +139,8 @@ func (h *Hub) detach(l *login) {
 // sweep clears the call memberships the markers list, i.e. those the previous run of
 // this login did not leave (killed, or restarted faster than the delayed leave fires).
 // It holds the login's gate meanwhile: the device IDs are constants, so a call admitted
-// now would join on the very state key being emptied.
+// now would join on the very state key being emptied. A failure costs one notice per room: a
+// group call leaves up to 32 memberships in one.
 func (h *Hub) sweep(l *login) {
 	defer l.wg.Done()
 	defer func() {
@@ -158,6 +160,7 @@ func (h *Hub) sweep(l *login) {
 		return
 	}
 	l.log.Info().Int("entries", len(ms)).Msg("sweeping call memberships left over from the last run")
+	noticed := map[id.RoomID]bool{}
 	for _, m := range ms {
 		if ctx.Err() != nil {
 			l.log.Warn().Msg("sweep cut short; the rest is swept at the next start")
@@ -165,13 +168,20 @@ func (h *Hub) sweep(l *login) {
 		}
 		log := l.log.With().Stringer("room_id", m.Room).Str("user", logid.Mask(string(m.User))).Logger()
 		cleared, err := h.clearMembership(ctx, m)
+		why := ""
+		if err != nil {
+			why = logid.Mask(err.Error()) // a failed request's holds its URL, and that the ghost's number
+		}
 		switch {
 		case err != nil && ctx.Err() != nil:
-			log.Warn().Err(err).Msg("sweep cut short; the rest is swept at the next start")
+			log.Warn().Str(zerolog.ErrorFieldName, why).Msg("sweep cut short; the rest is swept at the next start")
 			return
 		case err != nil:
-			log.Warn().Err(err).Msg("clearing a call membership left over from the last run failed")
-			h.botNotice(context.WithoutCancel(ctx), m.Room, noticeSweepFailed(err), log)
+			log.Warn().Str(zerolog.ErrorFieldName, why).Msg("clearing a call membership left over from the last run failed")
+			if !noticed[m.Room] {
+				noticed[m.Room] = true
+				h.botNotice(context.WithoutCancel(ctx), m.Room, noticeSweepFailed(why), log)
+			}
 		case cleared:
 			log.Info().Msg("cleared a call membership left over from the last run")
 		}

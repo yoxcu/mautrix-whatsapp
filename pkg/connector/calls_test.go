@@ -695,6 +695,90 @@ func TestResolverOutbound(t *testing.T) {
 	}
 }
 
+// members is the appservice's state store, as far as Member reads it.
+type members struct {
+	appservice.StateStore
+	in  map[id.UserID]event.Membership // of !group:example.com
+	err error
+}
+
+func (m members) GetMember(_ context.Context, room id.RoomID, user id.UserID) (*event.MemberEventContent, error) {
+	if room != "!group:example.com" || m.in[user] == "" {
+		return nil, m.err
+	}
+	return &event.MemberEventContent{Membership: m.in[user]}, m.err
+}
+
+// TestResolverMember: a person's tile is the ghost joined in the room, their LID's before
+// their phone number's, from either of the two IDs. Anyone else has none, and neither has
+// the login's own account: bridge.ErrNoGhost, which a failed lookup is not.
+func TestResolverMember(t *testing.T) {
+	f := newResolverFixture(t, portal.Config{})
+	ctx := context.Background()
+	mc := f.wa.Bridge.Matrix.(*matrix.Connector)
+	r := callResolver{wa: f.wa, mc: mc}
+	w := f.wa.Bridge.GetCachedUserLoginByID(f.bob).Client.(*WhatsAppClient)
+	lid := func(s string) types.JID { return types.NewJID(s, types.HiddenUserServer) }
+	pn := func(s string) types.JID { return types.NewJID(s, types.DefaultUserServer) }
+	w.LID = lid("100000000000099")
+	for l, p := range map[string]string{"100000000000011": "4917300000011", "100000000000012": "4917300000012",
+		"100000000000013": "4917300000013", "100000000000014": "4917300000014"} {
+		if err := w.GetStore().LIDs.PutLIDMapping(ctx, lid(l), pn(p)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const lidGhost, pnGhost = "@whatsapp_lid-%s:example.com", "@whatsapp_%s:example.com"
+	ghost := func(format, user string) id.UserID { return id.UserID(fmt.Sprintf(format, user)) }
+	store := &members{in: map[id.UserID]event.Membership{
+		ghost(lidGhost, "100000000000011"): event.MembershipJoin, // 11: both
+		ghost(pnGhost, "4917300000011"):    event.MembershipJoin,
+		ghost(lidGhost, "100000000000012"): event.MembershipLeave, // 12: the number's alone
+		ghost(pnGhost, "4917300000012"):    event.MembershipJoin,
+		ghost(lidGhost, "100000000000013"): event.MembershipInvite, // 13: none joined
+		ghost(pnGhost, "4917300000013"):    event.MembershipLeave,
+		ghost(lidGhost, "100000000000021"): event.MembershipJoin, // 21, 22: one ID known
+		ghost(pnGhost, "4917300000022"):    event.MembershipJoin,
+		ghost(lidGhost, "100000000000099"): event.MembershipJoin, // the login's own
+		ghost(pnGhost, "491510000001"):     event.MembershipJoin,
+	}}
+	mc.AS.StateStore = store
+	for _, tc := range []struct {
+		name   string
+		room   id.RoomID
+		person types.JID
+		want   id.UserID
+	}{
+		{"both, by LID", "!group:example.com", lid("100000000000011"), ghost(lidGhost, "100000000000011")},
+		{"both, by number", "!group:example.com", pn("4917300000011"), ghost(lidGhost, "100000000000011")},
+		{"both, by device", "!group:example.com", types.NewADJID("4917300000011", 0, 3), ghost(lidGhost, "100000000000011")},
+		{"the number's, by LID", "!group:example.com", lid("100000000000012"), ghost(pnGhost, "4917300000012")},
+		{"the number's, by number", "!group:example.com", pn("4917300000012"), ghost(pnGhost, "4917300000012")},
+		{"invited and left", "!group:example.com", lid("100000000000013"), ""},
+		{"never there", "!group:example.com", lid("100000000000014"), ""},
+		{"another room", "!split:example.com", lid("100000000000011"), ""},
+		{"a LID without a known number", "!group:example.com", lid("100000000000021"), ghost(lidGhost, "100000000000021")},
+		{"a number without a known LID", "!group:example.com", pn("4917300000022"), ghost(pnGhost, "4917300000022")},
+		{"own LID", "!group:example.com", lid("100000000000099"), ""},
+		{"own number", "!group:example.com", pn("491510000001"), ""},
+		{"nobody", "!group:example.com", types.EmptyJID, ""},
+		{"a group", "!group:example.com", f.group, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := r.Member(ctx, portal.LoginKey(f.bob), tc.room, tc.person)
+			if got != tc.want || (tc.want == "") != errors.Is(err, bridge.ErrNoGhost) || (tc.want == "") != (err != nil) {
+				t.Errorf("Member = %q, %v; want %q", got, err, tc.want)
+			}
+		})
+	}
+	store.err = errors.New("no database")
+	if _, err := r.Member(ctx, portal.LoginKey(f.bob), "!group:example.com", lid("100000000000011")); !errors.Is(err, store.err) {
+		t.Errorf("a failed lookup is %v", err)
+	}
+	if _, err := r.Member(ctx, "nobody", "!group:example.com", lid("100000000000011")); err == nil || errors.Is(err, bridge.ErrNoGhost) {
+		t.Errorf("a login that is not loaded is %v", err)
+	}
+}
+
 // TestGroupCallCommandGlue: `!wa call` in group portals through the glue and the hub
 // (D65 first, then D47's and D60's replies; pkg/portal's tests cover the rest). Bob's
 // login is attached but not connected, so a call of his is refused with the hub's

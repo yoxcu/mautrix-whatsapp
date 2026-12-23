@@ -185,6 +185,7 @@ type fakeCall struct {
 	callers    func(id.UserID) bool      // For's callers (Matrix.WithCallers); nil = every human
 	stats      MatrixStats               // what Stats returns
 	bound      chan struct{}
+	heard      chan struct{}
 	rang       chan time.Duration // gets the lifetime of every Ring
 	out        media.Source       // AudioOut, the same every call
 
@@ -198,7 +199,7 @@ type fakeCall struct {
 }
 
 func newFakeCall() *fakeCall {
-	return &fakeCall{bound: make(chan struct{}), rang: make(chan time.Duration, 1), done: make(chan struct{}),
+	return &fakeCall{bound: make(chan struct{}), heard: make(chan struct{}), rang: make(chan time.Duration, 1), done: make(chan struct{}),
 		out: media.NewMixer(), stats: MatrixStats{Membership: rtc.MembershipStats{Restarts: 1}}}
 }
 
@@ -257,6 +258,7 @@ func (c *fakeCall) Present(context.Context) (map[string]rtc.CallMember, error) {
 	return c.present, c.presentErr
 }
 func (c *fakeCall) Bound() <-chan struct{} { return c.bound }
+func (c *fakeCall) Heard() <-chan struct{} { return c.heard }
 func (c *fakeCall) Stats() MatrixStats     { return c.stats }
 
 func (c *fakeCall) step(s string) {

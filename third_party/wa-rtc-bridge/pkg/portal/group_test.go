@@ -110,7 +110,8 @@ func TestRoomGroup(t *testing.T) {
 // joins as WABOT, voice only for the owner alone, after groupLevels are written (an
 // announcement group keeps its other levels); carol's join dials nothing; the owner's
 // dials the members read before the ring, once; the bot's end notice names the group and
-// says to leave. No pulse, no ghost, no group ID, number or name in the log.
+// says to leave. No pulse, no ghost (the leg has no people here; see people_test.go), no
+// group ID, number or name in the log.
 func TestGroupCallCommand(t *testing.T) {
 	e := newGroupEnv(t, groupCalls(true), true)
 	if reply := e.call(roomG, owner); reply != replyGroupRing {

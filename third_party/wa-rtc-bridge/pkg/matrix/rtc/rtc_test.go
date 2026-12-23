@@ -743,6 +743,71 @@ func TestJoinNeedsDelayID(t *testing.T) {
 	}
 }
 
+// A join given up while its content is on the way is taken back at once: the homeserver
+// may have taken it. The delayed leave stays, for content that lands even later. A join the
+// homeserver refuses sends nothing more.
+func TestJoinGivenUp(t *testing.T) {
+	f := callHS(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.on("PUT "+member, func(r fakeReq) (int, any) {
+		cancel() // the caller gives up; the homeserver goes on
+		return f.memberPUT(r)
+	})
+	tk := tickers{make(chan time.Time)}
+	if _, err := join(ctx, f.client(), room, &RoomInfo{Version: "10"}, svc, IntentAudio, zerolog.Nop(), tk.new); !errors.Is(err, context.Canceled) {
+		t.Fatalf("join given up: %v", err)
+	}
+	if k := keys(f.since(0)); !reflect.DeepEqual(k, []string{list, sched, "PUT " + member, "PUT " + member}) {
+		t.Fatalf("requests %v", k)
+	}
+	f.mu.Lock()
+	pending := len(f.pending)
+	f.mu.Unlock()
+	if f.member() != "{}" || pending != 1 {
+		t.Fatalf("membership %q, %d delayed leaves pending; want {} and 1", f.member(), pending)
+	}
+
+	f = callHS(t)
+	f.reply("PUT "+member, 403, errBody("M_FORBIDDEN"))
+	if _, err := join(context.Background(), f.client(), room, &RoomInfo{Version: "10"}, svc, IntentAudio, zerolog.Nop(), tk.new); !errors.Is(err, mautrix.MForbidden) {
+		t.Fatalf("refused join: %v", err)
+	}
+	if k := keys(f.since(0)); !reflect.DeepEqual(k, []string{list, sched, "PUT " + member}) {
+		t.Fatalf("requests of a refused join %v", k)
+	}
+}
+
+// A request that gets no answer fails with an error that holds its URL, and so the user ID
+// of a ghost named by a phone number: the log and the stats have it masked.
+func TestErrorsMasked(t *testing.T) {
+	const number = "4917300000001"
+	f := newFakeHS(t)
+	cli := f.client()
+	cli.UserID = id.UserID("@whatsapp_" + number + ":hs")
+	cli.SetAppServiceUserID = true
+	cli.DefaultHTTPRetries = 0
+	f.srv.Close()
+	var log bytes.Buffer
+	life, cancel := context.WithCancel(context.Background())
+	m := &Membership{cli: cli, room: room, stateKey: StateKey(cli.UserID, device, "10"), log: zerolog.New(&log),
+		delayID: "d1", cancel: cancel, done: make(chan struct{})}
+	close(m.done)
+	m.cancelStale(life)
+	m.keepAlive(life)
+	last := m.Take().LastError
+	err := m.Leave(context.Background())
+	if err == nil || !strings.Contains(err.Error(), number) {
+		t.Fatalf("the fixture's errors name no number: %v", err)
+	}
+	if n := strings.Count(log.String(), "\n"); n != 3 || last == "" {
+		t.Fatalf("%d log lines, last error %q; want 3 and one", n, last)
+	}
+	if strings.Contains(log.String(), number) || strings.Contains(last, number) {
+		t.Errorf("the number is in the log or the stats: %s %s", log.String(), last)
+	}
+}
+
 // A run that was killed left its delayed leave pending on the same state key. Join
 // cancels it first: it would otherwise fire into the new membership, and as the
 // restarts of our own leave keep succeeding, nothing would notice.

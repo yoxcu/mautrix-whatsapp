@@ -261,6 +261,7 @@ type totals struct {
 	lkLost          int           // of which lost
 	keepAliveErrors int           // failed delayed-leave keep-alive requests
 	rejoins         int           // memberships re-sent after they were found gone
+	tiles           TileStats     // the tiles of the far side's people
 	video           videoTotals
 }
 
@@ -360,7 +361,8 @@ func (r *callState) run(start string, events <-chan *event.Event, setup func() b
 }
 
 // over logs the call over line, the call log (m5-plan §10): the result, the latencies
-// of the steps that happened and the run's totals; the video fields only for a call
+// of the steps that happened and the run's totals; the tile fields only for a call that
+// opened or tried to open one (m8b-plan T4), the video fields only for a call
 // with video frames (m6-plan §7), the rotate stage's only for one that needed a turn
 // (§14.6), our camera's only for one in which the Matrix camera sent frames (m7-plan
 // §5).
@@ -385,6 +387,10 @@ func (r *callState) over() {
 	}
 	e.Int("lk_packets", t.lkPackets).Int("lk_lost", t.lkLost).Int("keepalive_errors", t.keepAliveErrors).
 		Int("rejoins", t.rejoins)
+	if p := t.tiles; p != (TileStats{}) {
+		e.Int("tiles_opened", p.Opened).Int("tiles_most", p.Most).Int("tiles_failed", p.Failed).
+			Int("tiles_lost", p.Lost).Int("tiles_no_ghost", p.NoGhost)
+	}
 	v := t.video
 	e.Bool("lk_camera_published", v.lkPublished).Bool("lk_camera_bound", v.lkBound)
 	if v.frames > 0 {
@@ -757,6 +763,7 @@ func (r *callState) stats(now time.Time) Stats {
 	}
 	r.totals.keepAliveErrors += s.Matrix.Membership.RestartErrors
 	r.totals.rejoins += s.Matrix.Membership.Rejoins
+	r.totals.tiles.Add(s.Matrix.Tiles)
 	r.totals.video.add(s)
 	if r.o.OnStats != nil {
 		r.o.OnStats(now, s)

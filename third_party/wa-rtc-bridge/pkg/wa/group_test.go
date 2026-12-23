@@ -202,7 +202,8 @@ func infoLine(lines []map[string]any, fields map[string]any) bool {
 // groupLeg is a Leg on the fake call as DialGroup wires a group call.
 func groupLeg(t *testing.T, logs *syncBuffer) *Leg {
 	l, _ := newFakeCallLeg(&fakeCall{}, zerolog.New(logs))
-	l.setGroup()
+	l.setGroup(testLID)
+	l.receive()
 	t.Cleanup(func() { l.finish("test over") })
 	return l
 }
@@ -550,7 +551,7 @@ func TestEscalationForgetsOurUpgrade(t *testing.T) {
 func TestGroupLegNoVideo(t *testing.T) {
 	for _, refused := range []bool{false, true} {
 		st := newSendTest(t, false)
-		st.l.setGroup()
+		st.l.setGroup(testLID)
 		if refused {
 			st.l.RefuseVideo()
 		}
@@ -593,5 +594,24 @@ func TestRosterLineNamesNobody(t *testing.T) {
 	noLeak(t, logs.Bytes())
 	if !strings.Contains(logs.String(), `"connected_devices":1`) {
 		t.Errorf("line %s", &logs)
+	}
+}
+
+// OnParticipantAudio passes a member's packet on as meowcaller names it, and leaves
+// AudioOut as it is.
+func TestLegParticipantAudio(t *testing.T) {
+	l, f := newFakeLeg()
+	defer l.finish("test over")
+	if f.onVoice != nil {
+		t.Fatal("a Leg nobody asked registers for the members' packets")
+	}
+	var got []meowcaller.ParticipantAudioFrame
+	l.OnParticipantAudio(func(f meowcaller.ParticipantAudioFrame) { got = append(got, f) })
+	f.onVoice(meowcaller.ParticipantAudioFrame{Device: memberLID, SequenceNumber: 7, PCM: []float32{0.5}})
+	if len(got) != 1 || got[0].Device != memberLID || got[0].SequenceNumber != 7 || len(got[0].PCM) != 1 {
+		t.Errorf("got %+v", got)
+	}
+	if rx, _ := l.Stats(); rx.In != 0 {
+		t.Errorf("%d samples in AudioOut", rx.In)
 	}
 }

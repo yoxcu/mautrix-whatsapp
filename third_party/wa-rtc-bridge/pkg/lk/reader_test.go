@@ -261,8 +261,8 @@ func TestRoomTakeReportsEndedOnce(t *testing.T) {
 	ended.ended = true
 	ignored, _ := newReader(RemoteTrack{Identity: "c"}, newFakeSource(nil), nil)
 	ignored.ended = true
-	r := &Room{readers: []*reader{live, ended, ignored}, reconnects: 2}
-	r.subscribedToUs.Store(true)
+	r := &Room{readers: []*reader{live, ended, ignored}, reconnects: 2, heard: make(chan struct{})}
+	close(r.heard)
 
 	st := r.Take()
 	if len(st.Tracks) != 2 || st.Tracks[0].Identity != "a" || st.Tracks[0].Ended ||

@@ -309,8 +309,9 @@ type fakeResolver struct {
 	mu       sync.Mutex
 	rooms    map[id.RoomID]Room
 	err      error
-	groupErr error  // Outbound's error for a group portal, if set (ErrSharedPortal, ErrNoLogin)
-	inbound  func() // runs at the start of Inbound, if set
+	groupErr error                   // Outbound's error for a group portal, if set (ErrSharedPortal, ErrNoLogin)
+	inbound  func()                  // runs at the start of Inbound, if set
+	members  map[types.JID]id.UserID // Member's: who has a ghost in every group portal
 }
 
 func (r *fakeResolver) Inbound(_ context.Context, login LoginKey, peer types.JID) (*Room, error) {
@@ -344,6 +345,21 @@ func (r *fakeResolver) Outbound(_ context.Context, roomID id.RoomID, _ id.UserID
 		return nil, "", r.groupErr
 	}
 	return &room, loginA, nil
+}
+
+func (r *fakeResolver) Member(ctx context.Context, login LoginKey, _ id.RoomID, person types.JID) (id.UserID, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ghost := r.members[person]
+	switch {
+	case ctx.Err() != nil:
+		return "", ctx.Err()
+	case r.err != nil:
+		return "", r.err
+	case ghost == "" || login != loginA:
+		return "", bridge.ErrNoGhost
+	}
+	return ghost, nil
 }
 
 // isGroup reports whether room is a group portal.
@@ -556,13 +572,12 @@ func (l *fakeLeg) Reject() error { l.record("reject"); l.end("rejected"); return
 // fakeCall is the ghost's MatrixCall without LiveKit: its membership, ring and reads go
 // to the fake homeserver as the ghost's call device.
 type fakeCall struct {
-	cli     *mautrix.Client
-	room    id.RoomID
-	key     string
-	out     media.Source
-	mode    bridge.VideoMode     // JoinCall's
-	callers func(id.UserID) bool // WithCallers', nil for any human
-	hangup  func()               // runs at the start of Hangup, if set (may block)
+	joinOptions
+	cli    *mautrix.Client
+	room   id.RoomID
+	key    string
+	out    media.Source
+	hangup func() // runs at the start of Hangup, if set (may block)
 
 	done     chan struct{}
 	once     sync.Once
@@ -583,6 +598,7 @@ func (c *fakeCall) ConnectMedia(context.Context, media.VideoCodec) error {
 	return nil
 }
 func (c *fakeCall) Bound() <-chan struct{}    { return nil }
+func (c *fakeCall) Heard() <-chan struct{}    { return nil }
 func (c *fakeCall) Stats() bridge.MatrixStats { return bridge.MatrixStats{} }
 func (c *fakeCall) Ring(ctx context.Context, lifetime time.Duration) (id.EventID, error) {
 	ring, err := rtc.Ring(ctx, c.cli, c.room, "$ghostmember", []id.UserID{owner}, lifetime, rtc.IntentAudio)
@@ -626,7 +642,7 @@ type env struct {
 	h     *Hub
 	l     *login
 	logs  *syncBuffer
-	calls chan *fakeCall // every ghost join, and the bot's as a group portal's identity
+	calls chan *fakeCall // every ghost join, a person's tile too, and the bot's as a group portal's identity
 	// botModes are the modes of the bot's joins (the pulse), in order.
 	botModes chan bridge.VideoMode
 	// realGroup, if set, gets the bot's group-portal calls, which then join through New's
@@ -687,20 +703,20 @@ func newEnv(t *testing.T, cfg Config) *env {
 	e.h = New(cfg, Deps{NewClient: e.client, Bot: bot, Resolver: e.res, KV: e.kv, CommandPrefix: "!wa"},
 		zerolog.New(e.logs).With().Str("component", "calls").Logger())
 	real := e.h.join
-	e.h.join = func(ctx context.Context, cli *mautrix.Client, room id.RoomID, video bridge.VideoMode,
-		callers func(id.UserID) bool, log zerolog.Logger) (bridge.MatrixCall, error) {
+	e.h.join = func(ctx context.Context, cli *mautrix.Client, room id.RoomID, o joinOptions, log zerolog.Logger) (
+		bridge.MatrixCall, error) {
 		switch group := e.res.isGroup(room); {
 		case cli.UserID == bot && !group:
-			e.botModes <- video
-			return real(ctx, cli, room, video, callers, log)
+			e.botModes <- o.mode
+			return real(ctx, cli, room, o, log)
 		case cli.UserID == bot && e.realGroup != nil:
-			call, err := real(ctx, cli, room, video, callers, log)
+			call, err := real(ctx, cli, room, o, log)
 			if err == nil {
 				e.realGroup <- call
 			}
 			return call, err
 		}
-		return e.ghostJoin(ctx, cli, room, video, callers)
+		return e.ghostJoin(ctx, cli, room, o)
 	}
 	t.Cleanup(func() {
 		if e.l != nil {
@@ -757,8 +773,8 @@ func (e *env) client(user id.UserID) *mautrix.Client {
 	return cli
 }
 
-func (e *env) ghostJoin(ctx context.Context, cli *mautrix.Client, room id.RoomID, video bridge.VideoMode,
-	callers func(id.UserID) bool) (bridge.MatrixCall, error) {
+func (e *env) ghostJoin(ctx context.Context, cli *mautrix.Client, room id.RoomID, o joinOptions) (
+	bridge.MatrixCall, error) {
 	if e.beforeJoin != nil {
 		e.beforeJoin()
 	}
@@ -767,8 +783,8 @@ func (e *env) ghostJoin(ctx context.Context, cli *mautrix.Client, room id.RoomID
 		rtc.MemberContent(cli.UserID, cli.DeviceID, "https://lk.hs", room, rtc.IntentAudio)); err != nil {
 		return nil, err
 	}
-	c := &fakeCall{cli: cli, room: room, key: key, out: media.NewMixer(), mode: video, callers: callers,
-		hangup: e.hangup, done: make(chan struct{})}
+	c := &fakeCall{joinOptions: o, cli: cli, room: room, key: key, out: media.NewMixer(), hangup: e.hangup,
+		done: make(chan struct{})}
 	e.calls <- c
 	return c, nil
 }

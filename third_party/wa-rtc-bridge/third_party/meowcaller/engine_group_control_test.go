@@ -12,6 +12,7 @@ import (
 	waBinary "go.mau.fi/whatsmeow/binary"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
+	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
 func testGroupEngine(callID string) (*engine, *Call, types.JID) {
@@ -505,5 +506,231 @@ func TestAnsweredDirectCallThatTurnsGroupFansOutRekey(t *testing.T) {
 	if !eng.calls["GROUP"].group || strings.Contains(buf.String(), "deferred until Answer") ||
 		!strings.Contains(buf.String(), "group rekey has no remote connected devices") {
 		t.Fatalf("escalated 1:1 call skipped the fanout, log:\n%s", buf)
+	}
+}
+
+// twoMemberRoster is a roster of us and one other member, both connected, at
+// transactionID. A roster with PIDs gives us 1 and the other member 2.
+func twoMemberRoster(creator types.JID, transactionID uint32, withPIDs bool) groupCallUpdate {
+	self, peer := mediaTestJID("1", 2), mediaTestJID("400", 5)
+	return groupCallUpdate{
+		CallID: "GROUP", CallCreator: creator, TransactionID: transactionID,
+		Participants: []groupCallParticipant{
+			{JID: self.ToNonAD(), State: "connected", Devices: []groupCallDevice{{JID: self, PID: 1, HasPID: withPIDs}}},
+			{JID: peer.ToNonAD(), State: "connected", Devices: []groupCallDevice{{JID: peer, PID: 2, HasPID: withPIDs}}},
+		},
+	}
+}
+
+// testGroupReceivers gives the engine's call a media registry, as a running call has one.
+func testGroupReceivers(t *testing.T, eng *engine) *participantReceiveRegistry {
+	t.Helper()
+	registry, err := newParticipantReceiveRegistry("GROUP", iota32(), "1:2@lid", "100@lid", nil)
+	if err != nil {
+		t.Fatalf("new registry: %v", err)
+	}
+	eng.calls["GROUP"].groupReceivers = registry
+	return registry
+}
+
+// An update that repeats the committed transaction brings the PIDs and the relay the first
+// one lacked, to the engine, the media registry and the call's state; an older one only a
+// newer relay.
+func TestGroupUpdateAtOrBelowTheCommittedTransaction(t *testing.T) {
+	eng, call, creator := testGroupEngine("GROUP")
+	registry := testGroupReceivers(t, eng)
+	states := 0
+	call.OnGroupState(func(GroupCallState) { states++ })
+	states = 0 // the replay
+	if !eng.applyGroupUpdate(twoMemberRoster(creator, 4, false)) {
+		t.Fatal("first roster was not applied")
+	}
+
+	complete := twoMemberRoster(creator, 4, true)
+	complete.Relay = &groupCallRelay{TransactionID: 1, Key: []byte("first")}
+	if !eng.applyGroupUpdate(complete) {
+		t.Fatal("the same transaction with PIDs and a relay was dropped")
+	}
+	committed := eng.calls["GROUP"].groupUpdate
+	if committed.Relay == nil || !committed.Participants[1].Devices[0].HasPID {
+		t.Fatalf("committed roster misses the relay or the PID: %+v", committed)
+	}
+	if registry.byPID[2] == nil {
+		t.Error("the media registry did not get the completed member")
+	}
+	if state, _ := call.GroupState(); !state.Participants[1].Devices[0].HasPID || states != 2 {
+		t.Errorf("group state after %d callbacks: %+v, want the PID after 2", states, state)
+	}
+	if eng.applyGroupUpdate(complete) || states != 2 {
+		t.Error("a repeat without anything new was applied")
+	}
+
+	older := twoMemberRoster(creator, 3, true)
+	older.Participants = older.Participants[:1]
+	older.Relay = &groupCallRelay{TransactionID: 2, Key: []byte("second")}
+	if !eng.applyGroupUpdate(older) {
+		t.Fatal("an older update's newer relay was dropped")
+	}
+	committed = eng.calls["GROUP"].groupUpdate
+	if string(committed.Relay.Key) != "second" || committed.TransactionID != 4 || len(committed.Participants) != 2 {
+		t.Fatalf("older update: %+v, want its relay and the roster kept", committed)
+	}
+	older.Relay = &groupCallRelay{TransactionID: 1, Key: []byte("first")}
+	if eng.applyGroupUpdate(older) {
+		t.Error("an older update's older relay was applied")
+	}
+	eng.calls["GROUP"].groupUpdate.Participants[1].Devices[0].HasPID = false
+	if eng.applyGroupUpdate(twoMemberRoster(creator, 3, true)) {
+		t.Error("an older update's PID was applied")
+	}
+}
+
+// A newer update may be partial: what it leaves out (a connected device's PID, the relay)
+// stays, so the member stays audible and media can start. What it states wins, and a
+// member it no longer lists is gone.
+func TestPartialGroupUpdateKeepsPIDsAndRelay(t *testing.T) {
+	eng, call, creator := testGroupEngine("GROUP")
+	registry := testGroupReceivers(t, eng)
+	first := twoMemberRoster(creator, 4, true)
+	first.Relay = &groupCallRelay{TransactionID: 2, Key: []byte("first")}
+	eng.applyGroupUpdate(first)
+	peer := registry.byPID[2]
+
+	partial := twoMemberRoster(creator, 5, false)
+	partial.Participants = append(partial.Participants, groupCallParticipant{
+		JID: types.NewJID("500", types.HiddenUserServer), State: "connected",
+		Devices: []groupCallDevice{{JID: types.NewADJID("500", 0, 1), PID: 3, HasPID: true}},
+	})
+	if !eng.applyGroupUpdate(partial) {
+		t.Fatal("newer partial roster was not applied")
+	}
+	committed := eng.calls["GROUP"].groupUpdate
+	if committed.TransactionID != 5 || len(committed.Participants) != 3 || committed.Relay == nil {
+		t.Fatalf("committed %+v, want the newer roster with the held relay", committed)
+	}
+	if peer == nil || registry.byPID[2] != peer || registry.byPID[3] == nil {
+		t.Errorf("media registry PIDs %v, want the held member and the new one", registry.byPID)
+	}
+	if state, _ := call.GroupState(); !state.Participants[1].Devices[0].HasPID {
+		t.Errorf("group state lost the PID: %+v", state)
+	}
+
+	// A relay of an older allocation does not come back; one of the same or a newer does.
+	for _, tc := range []struct {
+		transactionID, relayTransactionID uint32
+		key, want                         string
+	}{{6, 1, "older", "first"}, {7, 2, "same", "same"}, {8, 3, "newer", "newer"}} {
+		next := twoMemberRoster(creator, tc.transactionID, false)
+		next.Relay = &groupCallRelay{TransactionID: tc.relayTransactionID, Key: []byte(tc.key)}
+		eng.applyGroupUpdate(next)
+		if got := string(eng.calls["GROUP"].groupUpdate.Relay.Key); got != tc.want {
+			t.Errorf("relay %q after the %s one, want %q", got, tc.key, tc.want)
+		}
+	}
+
+	moved := twoMemberRoster(creator, 9, false)
+	moved.Participants[1].Devices[0].PID, moved.Participants[1].Devices[0].HasPID = 7, true
+	eng.applyGroupUpdate(moved)
+	if registry.byPID[7] != peer || registry.byPID[2] != nil {
+		t.Errorf("media registry PIDs %v, want the stated PID 7", registry.byPID)
+	}
+	gone := twoMemberRoster(creator, 10, false)
+	gone.Participants = gone.Participants[:1]
+	eng.applyGroupUpdate(gone)
+	if got := eng.calls["GROUP"].groupUpdate.Participants; len(got) != 1 {
+		t.Errorf("a member the newer roster left out stayed: %+v", got)
+	}
+}
+
+func TestFillGroupPIDsKeepsHeldPIDs(t *testing.T) {
+	creator := types.NewJID("100", types.HiddenUserServer)
+	to := twoMemberRoster(creator, 4, false)
+	to.Participants[0].Devices[0].PID, to.Participants[0].Devices[0].HasPID = 2, true
+	if from := twoMemberRoster(creator, 4, true); fillGroupPIDs(&to, from) {
+		t.Fatalf("filled a held PID or used one twice: %+v", to.Participants)
+	}
+	to.Participants[0].Devices[0].PID = 1
+	to.Participants[1].State = "invited"
+	if from := twoMemberRoster(creator, 4, true); fillGroupPIDs(&to, from) {
+		t.Fatalf("a member who is not connected got a PID: %+v", to.Participants)
+	}
+}
+
+// rekeyMemberUpdate is rekeyGroupUpdate with one connected member, whose device has pid
+// unless that is "".
+func rekeyMemberUpdate(creator types.JID, transactionID, pid string) *waBinary.Node {
+	update := rekeyGroupUpdate(creator, transactionID)
+	device := waBinary.Attrs{"jid": types.NewADJID("400", 0, 5)}
+	if pid != "" {
+		device["pid"] = pid
+	}
+	info := &update.Content.([]waBinary.Node)[0].Content.([]waBinary.Node)[0]
+	info.Content = []waBinary.Node{{
+		Tag:     "user",
+		Attrs:   waBinary.Attrs{"jid": types.NewJID("400", types.HiddenUserServer), "state": "connected"},
+		Content: []waBinary.Node{{Tag: "device", Attrs: device}},
+	}}
+	return update
+}
+
+// A rekey request that repeats the committed transaction is answered with the PIDs it
+// brought, once: not again while it is being answered or once its epoch is installed.
+func TestRepeatedGroupRekeyRequest(t *testing.T) {
+	const noDevices, encrypting = "group rekey has no remote connected devices", "encrypt group epoch for"
+	eng, _, creator, buf, _ := testGroupInvite()
+	// Without a Signal session the fan-out ends at the first device it encrypts for.
+	eng.c.wa = whatsmeow.NewClient(store.NoopDevice, waLog.Noop)
+	m := eng.calls["GROUP"]
+	m.direction = CallDirectionOutgoing
+
+	eng.onUnknownCallEvent(rekeyMemberUpdate(creator, "2", ""))
+	if strings.Count(buf.String(), noDevices) != 1 {
+		t.Fatalf("request without PIDs, log:\n%s", buf)
+	}
+	eng.onUnknownCallEvent(rekeyMemberUpdate(creator, "2", "2"))
+	if strings.Count(buf.String(), encrypting) != 1 {
+		t.Fatalf("the repeated request was not answered from the completed roster, log:\n%s", buf)
+	}
+
+	for _, tc := range []struct {
+		name          string
+		transactionID string
+		claimed       uint32
+		epoch         bool
+		answered      bool
+	}{
+		{"no epoch came of it", "2", 0, false, true},
+		{"being answered", "2", 2, false, false},
+		{"epoch installed", "2", 0, true, false},
+		{"stale", "1", 0, false, false},
+	} {
+		m.groupRekeyTxID, m.hasGroupEpoch, m.groupEpochTxID = tc.claimed, tc.epoch, 2
+		buf.Reset()
+		eng.onUnknownCallEvent(rekeyMemberUpdate(creator, tc.transactionID, "2"))
+		if got := strings.Contains(buf.String(), encrypting); got != tc.answered {
+			t.Errorf("%s: answered %v, want %v, log:\n%s", tc.name, got, tc.answered, buf)
+		}
+	}
+}
+
+// Answer fans out a request kept while the call rang with the PIDs its repeat brought, and
+// claims it, so that another repeat does not key the call a second time.
+func TestDeferredGroupRekeyIsCompletedAndClaimed(t *testing.T) {
+	eng, call, creator, buf, _ := testGroupInvite()
+	eng.c.wa = whatsmeow.NewClient(store.NoopDevice, waLog.Noop)
+	m := eng.calls["GROUP"]
+	eng.onUnknownCallEvent(rekeyMemberUpdate(creator, "2", ""))
+	eng.onUnknownCallEvent(rekeyMemberUpdate(creator, "2", "2"))
+	if m.pendingRekey == nil || !m.pendingRekey.Participants[0].Devices[0].HasPID {
+		t.Fatalf("kept request %+v, want the PID", m.pendingRekey)
+	}
+
+	var claimed uint32
+	call.OnStateChange(func(CallPhase) { claimed = m.groupRekeyTxID })
+	if err := call.Answer(); err != nil {
+		t.Fatalf("Answer: %v", err)
+	}
+	if claimed != 2 || !strings.Contains(buf.String(), "encrypt group epoch for") {
+		t.Fatalf("claimed %d at Answer, want 2, log:\n%s", claimed, buf)
 	}
 }

@@ -1002,11 +1002,10 @@ func TestJoinCallUnwrapped(t *testing.T) {
 	e := newEnv(t, Config{})
 	e.attach()
 	inner := &videoCall{}
-	e.h.join = func(context.Context, *mautrix.Client, id.RoomID, bridge.VideoMode, func(id.UserID) bool,
-		zerolog.Logger) (bridge.MatrixCall, error) {
+	e.h.join = func(context.Context, *mautrix.Client, id.RoomID, joinOptions, zerolog.Logger) (bridge.MatrixCall, error) {
 		return inner, nil
 	}
-	call, unmark, err := e.h.joinCall(t.Context(), e.l, roomA, ghostA, GhostDevice, bridge.VideoBridged, nil, e.h.log)
+	call, unmark, err := e.h.joinCall(t.Context(), e.l, roomA, ghostA, GhostDevice, joinOptions{mode: bridge.VideoBridged}, e.h.log)
 	if err != nil {
 		t.Fatal(err)
 	}

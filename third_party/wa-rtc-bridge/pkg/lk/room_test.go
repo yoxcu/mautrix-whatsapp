@@ -36,8 +36,9 @@ func TestDisconnectSuperseded(t *testing.T) {
 }
 
 type fakeRemotePub struct {
-	sid  string
-	kind lksdk.TrackKind
+	sid      string
+	kind     lksdk.TrackKind
+	identity string
 
 	mu       sync.Mutex
 	disabled bool
@@ -46,6 +47,7 @@ type fakeRemotePub struct {
 
 func (p *fakeRemotePub) SID() string           { return p.sid }
 func (p *fakeRemotePub) Kind() lksdk.TrackKind { return p.kind }
+func (p *fakeRemotePub) Identity() string      { return p.identity }
 
 func (p *fakeRemotePub) SetSubscribed(s bool) error {
 	if s {
@@ -117,6 +119,56 @@ func TestReassertOnReconnected(t *testing.T) {
 	r.wg.Wait()
 	if len(audio.calls()) != 1 {
 		t.Fatalf("SetSubscribed after Close: %v", audio.calls())
+	}
+}
+
+// An identity Hears refuses (m8b-plan D68) is never subscribed, not when published, not
+// after a reconnect, not at a reader's EOF, and none of its camera's events is reported;
+// everyone else's are, and without Hears everyone's.
+func TestHears(t *testing.T) {
+	for _, all := range []bool{false, true} {
+		var pubs []remotePublication
+		pub := func(sid, identity string, kind lksdk.TrackKind) *fakeRemotePub {
+			p := &fakeRemotePub{sid: sid, kind: kind, identity: identity}
+			pubs = append(pubs, p)
+			return p
+		}
+		you, ghost := pub("TR_Y", "you", lksdk.TrackKindAudio), pub("TR_G", "ghost", lksdk.TrackKindAudio)
+		yourCam, ghostCam := pub("TR_YC", "you", lksdk.TrackKindVideo), pub("TR_GC", "ghost", lksdk.TrackKindVideo)
+		r, events := camRoom(pubs...)
+		if !all {
+			r.o.Hears = func(identity string) bool { return identity == "you" }
+		}
+		if !r.wanted(you) || r.wanted(ghost) != all {
+			t.Errorf("all %v: published: you %v, the ghost %v", all, r.wanted(you), r.wanted(ghost))
+		}
+		want := []string{"published TR_YC", "published TR_GC", "muted TR_GC", "unpublished TR_GC"}
+		if !all {
+			want = want[:1]
+		}
+		for _, cam := range []*fakeRemotePub{yourCam, ghostCam} {
+			r.cameraPublished(cam, nil, CameraEvent{Kind: CameraPublished, SID: cam.sid, Identity: cam.identity})
+			r.SubscribeCamera(cam.sid, func(media.VideoFrame) {})
+		}
+		r.callbacks().OnReconnected()
+		r.wg.Wait()
+		rd, err := newReader(RemoteTrack{TrackSID: "TR_G"}, newFakeSource(nil), media.NewRing(0, 10))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.add(rd)
+		r.ended(rd, ghost, rd.run(), zerolog.Nop()) // EOF while listed
+		r.cameraMuted("TR_GC", "ghost", true)
+		r.camerasGone("ghost", func(sid string, _ *remoteCamera) bool { return sid == "TR_GC" })
+		if got := kinds(*events); !slices.Equal(got, want) {
+			t.Errorf("all %v: events %v, want %v", all, got, want)
+		}
+		if len(you.calls()) != 1 || len(yourCam.calls()) == 0 {
+			t.Errorf("all %v: you %v, your camera %v", all, you.calls(), yourCam.calls())
+		}
+		if (len(ghost.calls()) == 2) != all || (len(ghostCam.calls()) > 0) != all {
+			t.Errorf("all %v: the ghost %v, its camera %v", all, ghost.calls(), ghostCam.calls())
+		}
 	}
 }
 

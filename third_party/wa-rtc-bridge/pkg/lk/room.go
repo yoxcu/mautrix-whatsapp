@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/livekit/protocol/livekit"
@@ -34,6 +33,11 @@ type Options struct {
 	// Log is this leg's own log (subscriptions, reconnects, disconnect). The SDK's and
 	// pion's logs go to the process-wide logger set by SetSDKLogger.
 	Log zerolog.Logger
+	// Hears reports whether we receive identity's audio and cameras (m8b-plan D68): of
+	// another one no track is subscribed and no camera reported. nil = everyone's. It
+	// runs on SDK goroutines, for one identity more than once with the same answer: it
+	// must not block or call the Room.
+	Hears func(identity string) bool
 	// OnAudio runs on the track's reader goroutine when a remote audio track starts
 	// (also again after an SDK restart). Return the Sink for its decoded audio (see
 	// media.OpusStream) or nil to ignore the track, which is then unsubscribed.
@@ -41,7 +45,7 @@ type Options struct {
 	// OnAudioEnd runs on the same goroutine after the reader exits (EOF or Close) for
 	// every track OnAudio returned a Sink for; the Sink is not used afterwards.
 	OnAudioEnd func(t RemoteTrack)
-	// OnCamera reports every remote camera publication's changes (remotecamera.go). It
+	// OnCamera reports the changes of every remote camera we hear (remotecamera.go). It
 	// runs on SDK goroutines with the room's lock held: store and return, never call the
 	// Room from it.
 	OnCamera func(ev CameraEvent)
@@ -74,15 +78,16 @@ type TrackStats struct {
 // Room is one joined LiveKit room. A Room cannot be rejoined (the SDK's engine stays
 // closed); make a new one.
 type Room struct {
-	o              Options
-	lk             *lksdk.Room
-	remote         remoteRoom // lk's remote side, for the subscriptions
-	bound          chan struct{}
-	boundOnce      sync.Once
-	done           chan struct{}
-	doneOnce       sync.Once
-	subscribedToUs atomic.Bool
-	wg             sync.WaitGroup // readers, the pacer, the camera writer and async
+	o         Options
+	lk        *lksdk.Room
+	remote    remoteRoom // lk's remote side, for the subscriptions
+	bound     chan struct{}
+	boundOnce sync.Once
+	done      chan struct{}
+	doneOnce  sync.Once
+	heard     chan struct{}
+	heardOnce sync.Once
+	wg        sync.WaitGroup // readers, the pacer, the camera writer and async
 
 	mu             sync.Mutex
 	closed         bool
@@ -110,7 +115,7 @@ func SetSDKLogger(z zerolog.Logger) {
 // Join connects to the room with auto-subscribe off: audio tracks are subscribed, and a
 // camera only from SubscribeCamera on, at the quality it sets first (subscribe.go).
 func Join(ctx context.Context, o Options) (*Room, error) {
-	r := &Room{o: o, bound: make(chan struct{}), done: make(chan struct{})}
+	r := &Room{o: o, bound: make(chan struct{}), heard: make(chan struct{}), done: make(chan struct{})}
 	r.lk = lksdk.NewRoom(r.callbacks())
 	r.remote = sdkRemote{r.lk}
 	if err := r.lk.JoinWithContextAndToken(ctx, o.URL, o.Token,
@@ -130,9 +135,10 @@ func (r *Room) callbacks() *lksdk.RoomCallback {
 			// again for all of them after an SDK restart that ran OnRestarting; the
 			// restart that skips it is OnReconnected's (subscribe.go). Whether to
 			// subscribe is wanted's, as for the other two hooks.
-			OnTrackPublished: func(pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
+			OnTrackPublished: func(track *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
+				pub := sdkPublication{track, rp}
 				if pub.Kind() == lksdk.TrackKindVideo && pub.Source() == livekit.TrackSource_CAMERA {
-					r.cameraPublished(pub, rp, cameraEvent(pub, rp))
+					r.cameraPublished(pub, rp, cameraEvent(track, rp))
 				}
 				if !r.wanted(pub) {
 					return
@@ -176,7 +182,7 @@ func (r *Room) callbacks() *lksdk.RoomCallback {
 			if c := r.cameraOf(pub.TrackLocal()); c != nil {
 				c.subscribed()
 			} else {
-				r.subscribedToUs.Store(true) // the microphone: we publish nothing else
+				r.heardOnce.Do(func() { close(r.heard) }) // the microphone: we publish nothing else
 			}
 		},
 		OnReconnecting: func() {
@@ -207,7 +213,7 @@ func (r *Room) callbacks() *lksdk.RoomCallback {
 // lifetime is ours (Close waits for it).
 func (r *Room) onTrackSubscribed(t *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
 	rt := RemoteTrack{Identity: rp.Identity(), TrackSID: pub.SID()}
-	r.async(func() { r.read(rt, t, pub) })
+	r.async(func() { r.read(rt, t, sdkPublication{pub, rp}) })
 }
 
 // async runs f on a goroutine Close waits for, unless the room is closed: for the work
@@ -225,7 +231,7 @@ func (r *Room) async(f func()) {
 	}()
 }
 
-func (r *Room) read(rt RemoteTrack, t *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublication) {
+func (r *Room) read(rt RemoteTrack, t *webrtc.TrackRemote, pub sdkPublication) {
 	log := r.o.Log.With().Str("identity", logid.Mask(rt.Identity)).Str("track_sid", rt.TrackSID).Logger()
 	var sink media.Sink
 	var rd *reader
@@ -272,6 +278,10 @@ func (r *Room) read(rt RemoteTrack, t *webrtc.TrackRemote, pub *lksdk.RemoteTrac
 // first time media can actually flow.
 func (r *Room) Bound() <-chan struct{} { return r.bound }
 
+// Heard is closed once the SFU sends our microphone track to a first participant: about
+// 1 s after Bound, and what is said before that nobody hears.
+func (r *Room) Heard() <-chan struct{} { return r.heard }
+
 // Done is closed when the SDK reports the room as disconnected (server leave, kicked
 // for a duplicate identity, or reconnecting gave up). Close normally does not close it,
 // but can: when a reconnect was in progress, the SDK's recovery worker still reports a
@@ -298,7 +308,12 @@ func (r *Room) Superseded() bool {
 // Take returns the counters since the previous Take and resets them. Safe from any
 // goroutine.
 func (r *Room) Take() Stats {
-	st := Stats{RemoteSubscribedToUs: r.subscribedToUs.Load()}
+	st := Stats{}
+	select {
+	case <-r.heard:
+		st.RemoteSubscribedToUs = true
+	default:
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.tx != nil {

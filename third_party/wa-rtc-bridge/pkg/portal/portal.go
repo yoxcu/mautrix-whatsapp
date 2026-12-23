@@ -4,7 +4,8 @@
 // bridge.RunOutbound calls, with the contact's ghost as the call identity and the bridge
 // bot for refusals and the Element Call ring-recipient workaround. In a group portal
 // (m8-plan D43-D65) only `call` starts a call: a WhatsApp voice call to the group, with
-// the bot as the call identity, for the Matrix users the config names. It does not import
+// the bot as the call identity, for the Matrix users the config names; each WhatsApp
+// person in it whose ghost is in the room also joins, as that ghost (m8b-plan). It does not import
 // bridgev2: the fork's glue reaches bridgev2 through a Resolver and a KV store, converts
 // the login ID to a LoginKey and registers the commands.
 package portal
@@ -98,9 +99,10 @@ func noticeCallsOff(prefix string) notice {
 		prefix, CommandName, defaultSetting)}
 }
 
-// noticeSweepFailed is the bot's notice for a membership the sweep could not clear.
-func noticeSweepFailed(err error) notice {
-	return notice{"sweep_failed", "Ending a WhatsApp call left over from a restart failed: " + err.Error()}
+// noticeSweepFailed is the bot's notice for a room whose memberships the sweep could not all
+// clear; why is the first failure's.
+func noticeSweepFailed(why string) notice {
+	return notice{"sweep_failed", "Ending a WhatsApp call left over from a restart failed: " + why}
 }
 
 var (
@@ -139,8 +141,8 @@ var (
 	ErrNoLogin      = errors.New("no login of the sender in this group portal")
 )
 
-// Resolver finds the portals; the fork's glue implements it with bridgev2 and
-// mautrix-whatsapp's helpers. Both are bridgev2's reads.
+// Resolver finds the portals and their ghosts; the fork's glue implements it with bridgev2
+// and mautrix-whatsapp's helpers. All are bridgev2's reads.
 type Resolver interface {
 	// Inbound is the DM portal of login's chat with peer (an offer's caller, a LID or a
 	// phone-number JID), or ErrNoPortal.
@@ -151,6 +153,10 @@ type Resolver interface {
 	// and a group portal shared with another Matrix user's login or with a relay is
 	// ErrSharedPortal (D47).
 	Outbound(ctx context.Context, room id.RoomID, sender id.UserID) (*Room, LoginKey, error)
+	// Member is the ghost joined in room of person, someone in login's group call (a LID or
+	// a phone-number JID): their LID's ghost, else their number's (m8b-plan D71), or
+	// bridge.ErrNoGhost. login's own account has none.
+	Member(ctx context.Context, login LoginKey, room id.RoomID, person types.JID) (id.UserID, error)
 }
 
 // Room is a portal: a DM portal (Peer the contact) or a group portal (Peer the group,
@@ -167,8 +173,8 @@ type Room struct {
 func (r Room) group() bool { return r.Peer.Server == types.GroupServer }
 
 // identity is the call identity (m8-plan D45): the contact's ghost in a DM portal, the
-// bridge bot in a group portal, whose one tile carries every member's voice. It joins the
-// call and posts the core's notices.
+// bridge bot in a group portal, which hears you and carries the voices of the people
+// without a tile (portalRoom.joinPerson). It joins the call and posts the core's notices.
 func (r Room) identity(bot id.UserID) (id.UserID, id.DeviceID) {
 	if r.group() {
 		return bot, BotDevice
@@ -249,10 +255,9 @@ type Hub struct {
 	log   zerolog.Logger
 	start time.Time // triggers older than this are replays
 	t     timing
-	// join joins room's call as cli for callers (bridge.OpenMatrix, WithCallers, JoinCall);
-	// tests replace it.
-	join func(ctx context.Context, cli *mautrix.Client, room id.RoomID, video bridge.VideoMode,
-		callers func(id.UserID) bool, log zerolog.Logger) (bridge.MatrixCall, error)
+	// join joins room's call as cli (bridge.OpenMatrix, JoinCall); tests replace it.
+	join func(ctx context.Context, cli *mautrix.Client, room id.RoomID, o joinOptions, log zerolog.Logger) (
+		bridge.MatrixCall, error)
 
 	kvMu sync.Mutex // serialises the markers' read-modify-writes
 
@@ -265,6 +270,13 @@ type Hub struct {
 	late    map[id.RoomID]time.Time             // rooms whose last ring of ours may still be answered → until when
 	devices map[id.UserID]bool                  // users whose call device exists (this process created it)
 	sticky  map[id.RoomID]bool                  // rooms whose Matrix 2.0 membership was warned about
+}
+
+// joinOptions are how one of our identities is in a room's call.
+type joinOptions struct {
+	mode    bridge.VideoMode
+	callers func(id.UserID) bool // whom the call is for (bridge.Matrix.WithCallers); nil: any human
+	people  bridge.PersonJoin    // the far side's people's tiles (bridge.Matrix.WithPeople); nil: none
 }
 
 // timing are the constants above, as fields so tests can shorten them; ring is the
@@ -304,9 +316,9 @@ func New(cfg Config, d Deps, log zerolog.Logger) *Hub {
 		logins: map[any]*login{}, current: map[LoginKey]*login{}, rooms: map[id.RoomID]*roomState{},
 		members: map[id.RoomID]map[string]seenMember{}, bridged: map[string]time.Time{}, late: map[id.RoomID]time.Time{},
 		devices: map[id.UserID]bool{}, sticky: map[id.RoomID]bool{}}
-	h.join = func(ctx context.Context, cli *mautrix.Client, room id.RoomID, video bridge.VideoMode,
-		callers func(id.UserID) bool, log zerolog.Logger) (bridge.MatrixCall, error) {
-		return bridge.OpenMatrix(cli, room, h.d.HTTP, log).WithCallers(callers).JoinCall(ctx, video)
+	h.join = func(ctx context.Context, cli *mautrix.Client, room id.RoomID, o joinOptions, log zerolog.Logger) (
+		bridge.MatrixCall, error) {
+		return bridge.OpenMatrix(cli, room, h.d.HTTP, log).WithCallers(o.callers).WithPeople(o.people).JoinCall(ctx, o.mode)
 	}
 	return h
 }

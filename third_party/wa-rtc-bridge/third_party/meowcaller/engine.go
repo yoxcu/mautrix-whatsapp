@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"reflect"
 	"strconv"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/purpshell/meowcaller/relay"
 	"github.com/purpshell/meowcaller/signaling"
 	"go.mau.fi/whatsmeow"
 	waBinary "go.mau.fi/whatsmeow/binary"
@@ -37,6 +39,8 @@ type engine struct {
 	sendCallNode    func(context.Context, waBinary.Node) error
 	requestCallNode func(context.Context, waBinary.Node, string) (*waBinary.Node, error)
 	rawCallHookErr  error
+	// connectRelay opens a relay media channel; tests have relays of their own.
+	connectRelay func(context.Context, *net.UDPAddr) (relayChannel, error)
 }
 
 // engineCall is the engine's per-call state: the public Call handle plus the inputs
@@ -69,8 +73,10 @@ type engineCall struct {
 	groupRawEpoch     []byte
 	groupEpochTxID    uint32
 	hasGroupEpoch     bool
+	groupRekeyTxID    uint32 // the rekey request being answered, 0: none
 	started           bool
 	cancel            context.CancelFunc // tears down this call's media goroutine
+	relayNudge        chan struct{}      // holds one; wakes the media's relay refresh before its next tick
 	waitingRoomCancel context.CancelFunc
 	inviteSelfDevice  groupCallDevice
 	invitePeerDevice  groupCallDevice
@@ -97,6 +103,13 @@ func (m *engineCall) unansweredGroupInvite() bool {
 // newEngine creates the engine for a Client.
 func newEngine(c *Client) *engine {
 	e := &engine{c: c, calls: map[string]*engineCall{}}
+	e.connectRelay = func(ctx context.Context, addr *net.UDPAddr) (relayChannel, error) {
+		ch, err := relay.ConnectRelayMedia(ctx, addr, relay.WithLogger(c.log))
+		if err != nil {
+			return nil, err // not a nil *RelayMediaChannel in a relayChannel
+		}
+		return ch, nil
+	}
 	if c != nil && c.wa != nil {
 		e.sendCallNode = func(ctx context.Context, node waBinary.Node) error {
 			return c.wa.DangerousInternals().SendNode(ctx, node)
@@ -700,6 +713,9 @@ func (e *engine) answer(c *Call) error {
 		m.answered = true
 		pending := m.pendingRekey
 		m.pendingRekey = nil
+		if pending != nil {
+			m.groupRekeyTxID = pending.TransactionID
+		}
 		e.mu.Unlock()
 		c.setPhase(CallPhaseConnecting)
 		if pending != nil {
@@ -764,7 +780,10 @@ func (e *engine) reject(c *Call) error {
 }
 
 // hangup ends a call (either direction) and tears down its media.
-func (e *engine) hangup(c *Call) error {
+func (e *engine) hangup(c *Call) error { return e.terminate(c, "hangup") }
+
+// terminate ends a call from here, with reason for its OnEnd, and tells the peer.
+func (e *engine) terminate(c *Call, reason string) error {
 	m := e.lookup(c.id)
 	to, creator := c.peer, c.peer
 	if m != nil {
@@ -772,7 +791,7 @@ func (e *engine) hangup(c *Call) error {
 	}
 	term := signaling.BuildTerminate(&signaling.TerminateParams{CallID: c.id, To: to, CallCreator: creator})
 	term.Attrs["id"] = e.nextCallNodeID()
-	e.finishCall(c.id, "hangup")
+	e.finishCall(c.id, reason)
 	if err := e.transmitCallNode(context.Background(), term); err != nil {
 		return fmt.Errorf("send terminate: %w", err)
 	}
@@ -1103,6 +1122,7 @@ func (e *engine) onCallRaw(callNode *waBinary.Node) bool {
 	if len(kids) == 0 {
 		return false
 	}
+	e.logGroupMemberStanza(callNode, &kids[0])
 	switch kids[0].Tag {
 	case "group_update", "enc_rekey", "waiting_room_update", "user_action", "screen_share":
 		// Source of truth: https://github.com/purpshell/meowcaller/blob/36d54857c74e45ccb08f6444a32d2afa13f20be9/datasheets/group-video-reactions.md#L31-L56
@@ -1164,6 +1184,28 @@ func (e *engine) onCallRaw(callNode *waBinary.Node) bool {
 		return true
 	}
 	return false
+}
+
+// logGroupMemberStanza logs what a mute_v2 or video stanza of a group call says about its
+// sender: neither OnMuteState nor OnVideoState names one.
+func (e *engine) logGroupMemberStanza(callNode, child *waBinary.Node) {
+	if child.Tag != "mute_v2" && child.Tag != "video" {
+		return
+	}
+	callID := child.AttrGetter().OptionalString("call-id")
+	e.mu.Lock()
+	m := e.calls[callID]
+	group := m != nil && m.group
+	e.mu.Unlock()
+	if !group {
+		return
+	}
+	e.c.log.Info().
+		Str("call_id", callID).
+		Str("kind", child.Tag).
+		Str("stanza", e.c.names.attrs(callNode.Attrs)).
+		Str("action", e.c.names.attrs(child.Attrs)).
+		Msg("group member mute or video stanza")
 }
 
 // ackVideoStanza sends the typed <ack class="call" type="video"> for an inbound <video>

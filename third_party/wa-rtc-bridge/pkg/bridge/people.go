@@ -1,0 +1,378 @@
+package bridge
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/rs/zerolog"
+
+	"wa-rtc-bridge/pkg/logid"
+	"wa-rtc-bridge/pkg/media"
+)
+
+// The people of a far leg (m8b-plan §1.3): optional plumbing next to Leg, as video is,
+// and the Element tile each of them gets (D66): a MatrixCall joined as their ghost, for
+// nobody, that publishes their voice.
+
+// PeopleSource is a far leg that knows its participants one by one.
+type PeopleSource interface {
+	People() People // nil: none (a DM portal's call)
+}
+
+// People are who is in a far leg's call, as a level and a wake-up.
+type People interface {
+	Connected() []Person      // who is in the call now; the same person is the same object
+	Changed() <-chan struct{} // Connected may have changed; holds one
+}
+
+// Person is one of a call's people. Their voice is in exactly one place (D67): in the
+// leg's AudioOut, or with whoever took it.
+type Person interface {
+	// ID is stable for the call; the room maps it to a ghost. It may carry a phone
+	// number: never log it.
+	ID() string
+	Take() media.Source // out of the leg's AudioOut; the caller is now the one puller
+	// Return puts the voice back into AudioOut, once the caller no longer pulls Take's
+	// source; a person who has left has none to put back.
+	Return()
+}
+
+// PeopleTarget is a leg that can show a call's people (matrixCall); Connect hands it a
+// PeopleSource's. Without a way to join as them (Matrix.WithPeople) it does nothing.
+type PeopleTarget interface {
+	ShowPeople(People) // until the leg's Hangup; never blocks
+}
+
+// connectPeople shows from's people on to, if from is a PeopleSource with people and to a
+// PeopleTarget.
+func connectPeople(from, to Leg) {
+	src, ok := from.(PeopleSource)
+	if !ok {
+		return
+	}
+	if dst, ok := to.(PeopleTarget); ok {
+		if p := src.People(); p != nil {
+			dst.ShowPeople(p)
+		}
+	}
+}
+
+// PersonJoin joins the room's call as the ghost of person (Person.ID), for nobody. unmark
+// is called once the call it returned is hung up. ErrNoGhost (wrapped or not) says that
+// they cannot have a tile; any other error is tried again.
+type PersonJoin func(ctx context.Context, person string) (call MatrixCall, unmark func(), err error)
+
+// ErrNoGhost is PersonJoin's result for a person without a ghost in the room (m8b-plan,
+// the user's answer to question 6): no failure, they are heard on the bot's track until
+// they leave.
+var ErrNoGhost = errors.New("the room has no ghost for this person")
+
+const (
+	maxOpening = 4                // tiles that open at the same time
+	tileGrace  = 5 * time.Second  // how long a person may be missing before their tile goes: rosters flicker
+	tileBound  = 10 * time.Second // how long a tile's published track may take to be bound
+	tileHeard  = 3 * time.Second  // and then to reach a first listener, if anyone listens
+)
+
+// tileRetry are the waits after a failed open or a lost LiveKit connection; the last one
+// repeats. A tile that was up for longer than that starts over.
+var tileRetry = []time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second, time.Minute}
+
+// TileStats count the tiles of a call's people since the previous Stats.
+type TileStats struct {
+	Opened  int
+	Most    int // up at the same time
+	Failed  int // opens that failed
+	Lost    int // tiles whose LiveKit connection ended by itself
+	NoGhost int // people the room has no ghost for
+}
+
+// Add sums o into s, Most as the maximum.
+func (s *TileStats) Add(o TileStats) {
+	s.Opened += o.Opened
+	s.Most = max(s.Most, o.Most)
+	s.Failed += o.Failed
+	s.Lost += o.Lost
+	s.NoGhost += o.NoGhost
+}
+
+// tiles gives every connected person a tile (m8b-plan §1.4). loop owns the state; joins
+// and hangups run on goroutines of their own, one at a time per person (a ghost's state key
+// is the same each time), and report through ops.
+type tiles struct {
+	people People
+	join   PersonJoin
+	codec  media.VideoCodec
+	log    zerolog.Logger
+
+	reason   string        // the call's end; set before stopping is closed
+	stopping chan struct{} // closed by stop
+	over     chan struct{} // closed when the last tile is gone, after stop
+	ops      chan func()   // what loop runs next
+
+	all  map[Person]*tile // loop only: who is connected, or was within tileGrace, or has a tile
+	seen int              // loop only: people so far, for the log
+
+	mu    sync.Mutex
+	up    int
+	stats TileStats
+}
+
+type tileState int
+
+const (
+	tileNone    tileState = iota // on the bot's track; the next open at retry
+	tileOpening                  // joining, or undoing a failed join
+	tileUp                       // the tile has the voice
+	tileClosing                  // hanging up
+)
+
+// tile is one person's.
+type tile struct {
+	who     Person
+	log     zerolog.Logger // names them by number: an ID may be a phone number
+	state   tileState
+	missing time.Time // since when they are not connected; zero while they are
+	noGhost bool      // ErrNoGhost: no open until they left
+	fails   int       // in a row, for tileRetry
+	retry   time.Time // no open before
+
+	// Of the open since tileOpening:
+	ctx    context.Context // cancelled to give the open up; the call may hold it, so also once it is hung up
+	cancel context.CancelFunc
+	call   MatrixCall
+	unmark func()
+	since  time.Time // tileUp's start
+}
+
+// showPeople starts the tiles of people; codec is the bot's ConnectMedia's.
+func showPeople(people People, join PersonJoin, codec media.VideoCodec, log zerolog.Logger) *tiles {
+	t := &tiles{people: people, join: join, codec: codec, log: log, stopping: make(chan struct{}),
+		over: make(chan struct{}), ops: make(chan func()), all: map[Person]*tile{}}
+	go t.loop()
+	return t
+}
+
+// stop closes every tile with reason; over is closed when all are gone. Call it once.
+func (t *tiles) stop(reason string) {
+	t.reason = reason
+	close(t.stopping)
+}
+
+func (t *tiles) loop() {
+	defer close(t.over)
+	tick := time.NewTicker(time.Second) // the grace and the retries
+	defer tick.Stop()
+	stopping, stopped := t.stopping, false
+	for {
+		t.pass(time.Now(), stopped)
+		if stopped && len(t.all) == 0 {
+			return
+		}
+		select {
+		case <-t.people.Changed():
+		case <-tick.C:
+		case op := <-t.ops:
+			op()
+		case <-stopping:
+			stopping, stopped = nil, true
+		}
+	}
+}
+
+// pass compares who is connected with who has a tile and starts what is missing. Once
+// stopped, everyone is gone.
+func (t *tiles) pass(now time.Time, stopped bool) {
+	var connected []Person
+	reason := "left the call"
+	if stopped {
+		reason = t.reason
+	} else {
+		connected = t.people.Connected()
+	}
+	in := make(map[Person]bool, len(connected))
+	for _, who := range connected {
+		in[who] = true
+		if t.all[who] == nil {
+			t.seen++
+			t.all[who] = &tile{who: who, log: t.log.With().Int("person", t.seen).Logger()}
+		}
+	}
+	opening := 0
+	for who, x := range t.all {
+		switch {
+		case in[who]:
+			x.missing = time.Time{}
+		case x.missing.IsZero():
+			x.missing = now
+		}
+		if stopped || !x.missing.IsZero() && now.Sub(x.missing) >= tileGrace {
+			switch x.state {
+			case tileNone:
+				delete(t.all, who)
+			case tileOpening:
+				x.cancel()
+			case tileUp:
+				t.close(x, reason)
+			}
+		}
+		if x.state == tileOpening {
+			opening++
+		}
+	}
+	for _, who := range connected {
+		if x := t.all[who]; opening < maxOpening && x.state == tileNone && !x.noGhost && !now.Before(x.retry) {
+			t.open(x)
+			opening++
+		}
+	}
+}
+
+// open joins the call as x's ghost and connects the media; the person is on the bot's
+// track until the tile is heard.
+func (t *tiles) open(x *tile) {
+	x.state = tileOpening
+	x.ctx, x.cancel = context.WithCancel(context.Background())
+	ctx, id := x.ctx, x.who.ID()
+	go func() {
+		call, unmark, err := t.join(ctx, id)
+		if err == nil {
+			if err = call.ConnectMedia(ctx, t.codec); err == nil {
+				err = waitHeard(ctx, call)
+			}
+			if err != nil {
+				call.Hangup("joining the media failed")
+				unmark()
+			}
+		}
+		if err != nil {
+			t.ops <- func() { t.failed(x, err) }
+			return
+		}
+		t.ops <- func() { t.opened(x, call, unmark) }
+		<-call.Done()
+		select {
+		case t.ops <- func() { t.lost(x, call) }:
+		case <-t.over:
+		}
+	}()
+}
+
+// waitHeard waits until someone would hear what Play sets: call's track is bound (ConnectMedia
+// returns before the SFU's answer binds it) and the SFU sends it to a first listener. Only
+// the first is an error if it does not come: maybe nobody listens. An open given up
+// meanwhile is no error: opened sees it.
+func waitHeard(ctx context.Context, call MatrixCall) error {
+	select {
+	case <-call.Bound():
+	case <-ctx.Done():
+		return nil
+	case <-call.Done():
+		return errors.New(call.EndReason())
+	case <-time.After(tileBound):
+		return errors.New("the published track was not bound in time")
+	}
+	select {
+	case <-call.Heard():
+	case <-ctx.Done():
+	case <-call.Done():
+		return errors.New(call.EndReason())
+	case <-time.After(tileHeard):
+	}
+	return nil
+}
+
+// opened hands x's voice from the bot's track to the tile.
+func (t *tiles) opened(x *tile, call MatrixCall, unmark func()) {
+	x.call, x.unmark = call, unmark
+	if x.ctx.Err() != nil { // given up meanwhile; whoever is back gets a new one
+		t.close(x, "given up while joining")
+		return
+	}
+	x.state, x.since = tileUp, time.Now()
+	call.Play(x.who.Take())
+	t.count(func(s *TileStats) {
+		t.up++
+		s.Opened++
+		s.Most = max(s.Most, t.up)
+	})
+	x.log.Info().Msg("a person has their own tile")
+}
+
+func (t *tiles) failed(x *tile, err error) {
+	x.state = tileNone
+	given := x.ctx.Err() != nil
+	x.cancel()
+	switch {
+	case errors.Is(err, ErrNoGhost):
+		x.noGhost = true
+		t.count(func(s *TileStats) { s.NoGhost++ })
+		x.log.Info().Msg("the room has no ghost for this person: they are heard on the bot's track")
+	case given:
+	default:
+		wait := x.again(time.Now())
+		t.count(func(s *TileStats) { s.Failed++ })
+		x.log.Warn().Str(zerolog.ErrorFieldName, logid.Mask(err.Error())).Float64("retry_s", wait.Seconds()).
+			Msg("opening a person's tile failed: they are heard on the bot's track")
+	}
+}
+
+// lost is the end of call; it came by itself if x still has it up.
+func (t *tiles) lost(x *tile, call MatrixCall) {
+	if x.state != tileUp || x.call != call {
+		return
+	}
+	now := time.Now()
+	if now.Sub(x.since) > tileRetry[len(tileRetry)-1] {
+		x.fails = 0
+	}
+	wait := x.again(now)
+	t.count(func(s *TileStats) { s.Lost++ })
+	x.log.Warn().Str("reason", call.EndReason()).Float64("retry_s", wait.Seconds()).
+		Msg("a person's tile was lost: they are heard on the bot's track")
+	t.close(x, "the tile was lost")
+}
+
+// again counts a failure at now and returns how long the next open waits.
+func (x *tile) again(now time.Time) time.Duration {
+	wait := tileRetry[min(x.fails, len(tileRetry)-1)]
+	x.fails++
+	x.retry = now.Add(wait)
+	return wait
+}
+
+// close takes x's voice back, if the tile has it, and hangs the tile up. The tile stops
+// pulling first: a voice has one puller.
+func (t *tiles) close(x *tile, reason string) {
+	if x.state == tileUp {
+		x.call.Play(nil)
+		x.who.Return()
+		t.count(func(*TileStats) { t.up-- })
+	}
+	x.state = tileClosing
+	call, unmark, cancel := x.call, x.unmark, x.cancel
+	x.call, x.unmark = nil, nil
+	go func() {
+		call.Hangup(reason)
+		unmark()
+		cancel()
+		t.ops <- func() { x.state = tileNone }
+	}()
+}
+
+func (t *tiles) count(f func(*TileStats)) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	f(&t.stats)
+}
+
+// take returns the counters since the previous take.
+func (t *tiles) take() TileStats {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s := t.stats
+	t.stats = TileStats{Most: t.up}
+	return s
+}

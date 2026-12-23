@@ -25,16 +25,18 @@ func (c RingConfig) new() *media.Ring {
 }
 
 // Leg is a WhatsApp call as a bridge.Leg: a 1:1 call, or a group call we placed
-// (DialGroup), whose audio is meowcaller's mix of the members (m8-plan D44). meowcaller
-// pushes received audio into the rx ring (from its relay goroutine) and pulls outbound
-// audio from a Switch set by Play (on its 60 ms ticker); both sides stay non-blocking.
+// (DialGroup), whose audio is one voice per member (people.go). meowcaller pushes
+// received audio into a ring (from its relay goroutine) and pulls outbound audio from a
+// Switch set by Play (on its 60 ms ticker); both sides stay non-blocking.
 // It is also the call's bridge.VideoSource (video.go) and bridge.VideoTarget (send.go),
 // and the only sender of its video stanzas; it reads the call's group roster (group.go).
 type Leg struct {
 	call     control
 	id       string // its call ID; "" in tests
 	log      zerolog.Logger
-	rx       *media.Ring
+	ring     RingConfig  // of rx and of each member's device
+	rx       *media.Ring // a 1:1 call's received audio; unused in a group call
+	people   *people     // whose voices AudioOut mixes; nil for a DM portal's call
 	tx       media.Switch
 	src      *sourceAdapter // meowcaller's view of tx; counts the pulls
 	ready    chan struct{}
@@ -88,6 +90,8 @@ type control interface {
 	StartVideo() error
 	RequestPeerKeyframe() error
 	SendVideoWithDuration(accessUnit []byte, duration time.Duration) error
+	Receive(sink meowcaller.AudioSink)
+	OnParticipantAudio(fn func(meowcaller.ParticipantAudioFrame))
 }
 
 var (
@@ -101,18 +105,19 @@ var (
 
 // wireLeg wires a call's audio, video and lifecycle, for both directions: Session.NewLeg
 // for an incoming call (before Answer, so nothing is missed), Session.Dial and DialGroup
-// (group: a group call) for an outgoing one (only after meowcaller placed it). Until Play
+// for an outgoing one (only after meowcaller placed it). setup, if not nil, makes it a
+// group portal's call (setGroup, setMember) before the callbacks. Until Play
 // is called the call sends silence; until SendVideoTo the peer's video is dropped; until
 // VideoIn we send no video (and a video call announces our camera off sendIdle after the
 // answer, D40). If the contact turns a 1:1 call into a group call, video stops both ways
 // (m8-plan D59).
-func wireLeg(call *meowcaller.Call, rx RingConfig, log zerolog.Logger, group bool) *Leg {
+func wireLeg(call *meowcaller.Call, rx RingConfig, log zerolog.Logger, setup func(*Leg)) *Leg {
 	l := newLeg(call, rx, log)
 	l.id = call.ID()
-	if group {
-		l.setGroup()
+	if setup != nil {
+		setup(l)
 	}
-	call.Receive(sinkAdapter{l.rx})
+	l.receive()
 	// Once only: Player.Play closes the previous source. Play switches upstream instead.
 	call.Play(l.src)
 	call.OnReady(func() { l.mediaReady(time.Now()) })
@@ -136,6 +141,7 @@ func newLeg(call control, rx RingConfig, log zerolog.Logger) *Leg {
 	l := &Leg{
 		call:     call,
 		log:      log,
+		ring:     rx,
 		rx:       rx.new(),
 		ready:    make(chan struct{}),
 		accepted: make(chan struct{}),
@@ -149,6 +155,16 @@ func newLeg(call control, rx RingConfig, log zerolog.Logger) *Leg {
 	l.stanzas.done = l.done
 	l.out.done = l.done
 	return l
+}
+
+// receive takes the call's audio: a 1:1 call's into rx, a group call's to its people,
+// without meowcaller's mixer, which has no other sink.
+func (l *Leg) receive() {
+	if l.group {
+		l.call.OnParticipantAudio(l.people.packet)
+		return
+	}
+	l.call.Receive(sinkAdapter{l.rx})
 }
 
 // mediaReady is meowcaller's OnReady (once media flows; at now): Ready closes, a video
@@ -229,6 +245,9 @@ func (l *Leg) acceptBy(by string) {
 		l.mu.Lock()
 		l.acceptedBy = by
 		l.mu.Unlock()
+		if l.people != nil && !l.group {
+			l.people.accepted()
+		}
 		close(l.accepted)
 		l.sendEvent(func(s *sender) step { return s.answer() })
 	})
@@ -237,8 +256,26 @@ func (l *Leg) acceptBy(by string) {
 // Play sets what the caller hears from the next 60 ms frame on; nil = silence.
 func (l *Leg) Play(src media.Source) { l.tx.Set(src) }
 
-func (l *Leg) AudioOut() media.Source { return l.rx }
-func (l *Leg) Done() <-chan struct{}  { return l.done }
+// AudioOut is what we hear; with People, every voice nobody took.
+func (l *Leg) AudioOut() media.Source {
+	if l.people != nil {
+		return l.people.out
+	}
+	return l.rx
+}
+
+func (l *Leg) Done() <-chan struct{} { return l.done }
+
+// OnParticipantAudio passes each inbound packet, decoded, with the member it came from to
+// fn, besides AudioOut (meowcaller's OnParticipantAudio: on its relay goroutine, so fn must
+// not block). wa-test -dial-group's table per person reads it.
+func (l *Leg) OnParticipantAudio(fn func(meowcaller.ParticipantAudioFrame)) {
+	if l.group { // whose people have meowcaller's one callback
+		voice := fn
+		fn = func(f meowcaller.ParticipantAudioFrame) { l.people.packet(f); voice(f) }
+	}
+	l.call.OnParticipantAudio(fn)
+}
 
 // EndReason is meowcaller's reason ("hangup", "rejected", the peer's terminate reason
 // such as "timeout", PeerHungUp for a plain terminate, ...) or, for a local Hangup or
@@ -263,9 +300,15 @@ func (l *Leg) Hangup(reason string) {
 	}
 }
 
-// Stats returns the rx ring counters and the tx pull counters (see sourceAdapter)
-// since the previous call.
-func (l *Leg) Stats() (rx, tx media.RingStats) { return l.rx.Take(), l.src.take() }
+// Stats returns the rx ring counters, in a group call of everyone's rings, and the tx
+// pull counters (see sourceAdapter) since the previous call.
+func (l *Leg) Stats() (rx, tx media.RingStats) {
+	rx = l.rx.Take()
+	if l.people != nil {
+		rx = rx.Add(l.people.stats())
+	}
+	return rx, l.src.take()
+}
 
 // end ends the call locally with reason via send (call.Hangup or call.Reject), unless it
 // ended: then nothing is sent. meowcaller runs OnEnd → finish synchronously inside send,
@@ -331,6 +374,9 @@ func (l *Leg) finish(reason string) {
 	onDone := l.onDone
 	l.mu.Unlock()
 	l.log.Info().Str("reason", reason).Msg("whatsapp call ended")
+	if l.people != nil {
+		l.people.end()
+	}
 	if onDone != nil {
 		onDone()
 	}

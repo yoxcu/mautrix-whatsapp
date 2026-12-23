@@ -864,13 +864,13 @@ func TestGroupCallLines(t *testing.T) {
 	f := newFixture(t, nil)
 	f.mem.lidPN[peerLID] = peerPN
 	f.receive(stanza("offer_notice", "C1", peerDev, waBinary.Attrs{"group-jid": oldGroup, "media": "video",
-		"type": "group", "caller_pn": memberPN}))
-	f.receive(f.offer(t, "C2", time.Now(), waBinary.Attrs{"joinable": "1"}, groupRoster(newGroup)))
+		"type": "group", "reason": "427", "caller_pn": memberPN}))
+	f.receive(f.offer(t, "C2", time.Now(), waBinary.Attrs{"joinable": "1", "lightweight": "1"}, groupRoster(newGroup)))
 	f.receive(f.offer(t, "C3", time.Now(), nil, waBinary.Node{Tag: "video"})) // a 1:1 video call
 	masked := func(g types.JID) string { return f.sess.LogJID(context.Background(), g) }
 
 	if !hasLine(f.lines(t, "whatsapp call notice"), zerolog.InfoLevel, map[string]string{"from": peerDev.String(),
-		"creator": peerLID.String(), "group": masked(oldGroup), "media": "video", "type": "group"}) {
+		"creator": peerLID.String(), "group": masked(oldGroup), "media": "video", "type": "group", "reason": "427"}) {
 		t.Errorf("no notice line in:\n%s", f.logs)
 	}
 	offers := map[any]map[string]any{}
@@ -880,8 +880,8 @@ func TestGroupCallLines(t *testing.T) {
 	for id, want := range map[string]map[string]any{
 		"C2": {"level": "debug", "from": peerDev.String(), "creator": peerLID.String(), "group": masked(newGroup),
 			"group_info": true, "enc": true, "relay": false, "video": false, "media": "audio", "users": 3.0,
-			"devices": 3.0, "states": "connected:1,invited:2", "joinable": true},
-		"C3": {"level": "debug", "group_info": false, "enc": true, "video": true},
+			"devices": 3.0, "states": "connected:1,invited:2", "joinable": true, "lightweight": "1"},
+		"C3": {"level": "debug", "group_info": false, "lightweight": "", "enc": true, "video": true},
 	} {
 		for k, v := range want {
 			if offers[id][k] != v {

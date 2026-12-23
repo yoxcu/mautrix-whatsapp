@@ -54,15 +54,13 @@ func (h *Hub) forgetDevice(user id.UserID) {
 	delete(h.devices, user)
 }
 
-// joinCall joins room's call as user's call device with video's mode, for callers (nil:
-// any human, bridge.Matrix.WithCallers), marked for the startup sweep from before the
-// join; the caller unmarks it once the call is hung up.
+// joinCall joins room's call as user's call device, marked for the startup sweep from
+// before the join; the caller unmarks it once the call is hung up.
 // The call is the core's own, so its optional interfaces (bridge.VideoSource,
 // bridge.VideoTarget) stay visible to bridge.Connect (m7-plan D37). A join refused for
 // an unknown device creates the device and joins once more.
 func (h *Hub) joinCall(ctx context.Context, l *login, room id.RoomID, user id.UserID, device id.DeviceID,
-	video bridge.VideoMode, callers func(id.UserID) bool, log zerolog.Logger) (call bridge.MatrixCall, unmark func(),
-	err error) {
+	o joinOptions, log zerolog.Logger) (call bridge.MatrixCall, unmark func(), err error) {
 	unmark = h.mark(l, marker{Room: room, User: user, Device: device})
 	for retried := false; ; retried = true {
 		cli, err := h.callClient(ctx, user, device)
@@ -70,12 +68,13 @@ func (h *Hub) joinCall(ctx context.Context, l *login, room id.RoomID, user id.Us
 			unmark()
 			return nil, nil, err
 		}
-		call, err := h.join(ctx, cli, room, video, callers, log)
+		call, err := h.join(ctx, cli, room, o, log)
 		if err == nil {
 			return call, unmark, nil
 		}
 		if retried || !errors.Is(err, errUnknownDevice) {
-			// A join cut short after its membership went out is cleared by its delayed leave.
+			// A membership that went out nevertheless is taken back by rtc.Join, or cleared by
+			// its delayed leave.
 			unmark()
 			return nil, nil, err
 		}

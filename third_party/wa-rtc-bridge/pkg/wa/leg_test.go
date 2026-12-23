@@ -78,7 +78,9 @@ func TestAdaptersThroughRings(t *testing.T) {
 // peer play the phone.
 type fakeCall struct {
 	onEnd       func(reason string)
-	onKeyframe  func()                      // the Leg's OnVideoKeyframeRequest
+	onKeyframe  func() // the Leg's OnVideoKeyframeRequest
+	onVoice     func(meowcaller.ParticipantAudioFrame)
+	sink        meowcaller.AudioSink        // the Leg's Receive
 	onState     func(meowcaller.VideoState) // the Leg's OnVideoState
 	sendErr     error
 	video       bool          // IsVideo
@@ -144,7 +146,11 @@ func (f *fakeCall) EndLocally(reason string) bool {
 	}
 	return !refused
 }
-func (f *fakeCall) IsVideo() bool { return f.video }
+func (f *fakeCall) IsVideo() bool                     { return f.video }
+func (f *fakeCall) Receive(sink meowcaller.AudioSink) { f.sink = sink }
+func (f *fakeCall) OnParticipantAudio(fn func(meowcaller.ParticipantAudioFrame)) {
+	f.onVoice = fn
+}
 func (f *fakeCall) AcceptVideo() error {
 	if f.acceptBlock != nil {
 		<-f.acceptBlock

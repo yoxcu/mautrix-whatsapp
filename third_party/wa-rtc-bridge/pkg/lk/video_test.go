@@ -496,7 +496,7 @@ func (p *fakePublisher) PublishTrack(track webrtc.TrackLocal, opts *lksdk.TrackP
 }
 
 func newTestRoom(t *testing.T) *Room {
-	r := &Room{o: Options{Log: zerolog.Nop()}, bound: make(chan struct{}), done: make(chan struct{})}
+	r := &Room{o: Options{Log: zerolog.Nop()}, bound: make(chan struct{}), heard: make(chan struct{}), done: make(chan struct{})}
 	r.lk = lksdk.NewRoom(r.callbacks())
 	return r
 }
@@ -534,8 +534,10 @@ func TestPublishVideo(t *testing.T) {
 	if st := r.Take(); !st.OurCamera.Subscribed || st.RemoteSubscribedToUs || !st.OurCamera.Published || !st.OurCamera.Muted {
 		t.Fatalf("camera subscribed: %+v", st.OurCamera)
 	}
-	cb.OnLocalTrackSubscribed(lksdk.NewLocalTrackPublication(lksdk.TrackKindAudio, micTrack,
-		lksdk.TrackPublicationOptions{}, nil, nil), nil)
+	for range 2 { // a second listener is nothing new
+		cb.OnLocalTrackSubscribed(lksdk.NewLocalTrackPublication(lksdk.TrackKindAudio, micTrack,
+			lksdk.TrackPublicationOptions{}, nil, nil), nil)
+	}
 	if !r.Take().RemoteSubscribedToUs {
 		t.Fatal("microphone subscription not counted")
 	}

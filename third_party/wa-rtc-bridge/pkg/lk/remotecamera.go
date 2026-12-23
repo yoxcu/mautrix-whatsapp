@@ -16,7 +16,8 @@ import (
 )
 
 // Remote cameras (m7-plan D23, D25, D36): pkg/lk reports every remote camera publication
-// (OnCamera) and receives the ones it is told to (SubscribeCamera), as whole VP8 frames.
+// of an identity we hear (OnCamera, Options.Hears) and receives the ones it is told to
+// (SubscribeCamera), as whole VP8 frames.
 // Which camera is forwarded is the caller's policy, as audio's is OnAudio's.
 
 // cameraQuality is the layer a subscribed camera is received at (D23, your answer to
@@ -192,12 +193,16 @@ func (r *Room) CameraKeyframe(sid string) {
 	}
 }
 
-// cameraPublished records a camera publication (OnTrackPublished) and reports it. The
+// cameraPublished records a camera publication (OnTrackPublished) and reports it, unless
+// we do not hear its identity: then none of its later events finds the camera. The
 // same SID again is an SDK restart that ran OnRestarting, which disconnected every
 // participant first; their OnParticipantDisconnected runs on goroutines of its own and
 // may come after this. The old camera goes here as it would have gone there, so either
 // way the camera is reported unpublished and published again, unsubscribed.
 func (r *Room) cameraPublished(pub remotePublication, owner any, ev CameraEvent) {
+	if !r.hears(pub.Identity()) {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {

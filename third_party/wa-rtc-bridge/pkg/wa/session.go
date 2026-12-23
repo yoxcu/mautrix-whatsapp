@@ -126,12 +126,14 @@ func (s *Session) preHandle(evt any) {
 		// meowcaller logs it with its call ID only.
 		ended, reason := nodeAttr(e.Data, "is_call_ended"), nodeAttr(e.Data, "terminate_reason")
 		ev := s.callLine(ctx, s.log.WithLevel(s.signalling), e.BasicCallMeta, e.Data, true).
-			Str("is_call_ended", ended).Str("terminate_reason", reason)
+			Str("is_call_ended", ended).Str("terminate_reason", reason).
+			Str("lightweight", nodeAttr(e.Data, "lightweight")) // "1": reportedly a voice chat, which rings nobody
 		stanzaDetails(ev, e.Data).Msg("whatsapp call offer")
 	case *events.CallOfferNotice:
-		// A group call started (m8-plan D54, D56); mautrix-whatsapp posts its notice.
+		// A group call started (m8-plan D54, D56); mautrix-whatsapp posts its notice. The
+		// reason is why this device got no offer: 427 is probably the account's gate.
 		s.callLine(ctx, s.log.Info(), e.BasicCallMeta, e.Data, true).Str("media", e.Media).Str("type", e.Type).
-			Msg("whatsapp call notice")
+			Str("reason", nodeAttr(e.Data, "reason")).Msg("whatsapp call notice")
 	case *events.CallAccept:
 		s.callLine(ctx, s.log.WithLevel(s.signalling), e.BasicCallMeta, e.Data, false).
 			Msg("whatsapp call accepted by a device")
@@ -308,7 +310,7 @@ func (s *Session) ownOtherDevice(jid types.JID) bool {
 // as a Leg, which the session ends if another device of our account answers the call
 // before we do (acceptedElsewhere).
 func (s *Session) NewLeg(call *meowcaller.Call, rx RingConfig, log zerolog.Logger) *Leg {
-	l := wireLeg(call, rx, log, false) // replaces track's OnEnd: the leg's end forgets the call
+	l := wireLeg(call, rx, log, nil) // replaces track's OnEnd: the leg's end forgets the call
 	in := &incoming{call: call, leg: l}
 	l.mu.Lock()
 	l.onDone = func() { s.forget(call.ID(), in) }
@@ -413,23 +415,28 @@ func resolved(number string, resp []types.IsOnWhatsAppResponse) (types.JID, erro
 // Dial fails if any one of the callee's devices cannot be keyed. meowcaller's error is
 // wrapped in the masking error (m8-plan D56): its text names no number or group.
 func (s *Session) Dial(ctx context.Context, jid types.JID, video bool, log zerolog.Logger) (*Leg, error) {
+	return s.place(ctx, jid, video, nil, log)
+}
+
+// place is Dial, and DialGroup's 1:1 call, whose Leg setup makes a group's (wireLeg).
+func (s *Session) place(ctx context.Context, jid types.JID, video bool, setup func(*Leg), log zerolog.Logger) (*Leg, error) {
 	call, err := s.dial.CallWithOptions(ctx, jid.String(), meowcaller.CallOptions{Video: video})
 	if err != nil {
 		return nil, MaskError(fmt.Errorf("place call: %w", err))
 	}
-	leg, err := wired(call, false, log)
+	leg, err := wired(call, setup, log)
 	if err != nil {
 		return nil, fmt.Errorf("place call: %w", err)
 	}
 	return leg, nil
 }
 
-// wired is the Leg of a call we placed (a group call if group), or an error if WhatsApp
+// wired is the Leg of a call we placed (setup as in wireLeg), or an error if WhatsApp
 // ended it already.
-func wired(call *meowcaller.Call, group bool, log zerolog.Logger) (*Leg, error) {
+func wired(call *meowcaller.Call, setup func(*Leg), log zerolog.Logger) (*Leg, error) {
 	// meowcaller cannot take callbacks before the call starts, and OnEnd does not replay:
 	// an error ack between Call returning and the wiring ends the call unseen.
-	leg := wireLeg(call, DefaultRing, log.With().Str("call_id", call.ID()).Logger(), group)
+	leg := wireLeg(call, DefaultRing, log.With().Str("call_id", call.ID()).Logger(), setup)
 	if call.State() == meowcaller.CallPhaseEnded {
 		return nil, errors.New("WhatsApp ended the call at once (probably refused the offer; reason lost)")
 	}

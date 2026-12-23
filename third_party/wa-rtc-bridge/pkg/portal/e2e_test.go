@@ -22,7 +22,8 @@ package portal
 //	                            logs and recordings
 //
 // TestE2EGroup (group_e2e_test.go, tests/m8/e2e.sh) also needs the second Matrix user,
-// alice: WA_RTC_E2E_SECOND_TOKEN and WA_RTC_E2E_SECOND_PASSWORD.
+// alice: WA_RTC_E2E_SECOND_TOKEN and WA_RTC_E2E_SECOND_PASSWORD. TestE2ETiles
+// (tiles_e2e_test.go, tests/m8b/e2e.sh) needs her and the SFU's key.
 
 import (
 	"bytes"
@@ -82,15 +83,17 @@ type e2eEnv struct {
 	logs                          *syncBuffer // the hubs' logs, for the sweep's lines
 	res                           *fakeResolver
 	kv                            *fakeKV
-	cur                           atomic.Pointer[Hub] // the hub Synapse's events go to
-	rooms                         map[string]Room     // "A", "B" (migrated), "C" (not migrated)
-	rings                         map[id.EventID]bool // rings already seen
-	clip                          [][]byte            // the fake legs' camera: pkg/media's Main clip
-	groupCalls                    GroupCalls          // the hubs' group_calls (TestE2EGroup: bob, multi)
+	cur                           atomic.Pointer[Hub]                // the hub Synapse's events go to
+	forward                       atomic.Pointer[func(*event.Event)] // gets them too, if set (a hub in another process)
+	rooms                         map[string]Room                    // "A", "B" (migrated), "C" (not migrated)
+	rings                         map[id.EventID]bool                // rings already seen
+	clip                          [][]byte                           // the fake legs' camera: pkg/media's Main clip
+	groupCalls                    GroupCalls                         // the hubs' group_calls (TestE2EGroup: bob, multi)
 	// second is alice, the second Matrix user (TestE2EGroup only), and her password for
 	// lk-test's first login.
 	second         *mautrix.Client
 	secondPassword string
+	groupGhosts    []id.UserID // setupGroup's, in its order
 
 	mu     sync.Mutex
 	tapped []*event.Event // bob's call.member events as the appservice got them
@@ -156,6 +159,13 @@ func e2eGetenv(t *testing.T, script string) func(string) string {
 // newE2EEnv is a run against the harness with bob's client and the appservice listener
 // started, without rooms.
 func newE2EEnv(t *testing.T, get func(string) string) *e2eEnv {
+	e := newE2EClients(t, get)
+	e.startAppservice(t)
+	return e
+}
+
+// newE2EClients is newE2EEnv without the appservice, which one process has at a time.
+func newE2EClients(t *testing.T, get func(string) string) *e2eEnv {
 	e := &e2eEnv{hs: get("WA_RTC_E2E_HS"), workdir: get("WA_RTC_E2E_WORKDIR"), lktest: get("WA_RTC_E2E_LKTEST"),
 		password: get("WA_RTC_E2E_HUMAN_PASSWORD"), logs: &syncBuffer{}, kv: &fakeKV{m: map[string]string{}},
 		res: &fakeResolver{rooms: map[id.RoomID]Room{}}, rooms: map[string]Room{}, rings: map[id.EventID]bool{},
@@ -170,14 +180,11 @@ func newE2EEnv(t *testing.T, get func(string) string) *e2eEnv {
 		t.Fatal(err)
 	}
 	e.human = e2eClient(t, e.hs, get("WA_RTC_E2E_HUMAN_TOKEN"))
-	e.startAppservice(t)
 	return e
 }
 
-// startAppservice starts the appservice listener Synapse pushes to, with the event
-// processor in Sync mode (bridgev2's with async_transactions off), and pings it so that
-// Synapse delivers at once (it backs off while the listener is down).
-func (e *e2eEnv) startAppservice(t *testing.T) {
+// newAppservice makes e.as from e.reg, without its listener, and returns the listener's URL.
+func (e *e2eEnv) newAppservice(t *testing.T) *url.URL {
 	u, err := url.Parse(e.reg.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -193,6 +200,14 @@ func (e *e2eEnv) startAppservice(t *testing.T) {
 	}
 	e.as.Log = e.log.With().Str("mod", "appservice").Logger().Level(zerolog.InfoLevel)
 	e.botID = e.as.BotMXID()
+	return u
+}
+
+// startAppservice starts the appservice listener Synapse pushes to, with the event
+// processor in Sync mode (bridgev2's with async_transactions off), and pings it so that
+// Synapse delivers at once (it backs off while the listener is down).
+func (e *e2eEnv) startAppservice(t *testing.T) {
+	u := e.newAppservice(t)
 	ep := appservice.NewEventProcessor(e.as)
 	ep.ExecMode = appservice.Sync
 	for _, typ := range eventTypes {
@@ -204,6 +219,9 @@ func (e *e2eEnv) startAppservice(t *testing.T) {
 			}
 			if h := e.cur.Load(); h != nil {
 				h.OnEvent(ctx, evt)
+			}
+			if f := e.forward.Load(); f != nil {
+				(*f)(evt)
 			}
 		})
 	}
@@ -1072,7 +1090,7 @@ func (d deadKV) Delete(ctx context.Context, key string) error {
 }
 
 // e2eSession is a connected fake WhatsApp session whose Dial and DialGroup hand out
-// e2eLegs (a group's says e2eGroupHz, meowcaller's mix of its members).
+// e2eLegs; a group's has its targets as e2ePeople, who all enter the call at the accept.
 type e2eSession struct {
 	dials       atomic.Int32 // Dial's and DialGroup's
 	rosterReads atomic.Int32 // GroupCallTargets'
@@ -1083,6 +1101,7 @@ type e2eSession struct {
 	dialed  []e2eDial                 // per dial
 	groups  map[types.JID][]types.JID // the groups' members, as GroupCallTargets reads them
 	dialErr error                     // the next DialGroup's error, then nil
+	voice   func(i int) []float32     // what the i-th target says; nil: a sine of e2eGroupHz
 }
 
 // e2eDial is one dial: Dial's peer and video, or DialGroup's group and targets.
@@ -1133,13 +1152,12 @@ func (s *e2eSession) GroupCallTargets(_ context.Context, group types.JID) ([]typ
 	return slices.Clone(s.groups[group]), nil
 }
 
-// DialGroup hands out a leg whose far side says meowcaller's mix of three members, or
-// fails once with dialErr.
+// DialGroup hands out a leg to targets, or fails once with dialErr.
 func (s *e2eSession) DialGroup(_ context.Context, group types.JID, targets []types.JID,
 	_ zerolog.Logger) (bridge.OutboundLeg, error) {
 	d := e2eDial{peer: group, targets: slices.Clone(targets)}
 	s.mu.Lock()
-	err := s.dialErr
+	err, voice := s.dialErr, s.voice
 	s.dialErr = nil
 	if err != nil {
 		s.dialed = append(s.dialed, d)
@@ -1149,7 +1167,16 @@ func (s *e2eSession) DialGroup(_ context.Context, group types.JID, targets []typ
 		s.dials.Add(1)
 		return nil, err
 	}
-	return s.dial(d, newE2ELegSaying(s.clip, e2eChord(e2eGroupHz...))), nil
+	if voice == nil {
+		voice = func(i int) []float32 { return e2eSine(e2eGroupHz[i]) }
+	}
+	people := newE2EPeople()
+	for i, t := range targets {
+		people.all = append(people.all, people.person(t.String(), voice(i)))
+	}
+	leg := newE2ELegSaying(s.clip, people.out)
+	leg.people = people
+	return s.dial(d, leg), nil
 }
 
 func (s *e2eSession) Label(context.Context, types.JID) string { return e2eContact }
@@ -1177,7 +1204,8 @@ func (s *e2eSession) dialled(t *testing.T, timeout time.Duration) *e2eLeg {
 // wa.Leg: its camera writes only once the video scenario starts it.
 type e2eLeg struct {
 	*e2evideo.Source
-	say      *media.Clip
+	say      media.Source
+	people   *e2ePeople // a group call's; else nil
 	tx       media.Switch
 	ready    chan struct{}
 	accepted chan struct{}
@@ -1192,11 +1220,13 @@ type e2eLeg struct {
 	closed   bool
 }
 
-func newE2ELeg(clip [][]byte) *e2eLeg { return newE2ELegSaying(clip, e2eSine(e2eWAHz)) }
+func newE2ELeg(clip [][]byte) *e2eLeg {
+	return newE2ELegSaying(clip, media.NewClip(e2eSine(e2eWAHz), true))
+}
 
-// newE2ELegSaying is an e2eLeg whose far side says tone (one second, looped).
-func newE2ELegSaying(clip [][]byte, tone []float32) *e2eLeg {
-	l := &e2eLeg{Source: e2evideo.NewSource(clip), say: media.NewClip(tone, true),
+// newE2ELegSaying is an e2eLeg whose far side says say.
+func newE2ELegSaying(clip [][]byte, say media.Source) *e2eLeg {
+	l := &e2eLeg{Source: e2evideo.NewSource(clip), say: say,
 		ready: make(chan struct{}), accepted: make(chan struct{}), done: make(chan struct{}), stop: make(chan struct{})}
 	go l.pull()
 	return l
@@ -1288,8 +1318,14 @@ func (l *e2eLeg) EndReason() string {
 }
 func (l *e2eLeg) Answer() error { l.record("answer"); l.pickUp(); return nil }
 
-// accept is the callee accepting the outgoing call.
-func (l *e2eLeg) accept() { l.pickUp(); close(l.accepted) }
+// accept is the callee accepting the outgoing call, or every member of the group.
+func (l *e2eLeg) accept() {
+	if l.people != nil {
+		l.people.enter(l.people.all...)
+	}
+	l.pickUp()
+	close(l.accepted)
+}
 
 func (l *e2eLeg) pickUp() {
 	l.mu.Lock()
@@ -1530,7 +1566,14 @@ func (e *e2eEnv) eventLevel(t *testing.T, room id.RoomID) int {
 // the call.
 func (e *e2eEnv) subscribe(t *testing.T, room id.RoomID, device id.DeviceID) *e2evideo.Subscriber {
 	t.Helper()
-	cli, err := mautrix.NewClient(e.hs, e.human.UserID, e.human.AccessToken)
+	sfu := e.sfu(t, e.human, room, device)
+	return e2evideo.Join(t, sfu.URL, sfu.JWT, e.log.With().Str("leg", string(device)).Logger())
+}
+
+// sfu is the LiveKit server and token of as's user on device in room.
+func (e *e2eEnv) sfu(t *testing.T, as *mautrix.Client, room id.RoomID, device id.DeviceID) rtc.SFU {
+	t.Helper()
+	cli, err := mautrix.NewClient(e.hs, as.UserID, as.AccessToken)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1543,7 +1586,7 @@ func (e *e2eEnv) subscribe(t *testing.T, room id.RoomID, device id.DeviceID) *e2
 	if err != nil {
 		t.Fatal(err)
 	}
-	return e2evideo.Join(t, sfu.URL, sfu.JWT, e.log.With().Str("leg", string(device)).Logger())
+	return sfu
 }
 
 // lastLine is the fields of the hubs' last log line with message msg.
@@ -1674,18 +1717,6 @@ func e2eSine(hz int) []float32 {
 	s := make([]float32, media.SampleRate)
 	for i := range s {
 		s[i] = 0.3 * float32(math.Sin(2*math.Pi*float64(hz)*float64(i)/media.SampleRate))
-	}
-	return s
-}
-
-// e2eChord is one second of 0.25 sines at each of hz, summed (meowcaller's mix of members
-// who each say one tone; peak 0.75 for three, no clipping).
-func e2eChord(hz ...int) []float32 {
-	s := make([]float32, media.SampleRate)
-	for _, f := range hz {
-		for i := range s {
-			s[i] += 0.25 * float32(math.Sin(2*math.Pi*float64(f)*float64(i)/media.SampleRate))
-		}
 	}
 	return s
 }

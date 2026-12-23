@@ -11,7 +11,12 @@ import (
 	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/id"
+
+	"wa-rtc-bridge/pkg/logid"
 )
+
+// abortTimeout bounds taking back a join whose ctx ended while it was sent.
+const abortTimeout = 5 * time.Second
 
 // keepAliveTimeout bounds one keep-alive round. A restart that has not answered after
 // two periods leaves too little of DelayedLeave to be worth waiting for; the next tick
@@ -49,7 +54,7 @@ type MembershipStats struct {
 	Restarts      int    // successful restarts of the delayed leave
 	RestartErrors int    // failed keep-alive requests (restart, read-back, reschedule, rejoin)
 	Rejoins       int    // join content re-sent after the membership was found gone
-	LastError     string // of the most recent failure in the interval
+	LastError     string // of the most recent failure in the interval, masked (errText)
 }
 
 // Join cancels delayed leaves an earlier run left on the same state key, schedules the
@@ -86,6 +91,9 @@ func join(ctx context.Context, cli *mautrix.Client, room id.RoomID, info *RoomIn
 	}
 	// If this fails, the leave just scheduled clears whatever stale membership is left.
 	if err := m.sendJoin(ctx); err != nil {
+		if ctx.Err() != nil {
+			m.takeBack(ctx)
+		}
 		return nil, err
 	}
 	// Detached from ctx (keeping its values): a join timeout must not end the call.
@@ -107,6 +115,22 @@ func join(ctx context.Context, cli *mautrix.Client, room id.RoomID, info *RoomIn
 	}()
 	return m, nil
 }
+
+// takeBack empties the membership after a join given up while its content was sent: the
+// homeserver may have taken it, and the room would see us until the delayed leave fires.
+// That stays pending, for a join that lands even later. Best effort.
+func (m *Membership) takeBack(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
+	defer cancel()
+	if err := m.sendLeave(ctx); err != nil {
+		m.log.Warn().Str(zerolog.ErrorFieldName, errText(err)).
+			Msg("taking back a join that was given up failed; the delayed leave clears it")
+	}
+}
+
+// errText is err for a log line: a failed request's error holds its URL, and that our
+// user ID and state key, a ghost's with its number (logid.Mask).
+func errText(err error) string { return logid.Mask(err.Error()) }
 
 // keepAlive restarts the delayed leave. When the homeserver no longer knows it (404
 // M_NOT_FOUND: it fired, so the room sees us gone) it schedules a new one and re-sends
@@ -130,9 +154,9 @@ func (m *Membership) keepAlive(life context.Context) {
 		if life.Err() != nil { // just Leave cutting a request short
 			return
 		}
-		m.log.Warn().Err(err).Msg("membership keep-alive failed; retrying next tick")
 		round.RestartErrors++
-		round.LastError = err.Error()
+		round.LastError = errText(err)
+		m.log.Warn().Str(zerolog.ErrorFieldName, round.LastError).Msg("membership keep-alive failed; retrying next tick")
 	}
 	if m.delayID != "" {
 		err := m.delayed(ctx, m.delayID, "restart")
@@ -194,7 +218,7 @@ func (m *Membership) cancelStale(ctx context.Context) {
 	}
 	url := m.cli.BuildClientURL("unstable", "org.matrix.msc4140", "delayed_events")
 	if _, err := m.cli.MakeRequest(ctx, http.MethodGet, url, nil, &resp); err != nil {
-		m.log.Warn().Err(err).Msg("listing our pending delayed events failed; a stale delayed leave may clear the membership once")
+		m.log.Warn().Str(zerolog.ErrorFieldName, errText(err)).Msg("listing our pending delayed events failed; a stale delayed leave may clear the membership once")
 		return
 	}
 	for _, d := range resp.DelayedEvents {
@@ -202,7 +226,7 @@ func (m *Membership) cancelStale(ctx context.Context) {
 			continue
 		}
 		if err := m.delayed(ctx, d.DelayID, "cancel"); err != nil && !errors.Is(err, mautrix.MNotFound) {
-			m.log.Warn().Err(err).Msg("cancelling a stale delayed leave failed")
+			m.log.Warn().Str(zerolog.ErrorFieldName, errText(err)).Msg("cancelling a stale delayed leave failed")
 		} else {
 			m.log.Info().Str("delay_id", string(d.DelayID)).Msg("cancelled a stale delayed leave from an earlier run")
 		}
@@ -237,7 +261,7 @@ func (m *Membership) schedule(ctx context.Context) (id.DelayID, error) {
 	}
 	_, err := m.cli.MakeRequest(ctx, http.MethodPut, url, body, &resp)
 	if err != nil && legacyOnly(err) {
-		m.log.Info().Err(err).Msg("homeserver lacks the MSC4140 delayed_event endpoint; scheduling with the query form")
+		m.log.Info().Str(zerolog.ErrorFieldName, errText(err)).Msg("homeserver lacks the MSC4140 delayed_event endpoint; scheduling with the query form")
 		return m.scheduleQuery(ctx)
 	}
 	if err != nil {
@@ -318,13 +342,18 @@ func (m *Membership) Leave(ctx context.Context) error {
 			if err == nil {
 				return nil
 			}
-			m.log.Warn().Err(err).Msg("sending the delayed leave failed; overwriting the membership")
+			m.log.Warn().Str(zerolog.ErrorFieldName, errText(err)).Msg("sending the delayed leave failed; overwriting the membership")
 		}
-		if _, err := m.cli.SendStateEvent(ctx, m.room, CallMemberEventType, m.stateKey, map[string]any{}); err != nil {
-			return fmt.Errorf("leave: send empty %s: %w", CallMemberType, err)
-		}
-		return nil
+		return m.sendLeave(ctx)
 	})
+}
+
+// sendLeave overwrites the membership with {}.
+func (m *Membership) sendLeave(ctx context.Context) error {
+	if _, err := m.cli.SendStateEvent(ctx, m.room, CallMemberEventType, m.stateKey, map[string]any{}); err != nil {
+		return fmt.Errorf("leave: send empty %s: %w", CallMemberType, err)
+	}
+	return nil
 }
 
 // Abandon stops the keep-alive and cancels the delayed leave, leaving the membership

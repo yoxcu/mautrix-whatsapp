@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -56,6 +57,7 @@ type MatrixCall interface {
 	Ring(ctx context.Context, lifetime time.Duration) (id.EventID, error)
 	Present(ctx context.Context) (map[string]rtc.CallMember, error) // the call.member state now (rtc.CallMembers)
 	Bound() <-chan struct{}                                         // our track bound: media can flow
+	Heard() <-chan struct{}                                         // our track goes to a first listener
 	Stats() MatrixStats                                             // since the previous call; only the state machine calls it
 }
 
@@ -70,7 +72,8 @@ type MatrixStats struct {
 	// (D24: it muted, ended or left while another was on); an off between two cameras is
 	// none.
 	CameraSwitches int
-	CameraOn       bool // a Matrix camera is on now, also one not forwarded for its codec
+	CameraOn       bool      // a Matrix camera is on now, also one not forwarded for its codec
+	Tiles          TileStats // of the far side's people; zero without any (ShowPeople)
 }
 
 // Matrix is the MatrixRoom of one client in one unencrypted room (D4); the client's
@@ -81,6 +84,7 @@ type Matrix struct {
 	hc      *http.Client
 	log     zerolog.Logger
 	callers func(id.UserID) bool // WithCallers; nil = every human
+	person  PersonJoin           // WithPeople; nil = no tiles
 }
 
 var _ MatrixRoom = (*Matrix)(nil)
@@ -93,11 +97,21 @@ func OpenMatrix(cli *mautrix.Client, room id.RoomID, hc *http.Client, log zerolo
 }
 
 // WithCallers is m with the calls JoinCall joins limited to callers (MatrixCall.For):
-// only they are rung and answer (m8-plan D46, a group portal's owner). Without it (nil)
-// a call is for every member who is not Self or a service member. m is not changed.
+// only they are rung and answer (m8-plan D46, a group portal's owner), and only they are
+// heard and seen (m8b-plan D68). Without it (nil) a call is for every member who is not
+// Self or a service member, and everyone in it is heard. m is not changed.
 func (m *Matrix) WithCallers(callers func(id.UserID) bool) *Matrix {
 	c := *m
 	c.callers = callers
+	return &c
+}
+
+// WithPeople is m with a tile for each of the far side's people in the calls JoinCall
+// joins, as join joins them (m8b-plan D66). Without it (nil) ShowPeople does nothing, and
+// everyone is heard on the call's own track. m is not changed.
+func (m *Matrix) WithPeople(join PersonJoin) *Matrix {
+	c := *m
+	c.person = join
 	return &c
 }
 
@@ -154,6 +168,7 @@ func (m *Matrix) JoinCall(ctx context.Context, video VideoMode) (MatrixCall, err
 	c := newMatrixCall(m.cli, m.room, info, mem, video, m.log)
 	c.hc, c.svc = m.hc, svc
 	c.setCallers(m.callers)
+	c.person = m.person
 	return c, nil
 }
 
@@ -211,14 +226,33 @@ func (c *matrixCall) setRoom(room lkRoom) {
 
 // lkOptions are the call's options for joining LiveKit at url with token. Unless the
 // call bridges no video, they report the remote cameras, whose events wait for cameras
-// (kick holds one).
+// (kick holds one). With callers, only those are heard and seen.
 func (c *matrixCall) lkOptions(url, token string) lk.Options {
 	o := lk.Options{URL: url, Token: token, Log: c.log.With().Str("mod", "lk").Logger(),
 		OnAudio: c.onAudio, OnAudioEnd: c.onAudioEnd}
 	if c.mode != VideoNone {
 		o.OnCamera = c.onCamera
 	}
+	if c.callers != nil {
+		o.Hears = c.hears
+	}
 	return o
+}
+
+// hears is lk.Options.Hears of a call with callers (m8b-plan D68): whether identity,
+// lk-jwt's "@user:hs:DEVICE", is a device of one the call is for. Any other form is
+// nobody's: only a client in Element's Matrix 2.0 mode has one, and its membership cannot
+// answer our ring either.
+func (c *matrixCall) hears(identity string) bool {
+	user := id.UserID(identity[:max(strings.LastIndexByte(identity, ':'), 0)])
+	if _, _, err := user.Parse(); err != nil {
+		c.unreadable.Do(func() {
+			c.log.Warn().Str("identity", logid.Mask(identity)).
+				Msg("not hearing LiveKit participants whose identity names no Matrix user")
+		})
+		return false
+	}
+	return c.For(user)
 }
 
 // setVP8 makes s the VP8 stage, and loadVP8 reads it: RequestKeyframe does from the
@@ -287,6 +321,7 @@ type stage interface {
 
 type lkRoom interface {
 	Bound() <-chan struct{}
+	Heard() <-chan struct{}
 	Done() <-chan struct{}
 	Reason() string
 	Superseded() bool
@@ -306,6 +341,8 @@ type matrixCall struct {
 	members  []id.UserID          // whom Ring mentions: the joined members at JoinCall the call is for
 	service  []id.UserID          // the service members at JoinCall
 	callers  func(id.UserID) bool // the room's callers (Matrix.WithCallers); nil = every human
+	person   PersonJoin           // the room's (Matrix.WithPeople); nil = no tiles
+	tiles    *tiles               // the far side's people; nil before ShowPeople; the call's goroutine only
 	mem      membership
 	hc       *http.Client // for lk-jwt (ConnectMedia)
 	svc      string
@@ -324,8 +361,9 @@ type matrixCall struct {
 	stop        chan struct{}  // closed by Hangup: cameras returns
 	camerasDone sync.WaitGroup // cameras, which Hangup waits for before it closes the room
 
-	teardown sync.Once
-	done     chan struct{}
+	unreadable sync.Once // hears' warning
+	teardown   sync.Once
+	done       chan struct{}
 
 	// mu is never held while calling out, so the legs, the stages and pkg/lk may call
 	// in at any time (RequestKeyframe runs inside the leg's WriteVideo, onCamera inside
@@ -351,9 +389,10 @@ type participant struct {
 }
 
 var (
-	_ MatrixCall  = (*matrixCall)(nil)
-	_ VideoTarget = (*matrixCall)(nil)
-	_ VideoSource = (*matrixCall)(nil)
+	_ MatrixCall   = (*matrixCall)(nil)
+	_ VideoTarget  = (*matrixCall)(nil)
+	_ VideoSource  = (*matrixCall)(nil)
+	_ PeopleTarget = (*matrixCall)(nil)
 )
 
 func newMatrixCall(cli *mautrix.Client, room id.RoomID, info *rtc.RoomInfo, mem membership, mode VideoMode,
@@ -410,6 +449,15 @@ func (c *matrixCall) watch() {
 // Play sets what our track publishes from the next 20 ms frame on; nil = silence.
 func (c *matrixCall) Play(src media.Source) { c.tx.Set(src) }
 
+// ShowPeople gives each of people a tile until Hangup, if the room can join as them
+// (Matrix.WithPeople). Call it once, after ConnectMedia, whose codec the tiles take.
+func (c *matrixCall) ShowPeople(people People) {
+	if c.person == nil {
+		return
+	}
+	c.tiles = showPeople(people, c.person, c.codec, c.log.With().Str("mod", "tiles").Logger())
+}
+
 // VideoIn is what our camera track publishes: frames written before ConnectMedia
 // published it, or when it could not be, are dropped. requestKeyframe replaces the
 // previous one; inbound connects before ConnectMedia, outbound after it.
@@ -449,6 +497,14 @@ func (c *matrixCall) Bound() <-chan struct{} {
 	return c.lk.Bound()
 }
 
+// Heard is nil (never ready) before ConnectMedia joined LiveKit.
+func (c *matrixCall) Heard() <-chan struct{} {
+	if c.lk == nil {
+		return nil
+	}
+	return c.lk.Heard()
+}
+
 // EndReason is "livekit: …" when LiveKit disconnected first, else the reason given
 // to Hangup.
 func (c *matrixCall) EndReason() string {
@@ -463,6 +519,10 @@ func (c *matrixCall) EndReason() string {
 // which that instance shares. The teardown runs once, also when Done is already
 // closed (LiveKit disconnected); later calls wait for it. Never call it from an SDK
 // callback or OnAudio/OnAudioEnd: closing the room waits for those goroutines.
+//
+// The tiles of ShowPeople leave at the same time as we do, so a stuck one does not keep us
+// in the call; Hangup returns when all are gone, since the next call uses the same state
+// keys.
 func (c *matrixCall) Hangup(reason string) {
 	c.mu.Lock()
 	if c.localReason == "" {
@@ -470,15 +530,20 @@ func (c *matrixCall) Hangup(reason string) {
 	}
 	c.mu.Unlock()
 	c.teardown.Do(func() {
+		if c.tiles != nil {
+			c.tiles.stop(reason)
+			defer func() { <-c.tiles.over }()
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), leaveTimeout)
 		defer cancel()
 		if c.lk != nil && c.lk.Superseded() {
 			c.log.Warn().Msg("another instance with this device took over the call; leaving the membership to it")
 			if err := c.mem.Abandon(ctx); err != nil {
-				c.log.Error().Err(err).Msg("cancelling our delayed leave failed; when it fires, the other instance rejoins")
+				c.log.Error().Str(zerolog.ErrorFieldName, logid.Mask(err.Error())).
+					Msg("cancelling our delayed leave failed; when it fires, the other instance rejoins")
 			}
 		} else if err := c.mem.Leave(ctx); err != nil {
-			c.log.Error().Err(err).Float64("delayed_leave_s", rtc.DelayedLeave.Seconds()).
+			c.log.Error().Str(zerolog.ErrorFieldName, logid.Mask(err.Error())).Float64("delayed_leave_s", rtc.DelayedLeave.Seconds()).
 				Msg("leaving the MatrixRTC call failed; the delayed leave removes us within delayed_leave_s")
 		}
 		// The cameras' goroutine, then the stages before the room: their ffmpegs are
@@ -542,6 +607,9 @@ func (c *matrixCall) Stats() MatrixStats {
 	if vp8 := c.loadVP8(); vp8 != nil {
 		s.Transcode = vp8.Take()
 	}
+	if c.tiles != nil {
+		s.Tiles = c.tiles.take()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s.CameraSwitches, c.pick.switches = c.pick.switches, 0
@@ -549,18 +617,11 @@ func (c *matrixCall) Stats() MatrixStats {
 	for t, ps := range c.rings {
 		var sum media.RingStats
 		for _, p := range ps { // normally one
-			sum = addRingStats(sum, p.ring.Take())
+			sum = sum.Add(p.ring.Take())
 		}
 		s.Rings[t] = sum
 	}
 	return s
-}
-
-// addRingStats sums two rings' counters (Peak is the larger one).
-func addRingStats(a, b media.RingStats) media.RingStats {
-	return media.RingStats{In: a.In + b.In, Out: a.Out + b.Out, Writes: a.Writes + b.Writes,
-		Underruns: a.Underruns + b.Underruns, Overflows: a.Overflows + b.Overflows, Dropped: a.Dropped + b.Dropped,
-		Peak: max(a.Peak, b.Peak), Fill: a.Fill + b.Fill}
 }
 
 // userStrings is users as the logs name them (logid.Mask: a ghost's ID carries its number).

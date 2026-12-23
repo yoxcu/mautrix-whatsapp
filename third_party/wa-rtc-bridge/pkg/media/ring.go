@@ -39,6 +39,13 @@ type RingStats struct {
 	Fill      int     // samples buffered now
 }
 
+// Add is s and t together: two rings' counters (Peak is the larger one).
+func (s RingStats) Add(t RingStats) RingStats {
+	return RingStats{In: s.In + t.In, Out: s.Out + t.Out, Writes: s.Writes + t.Writes,
+		Underruns: s.Underruns + t.Underruns, Overflows: s.Overflows + t.Overflows, Dropped: s.Dropped + t.Dropped,
+		Peak: max(s.Peak, t.Peak), Fill: s.Fill + t.Fill}
+}
+
 // NewRing returns a ring that holds at most max samples and starts reading once prefill
 // samples are buffered. It panics if max <= prefill.
 func NewRing(prefill, max int) *Ring {

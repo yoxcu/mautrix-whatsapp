@@ -35,13 +35,15 @@ type VideoTarget interface {
 	VideoIn(requestKeyframe func()) media.VideoSink
 }
 
-// Connect glues two legs: each plays the other's AudioOut, and video goes from a
-// VideoSource to a VideoTarget in either direction.
+// Connect glues two legs: each plays the other's AudioOut, video goes from a VideoSource
+// to a VideoTarget in either direction, and a PeopleTarget shows a PeopleSource's people.
 func Connect(a, b Leg) {
 	a.Play(b.AudioOut())
 	b.Play(a.AudioOut())
 	connectVideo(a, b)
 	connectVideo(b, a)
+	connectPeople(a, b)
+	connectPeople(b, a)
 }
 
 // connectVideo sends from's video to to, if from is a VideoSource and to a VideoTarget.
@@ -56,7 +58,7 @@ func connectVideo(from, to Leg) {
 }
 
 // Disconnect is Connect's inverse: neither leg plays the other's audio any more, and
-// neither leg's video goes anywhere.
+// neither leg's video goes anywhere. The tiles of people end with their leg's Hangup.
 func Disconnect(a, b Leg) {
 	for _, l := range []Leg{a, b} {
 		l.Play(nil)

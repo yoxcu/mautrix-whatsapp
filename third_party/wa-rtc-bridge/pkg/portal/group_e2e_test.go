@@ -9,8 +9,8 @@ package portal
 // (you, the owner, listed in group_calls with multi on) and alice (the second Matrix
 // user). Its group is an old-style JID with a fake creator's number, its members two LIDs
 // and one phone-number JID (§5.1's fixtures), its name one that must never be logged.
-// The fake group leg says meowcaller's mix of three members (440, 550, 770 Hz) and
-// records what it is sent; bob is lk-test (660 Hz) or raw client-API requests, alice too
+// The fake group leg has these three as its people (440, 550, 770 Hz; m8b-plan), the last
+// two with a ghost in G, and records what it is sent; bob is lk-test (660 Hz) or raw client-API requests, alice too
 // (1000 Hz).
 
 import (
@@ -49,7 +49,7 @@ const (
 )
 
 var (
-	e2eGroupHz = []int{e2eWAHz, 550, 770} // the fake group leg's mix of three members
+	e2eGroupHz = []int{e2eWAHz, 550, 770} // what the fake group leg's three members say
 	// e2eGroupJID is G's group, old-style: its ID carries the creator's number.
 	e2eGroupJID = types.NewJID(e2eGroupCreator+"-1600000000", types.GroupServer)
 	// e2eGroupTargets are its members as GroupCallTargets reads them, LID first.
@@ -65,10 +65,12 @@ func TestE2EGroup(t *testing.T) {
 	e.secondPassword = secondPassword
 	e.groupCalls = GroupCalls{Users: []id.UserID{e.human.UserID}, Multi: true}
 	e.setupRooms(t, "A")
-	e.setupGroup(t)
+	e.setupGroup(t, id.NewUserID("whatsapp_e2eg1", e.botID.Homeserver()), id.NewUserID("whatsapp_e2eg2", e.botID.Homeserver()),
+		id.NewUserID("whatsapp_"+e2ePNMember, e.botID.Homeserver()))
 	start := time.Now()
 
 	x := e.newHub(t, e.as.NewMautrixClient, nil, nil)
+	e.res.members = map[types.JID]id.UserID{e2eGroupTargets[1]: e.groupGhosts[1], e2eGroupTargets[2]: e.groupGhosts[2]}
 	x.sess.groups = map[types.JID][]types.JID{e2eGroupJID: e2eGroupTargets}
 	// E1 first: until its groupLevels are written, Synapse refuses bob's call.member in G.
 	t.Run("E1-E3, E11: !wa call, alice's join dials nothing, bob's answer dials the group, audio, ending",
@@ -90,17 +92,15 @@ func TestE2EGroup(t *testing.T) {
 
 // setupGroup creates G as mautrix-whatsapp's wrapGroupInfo has it (a normal group: send
 // level 0, state_default and ban 99, the metadata events at 0, one ghost a super admin),
-// with three ghosts, bob and alice joined.
-func (e *e2eEnv) setupGroup(t *testing.T) {
+// with ghosts, bob and alice joined.
+func (e *e2eEnv) setupGroup(t *testing.T, ghosts ...id.UserID) {
 	ctx := t.Context()
-	var ghosts []id.UserID
-	for i := range 3 {
-		ghost := id.NewUserID(fmt.Sprintf("whatsapp_e2eg%d", i+1), e.botID.Homeserver())
+	for _, ghost := range ghosts {
 		if err := e.as.Intent(ghost).EnsureRegistered(ctx); err != nil {
 			t.Fatalf("register %s: %v", ghost, err)
 		}
-		ghosts = append(ghosts, ghost)
 	}
+	e.groupGhosts = ghosts
 	nobody := 99
 	resp, err := e.as.NewMautrixClient(e.botID).CreateRoom(ctx, &mautrix.ReqCreateRoom{
 		Preset: "private_chat", RoomVersion: "10", Name: e2eGroupName,
@@ -114,14 +114,16 @@ func (e *e2eEnv) setupGroup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create room G: %v", err)
 	}
-	for _, g := range ghosts {
-		if _, err := e.as.NewMautrixClient(g).JoinRoomByID(ctx, resp.RoomID); err != nil {
-			t.Fatalf("ghost join: %v", err)
-		}
-	}
+	// Synapse limits the joins per room (rc_joins_per_room): the ghosts, who are exempt but
+	// counted, come last.
 	for _, cli := range []*mautrix.Client{e.human, e.second} {
 		if _, err := cli.JoinRoomByID(ctx, resp.RoomID); err != nil {
 			t.Fatalf("%s join: %v", cli.UserID, err)
+		}
+	}
+	for _, g := range ghosts {
+		if _, err := e.as.NewMautrixClient(g).JoinRoomByID(ctx, resp.RoomID); err != nil {
+			t.Fatalf("ghost join: %v", err)
 		}
 	}
 	room := Room{ID: resp.RoomID, Owner: e.human.UserID, Peer: e2eGroupJID, Name: e2eGroupName}
@@ -143,12 +145,13 @@ var e2eGroupEvents = func() map[string]int {
 }()
 
 // testGroupCall (E1, E2, E3, E11): `!wa call` in G gets the group reply; the bot writes
-// groupLevels before it joins as WABOT (voice) and rings bob alone; no ghost joins.
+// groupLevels before it joins as WABOT (voice) and rings bob alone.
 // alice's join (lk-test) dials nothing; bob's (lk-test) dials G's members as one voice
-// call. After the accept bob hears the members' mix from the bot and the leg gets bob's
-// and alice's tones; a 1:1 offer on the same login meanwhile is not bridged (the gate);
-// alice leaving first ends nothing; bob's leave hangs the leg up, the bot leaves and posts
-// the end notice with the group's name and the leave sentence.
+// call. After the accept two members have their ghost's tile and bob hears each from it and
+// the third from the bot; the leg gets bob's tone alone, never alice's (m8b-plan D68); a 1:1 offer
+// on the same login meanwhile is not bridged (the gate); alice leaving first ends nothing;
+// bob's leave hangs the leg up, the bot and the ghosts leave, and the bot posts the end
+// notice with the group's name and the leave sentence.
 func (e *e2eEnv) testGroupCall(t *testing.T, x *e2eHub) {
 	g := e.rooms["G"]
 	ctx := t.Context()
@@ -254,7 +257,7 @@ func (e *e2eEnv) testGroupCall(t *testing.T, x *e2eHub) {
 	if line := e.lastLine(t, "call command: ringing you, then calling the group on WhatsApp"); line["members"] != float64(3) {
 		t.Errorf("the command line %v, want members=3", line)
 	}
-	e.noGhosts(t, g.ID, start)
+	e.checkTiles(t, start, 2, 1)
 	if !x.gateFree() {
 		t.Error("the gate is still closed after the call")
 	}
@@ -265,25 +268,23 @@ func (e *e2eEnv) testGroupCall(t *testing.T, x *e2eHub) {
 		t.Errorf("%d rings in DM portal A for the 1:1 offer", len(rs))
 	}
 
-	// E2: what the members hear: bob's and alice's tones while both were in, then bob's.
+	// E2: what the members hear: bob, with and without alice in the call.
 	rec := leg.recorded()
-	split := media.Samples(aliceLeft.Sub(accepted))
 	t.Logf("the leg recorded %.1f s from the accept; alice left %.1f s into it", float64(len(rec))/media.SampleRate,
 		aliceLeft.Sub(accepted).Seconds())
-	if split < len(rec) {
-		e2eChordCheck(t, "fake group leg while bob and alice were in", e2eTrim(rec[:split], 2*time.Second, time.Second),
-			[]int{e2eHumanHz, e2eSecondHz}, e2eGroupHz...)
-		e2eChordCheck(t, "fake group leg after alice left", e2eTrim(rec[split:], 2*time.Second, time.Second),
-			[]int{e2eHumanHz}, append([]int{e2eSecondHz}, e2eGroupHz...)...)
-	} else {
-		t.Error("the leg's recording ends before alice left")
-	}
-	// What bob and alice hear from the bot: the ringback, then the members' mix.
+	e2eTone(t, "fake group leg", e2eTrim(rec, 2*time.Second, time.Second), e2eHumanHz, append([]int{e2eSecondHz}, e2eGroupHz...)...)
+	// What bob and alice hear: from the bot the ringback, then the member without a ghost;
+	// from each ghost its member. The tiles are up well within the 3 s skipped.
 	for _, r := range []struct{ who, dir string }{{"bob", dirB}, {"alice", dirA}} {
 		rec := e.recordingOf(t, r.dir, "whatsappbot")
-		if at := e2eRingbackThenAccept(t, rec); at > 0 && media.Samples(at+3*time.Second) < len(rec) {
-			e2eChordCheck(t, r.who+"'s recording of the bot after the accept", e2eTrim(rec[media.Samples(at):], time.Second,
-				time.Second), e2eGroupHz, e2eHumanHz, e2eSecondHz, e2eRingbackHz)
+		if at := e2eRingbackThenAccept(t, rec); at > 0 {
+			e2eTone(t, r.who+"'s recording of the bot after the accept", e2eTrim(rec[media.Samples(at):], 3*time.Second,
+				time.Second), e2eGroupHz[0], e2eGroupHz[1], e2eGroupHz[2], e2eHumanHz, e2eSecondHz, e2eRingbackHz)
+		}
+		for i := 1; i < 3; i++ {
+			e2eTone(t, fmt.Sprintf("%s's recording of member %d's ghost", r.who, i+1),
+				e2eTrim(e.recordingOf(t, r.dir, e.groupGhosts[i].Localpart()), time.Second, time.Second),
+				e2eGroupHz[i], e2eGroupHz[0], e2eGroupHz[3-i], e2eHumanHz, e2eSecondHz, e2eRingbackHz)
 		}
 	}
 	time.Sleep(e2ePause)
@@ -346,15 +347,47 @@ func (e *e2eEnv) checkGroupEnd(t *testing.T, room id.RoomID, start time.Time, wa
 	}
 }
 
-// noGhosts: no ghost joined G's call or posted there since since.
-func (e *e2eEnv) noGhosts(t *testing.T, room id.RoomID, since time.Time) {
+// checkTiles: the call that began at start opened tiles for opened people and found noGhost
+// without a ghost, every one of G's ghosts has left, none posted anything, and nothing is
+// left for a sweep.
+func (e *e2eEnv) checkTiles(t *testing.T, start time.Time, opened, noGhost int) {
 	t.Helper()
-	for _, evt := range e.timeline(t, room, since) {
-		if strings.HasPrefix(evt.Sender.Localpart(), "whatsapp_") &&
-			(evt.Type.Type == rtc.CallMemberType || evt.Type == event.EventMessage) {
-			t.Errorf("ghost %s sent %s in G", evt.Sender, evt.Type.Type)
+	g := e.rooms["G"]
+	if l := e.callOverLine(t, start); l == nil || e2eCount(l["tiles_opened"]) != opened || e2eCount(l["tiles_no_ghost"]) != noGhost {
+		t.Errorf("call over %v, want tiles_opened %d, tiles_no_ghost %d", l, opened, noGhost)
+	}
+	for user, m := range e.present(t, g.ID) {
+		if m.Active {
+			t.Errorf("%s is still in the call: %+v", user, m)
 		}
 	}
+	for _, evt := range e.timeline(t, g.ID, start) {
+		if strings.HasPrefix(evt.Sender.Localpart(), "whatsapp_") && evt.Type == event.EventMessage {
+			t.Errorf("ghost %s posted in G", evt.Sender)
+		}
+	}
+	if ms := e.kv.markers(t); len(ms) != 0 {
+		t.Errorf("markers left: %+v", ms)
+	}
+}
+
+// e2eCount is a count in a log line, 0 if absent.
+func e2eCount(v any) int { n, _ := v.(float64); return int(n) }
+
+// present is who is or was in room's call, by user (one device each).
+func (e *e2eEnv) present(t *testing.T, room id.RoomID) map[id.UserID]rtc.CallMember {
+	t.Helper()
+	members, err := rtc.CallMembers(t.Context(), e.human, room, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[id.UserID]rtc.CallMember{}
+	for _, m := range members {
+		if m.Active || !out[m.Sender].Active {
+			out[m.Sender] = m
+		}
+	}
+	return out
 }
 
 // memberJoins are user's non-empty call.member events in room since since.
@@ -401,39 +434,6 @@ func (e *e2eEnv) recordingOf(t *testing.T, dir, who string) []float32 {
 		t.Fatal(err)
 	}
 	return rec
-}
-
-// e2eChordCheck checks that every whole second of x carries each of want (amplitude ≥
-// 0.08; the sources send 0.25 or 0.3) and none of others (each ≤ a tenth of the weakest
-// wanted).
-func e2eChordCheck(t *testing.T, what string, x []float32, want []int, others ...int) {
-	t.Helper()
-	secs := len(x) / media.SampleRate
-	if secs < 3 {
-		t.Errorf("%s: only %d whole seconds of audio", what, secs)
-		return
-	}
-	bad := 0
-	weakest, loudestOther := 1.0, 0.0
-	for i := range secs {
-		w := x[i*media.SampleRate : (i+1)*media.SampleRate]
-		low := 1.0
-		for _, hz := range want {
-			low = min(low, e2eGoertzel(w, hz))
-		}
-		high := 0.0
-		for _, hz := range others {
-			high = max(high, e2eGoertzel(w, hz))
-		}
-		weakest, loudestOther = min(weakest, low), max(loudestOther, high)
-		if low < 0.08 || high > low/10 {
-			bad++
-		}
-	}
-	t.Logf("%s: %d of %d s carry %v Hz (weakest %.3f, loudest other %.4f)", what, secs-bad, secs, want, weakest, loudestOther)
-	if bad > 0 {
-		t.Errorf("%s: %d of %d seconds lack a clean %v Hz", what, bad, secs, want)
-	}
 }
 
 // testGroupHint (E5): bob's call.member in G with no call dials nothing and gets the bot's

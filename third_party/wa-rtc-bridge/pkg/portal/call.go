@@ -13,6 +13,7 @@ import (
 	"maunium.net/go/mautrix/id"
 
 	"wa-rtc-bridge/pkg/bridge"
+	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/matrix/rtc"
 )
 
@@ -279,7 +280,7 @@ func (h *Hub) callOver(l *login, room Room, c *activeCall, p *pending, answerabl
 // as the answer and stops its 90 s auto-leave.
 func (h *Hub) pulse(ctx context.Context, l *login, room Room, log zerolog.Logger) {
 	log = log.With().Str("leg", "pulse").Logger()
-	call, unmark, err := h.joinCall(ctx, l, room.ID, h.d.Bot, BotDevice, bridge.VideoNone, nil, log)
+	call, unmark, err := h.joinCall(ctx, l, room.ID, h.d.Bot, BotDevice, joinOptions{mode: bridge.VideoNone}, log)
 	if err != nil {
 		log.Warn().Err(err).Msg("ring recipient workaround: the bot could not join the call")
 		return
@@ -303,6 +304,9 @@ type portalRoom struct {
 	// unmark drops the identity's sweep marker; set once JoinCall succeeded, run by
 	// unmarkCall after the core hung the call up. Only the call's goroutine touches it.
 	unmark func()
+
+	mu     sync.Mutex
+	ghosts map[id.UserID]bool // the ghosts joinPerson has in the call, or joining it
 }
 
 var _ bridge.MatrixRoom = (*portalRoom)(nil)
@@ -331,9 +335,60 @@ func (r *portalRoom) JoinCall(ctx context.Context, video bridge.VideoMode) (brid
 		return nil, fmt.Errorf("allowing calls in the portal: %w", err)
 	}
 	user, device := r.room.identity(r.h.d.Bot)
-	call, unmark, err := r.h.joinCall(ctx, r.l, r.room.ID, user, device, video, r.room.callers(), r.log)
+	o := joinOptions{mode: video, callers: r.room.callers()}
+	if r.room.group() {
+		o.people = r.joinPerson
+	}
+	call, unmark, err := r.h.joinCall(ctx, r.l, r.room.ID, user, device, o, r.log)
 	r.unmark = unmark
 	return call, err
+}
+
+// joinPerson is a group call's bridge.PersonJoin (m8b-plan D66): person, a WhatsApp JID,
+// joins as their ghost in the room, for nobody, voice only. Only one of the call's people
+// has a ghost at a time: two joins would share a state key.
+func (r *portalRoom) joinPerson(ctx context.Context, person string) (bridge.MatrixCall, func(), error) {
+	jid, err := types.ParseJID(person)
+	if err != nil { // no ghost can have such a name
+		return nil, nil, bridge.ErrNoGhost
+	}
+	ghost, err := r.h.d.Resolver.Member(ctx, r.l.login, r.room.ID, jid)
+	if err != nil {
+		return nil, nil, err
+	}
+	log := r.log.With().Str("leg", "tile").Str("user", logid.Mask(string(ghost))).Logger()
+	if !r.claim(ghost) {
+		log.Warn().Msg("two people of the call have the same ghost: the second one gets no tile")
+		return nil, nil, bridge.ErrNoGhost
+	}
+	nobody := func(id.UserID) bool { return false }
+	call, unmark, err := r.h.joinCall(ctx, r.l, r.room.ID, ghost, GhostDevice,
+		joinOptions{mode: bridge.VideoNone, callers: nobody}, log)
+	if err != nil {
+		r.release(ghost)
+		return nil, nil, err
+	}
+	return call, func() { unmark(); r.release(ghost) }, nil
+}
+
+// claim takes ghost for one person's tile until release; false: another one has it.
+func (r *portalRoom) claim(ghost id.UserID) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ghosts[ghost] {
+		return false
+	}
+	if r.ghosts == nil {
+		r.ghosts = map[id.UserID]bool{}
+	}
+	r.ghosts[ghost] = true
+	return true
+}
+
+func (r *portalRoom) release(ghost id.UserID) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.ghosts, ghost)
 }
 
 // unmarkCall drops the marker of the call JoinCall joined, if it did: the core's Run has

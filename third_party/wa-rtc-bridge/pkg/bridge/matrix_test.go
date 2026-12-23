@@ -1,8 +1,10 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"maps"
 	"net/http"
@@ -74,6 +76,7 @@ func (l *fakeLK) disconnect(reason string, superseded bool) {
 	l.once.Do(func() { l.reason, l.superseded = reason, superseded; close(l.done) })
 }
 func (l *fakeLK) Bound() <-chan struct{} { return nil }
+func (l *fakeLK) Heard() <-chan struct{} { return nil }
 func (l *fakeLK) Done() <-chan struct{}  { return l.done }
 func (l *fakeLK) Reason() string         { <-l.done; return l.reason }
 func (l *fakeLK) Superseded() bool {
@@ -199,6 +202,31 @@ func TestMatrixSupersededAbandons(t *testing.T) {
 	c.Hangup("failed")
 	if got := o.get(); !slices.Equal(got, []string{"abandon", "close"}) {
 		t.Errorf("teardown = %q, want abandon, close", got)
+	}
+}
+
+// failingMembership is a membership whose leave and abandon get no answer: the error holds
+// the request's URL, and so a ghost's phone number.
+type failingMembership struct{ fakeMembership }
+
+const leaveURL = "/state/org.matrix.msc3401.call.member/_@whatsapp_4917300000001:hs_WAVOICE_m.call"
+
+func (failingMembership) Leave(context.Context) error   { return errors.New("Put " + leaveURL) }
+func (failingMembership) Abandon(context.Context) error { return errors.New("Post " + leaveURL) }
+
+func TestMatrixLeaveErrorMasked(t *testing.T) {
+	for _, superseded := range []bool{false, true} {
+		c, l, o := newTestCall(t, nil, nil)
+		var log bytes.Buffer
+		c.log, c.mem = zerolog.New(&log), failingMembership{fakeMembership{o}}
+		if superseded {
+			l.disconnect("DUPLICATE_IDENTITY", true)
+			waitDone(t, c)
+		}
+		c.Hangup("hung up")
+		if s := log.String(); !strings.Contains(s, `"level":"error"`) || strings.Contains(s, "4917300000001") {
+			t.Errorf("superseded %v: the log %s, want an error without the number", superseded, s)
+		}
 	}
 }
 
@@ -483,6 +511,57 @@ func TestMatrixForCallers(t *testing.T) {
 		if !slices.Equal(c.members, []id.UserID{bob}) {
 			t.Errorf("callers %v: ring members %v", callers != nil, c.members)
 		}
+	}
+}
+
+// With callers only their devices are heard and seen (m8b-plan D68): no ghost, no
+// hand-invited human, not the bot; a call for nobody hears nobody. An identity that names
+// no Matrix user is nobody's, with one warning, its number masked. Without callers (DM
+// portals) LiveKit is asked for everyone, as before.
+func TestMatrixHears(t *testing.T) {
+	const owner = id.UserID("@owner:hs:8448")
+	info := &rtc.RoomInfo{Service: []id.UserID{"@whatsappbot:hs"}}
+	join := func(callers func(id.UserID) bool) (*matrixCall, *bytes.Buffer) {
+		logs := &bytes.Buffer{}
+		c := newMatrixCall(&mautrix.Client{UserID: self}, "!room:hs", info, fakeMembership{&order{}}, VideoNone, zerolog.New(logs))
+		c.setCallers(callers)
+		return c, logs
+	}
+	c, _ := join(nil)
+	if c.lkOptions("", "").Hears != nil {
+		t.Error("a call without callers asks whom to hear")
+	}
+
+	c, logs := join(func(u id.UserID) bool { return u == owner || u == "@whatsappbot:hs" || u == self }) // as For
+	hears := c.lkOptions("", "").Hears
+	for identity, want := range map[string]bool{
+		"@owner:hs:8448:ABCDEF":             true,
+		"@owner:hs:8448:other_device":       true,
+		"@owner:hs:ABCDEF":                  false, // another server's owner
+		"@carol:hs:ABCDEF":                  false,
+		"@whatsapp_4917312345678:hs:WAG123": false,
+		"@whatsappbot:hs:WABOT":             false,
+		string(self) + ":WABOT":             false,
+	} {
+		if got := hears(identity); got != want {
+			t.Errorf("%s: heard %v, want %v", identity, got, want)
+		}
+	}
+	if logs.Len() != 0 {
+		t.Errorf("readable identities warned:\n%s", logs)
+	}
+	for _, identity := range []string{"kq3/unreadable4917312345678=", "", "@owner:hs", "owner:hs:ABCDEF", ":", "a:b"} {
+		if hears(identity) {
+			t.Errorf("%q: heard", identity)
+		}
+	}
+	if n := strings.Count(logs.String(), `"level":"warn"`); n != 1 || strings.Contains(logs.String(), "4917312345678") {
+		t.Errorf("%d warnings, want one without the number:\n%s", n, logs)
+	}
+
+	c, _ = join(func(id.UserID) bool { return false }) // a tile
+	if c.lkOptions("", "").Hears("@owner:hs:8448:ABCDEF") {
+		t.Error("a call for nobody hears someone")
 	}
 }
 
