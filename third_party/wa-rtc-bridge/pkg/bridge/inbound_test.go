@@ -392,9 +392,15 @@ func at(evt *event.Event, ts int64) *event.Event {
 
 // leftRoom is user's m.room.member leave (or kick, sent by someone else) at ts.
 func leftRoom(sender, user id.UserID, ts int64) *event.Event {
+	return roomMember(sender, user, ts, event.MembershipLeave)
+}
+
+// roomMember is user's m.room.member at ts. Its parsed content says something else: the
+// appservice's state store may have changed it since.
+func roomMember(sender, user id.UserID, ts int64, m event.Membership) *event.Event {
 	key := string(user)
 	return &event.Event{Type: event.StateMember, StateKey: &key, Sender: sender, RoomID: "!room:hs", Timestamp: ts,
-		Content: event.Content{Parsed: &event.MemberEventContent{Membership: event.MembershipLeave}}}
+		Content: event.Content{Raw: map[string]any{"membership": string(m)}, Parsed: &event.MemberEventContent{Membership: "stale"}}}
 }
 
 func decline(sender id.UserID, notification id.EventID) *event.Event {
@@ -610,11 +616,9 @@ func TestRoomLeaveEndsCall(t *testing.T) {
 	member := joined(alice, key1)
 	r.events <- member
 	waitFor(t, "answer", func() bool { return slices.Contains(r.wa.calls(), "answer") })
-	r.events <- leftRoom(alice, alice, member.Timestamp-1) // left and rejoined before the membership
-	r.events <- leftRoom(self, self, member.Timestamp+1)   // ours: the Matrix leg's business
-	join := leftRoom(alice, alice, member.Timestamp+1)
-	join.Content.Parsed = &event.MemberEventContent{Membership: event.MembershipJoin} // a profile change
-	r.events <- join
+	r.events <- leftRoom(alice, alice, member.Timestamp-1)                         // left and rejoined before the membership
+	r.events <- leftRoom(self, self, member.Timestamp+1)                           // ours: not handled
+	r.events <- roomMember(alice, alice, member.Timestamp+1, event.MembershipJoin) // a profile change
 	time.Sleep(20 * time.Millisecond)
 	select {
 	case o := <-r.out:

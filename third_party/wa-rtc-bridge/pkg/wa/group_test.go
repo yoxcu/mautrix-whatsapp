@@ -95,10 +95,6 @@ func TestDialGroupDispatch(t *testing.T) {
 		if IsGroupCall(lids(c.n)) != strings.HasPrefix(c.call, "group ") {
 			t.Errorf("%d targets: IsGroupCall %v disagrees with the dial", c.n, IsGroupCall(lids(c.n)))
 		}
-		var masked maskedError
-		if !errors.As(err, &masked) {
-			t.Errorf("%d targets: %v is not masked", c.n, err)
-		}
 		noLeak(t, []byte(err.Error()))
 	}
 }

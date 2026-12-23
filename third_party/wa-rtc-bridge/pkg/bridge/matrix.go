@@ -467,6 +467,13 @@ func (c *matrixCall) ShowPeople(people People) {
 	c.tiles = showPeople(people, c.person, c.own, c.codec, c.log.With().Str("mod", "tiles").Logger())
 }
 
+// RoomMember tells the tiles, if any, who joined or left the room. On the call's goroutine.
+func (c *matrixCall) RoomMember(user id.UserID, joined bool) {
+	if c.tiles != nil {
+		c.tiles.roomMember(user, joined)
+	}
+}
+
 // VideoIn is what our camera track publishes: frames written before ConnectMedia
 // published it, or when it could not be, are dropped. requestKeyframe replaces the
 // previous one; inbound connects before ConnectMedia, outbound after it.
@@ -552,12 +559,12 @@ func (c *matrixCall) Hangup(reason string) {
 		case c.lk != nil && c.lk.Superseded():
 			c.log.Warn().Msg("another instance with this device took over the call; leaving the membership to it")
 			if err := mem.Abandon(ctx); err != nil {
-				c.log.Error().Str(zerolog.ErrorFieldName, logid.Mask(err.Error())).
+				c.log.Error().Err(logid.MaskError(err)).
 					Msg("cancelling our delayed leave failed; when it fires, the other instance rejoins")
 			}
 		default:
 			if err := mem.Leave(ctx); err != nil {
-				c.log.Error().Str(zerolog.ErrorFieldName, logid.Mask(err.Error())).Float64("delayed_leave_s", rtc.DelayedLeave.Seconds()).
+				c.log.Error().Err(logid.MaskError(err)).Float64("delayed_leave_s", rtc.DelayedLeave.Seconds()).
 					Msg("leaving the MatrixRTC call failed; the delayed leave removes us within delayed_leave_s")
 			}
 		}

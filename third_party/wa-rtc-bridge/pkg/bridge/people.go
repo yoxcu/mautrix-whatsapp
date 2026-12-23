@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"maunium.net/go/mautrix/id"
 
 	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/media"
@@ -42,7 +43,11 @@ type Person interface {
 // PeopleTarget is a leg that can show a call's people (matrixCall); Connect hands it a
 // PeopleSource's. Without a way to join as them (Matrix.WithPeople) it does nothing.
 type PeopleTarget interface {
-	ShowPeople(People) // until the leg's Hangup; never blocks
+	ShowPeople(People) // until the leg's Hangup; never waits for the network
+	// RoomMember says that user joined the room, or is not joined in it any more: a person
+	// whose ghost it is loses the tile, which the room then does not play. Before ShowPeople
+	// it does nothing: the joins look at the room themselves.
+	RoomMember(user id.UserID, joined bool)
 }
 
 // connectPeople shows from's people on to, if from is a PeopleSource with people and to a
@@ -76,6 +81,10 @@ const (
 	tileHeard  = 3 * time.Second  // and then to reach a first listener, if anyone listens
 	tileSettle = time.Second      // how long everyone's tile must have had their voice before our own hides
 	tileLack   = 5 * time.Second  // how long someone may be without a tile before our own comes back
+	// ownRetry is the wait after our own failed to come back: always the same, since nothing
+	// else carries whoever needs it, and not longer than tileLack, so that a failure for
+	// someone who has left since never holds it up for the next one.
+	ownRetry = tileLack
 )
 
 // tileRetry are the waits after a failed open or a lost LiveKit connection; the last one
@@ -133,8 +142,10 @@ type tiles struct {
 	all  map[Person]*tile // loop only: who is connected, or was within tileGrace, or has a tile
 	seen int              // loop only: people so far, for the log
 
-	moving   bool    // loop only: own hides or comes back
-	ownRetry backoff // loop only: of own's coming back
+	away map[id.UserID]bool // loop only: who left the room since, and is not back
+
+	moving  bool      // loop only: own hides or comes back
+	ownNext time.Time // loop only: own does not come back before
 
 	mu    sync.Mutex
 	up    int
@@ -176,7 +187,7 @@ func (x *tile) gone(now time.Time) bool {
 // showPeople starts the tiles of people; own and codec (ConnectMedia's) are the call's.
 func showPeople(people People, join PersonJoin, own *ownTile, codec media.VideoCodec, log zerolog.Logger) *tiles {
 	t := &tiles{people: people, join: join, own: own, codec: codec, log: log, stopping: make(chan struct{}),
-		over: make(chan struct{}), ops: make(chan func()), all: map[Person]*tile{}}
+		over: make(chan struct{}), ops: make(chan func()), all: map[Person]*tile{}, away: map[id.UserID]bool{}}
 	go t.loop()
 	return t
 }
@@ -186,6 +197,21 @@ func showPeople(people People, join PersonJoin, own *ownTile, codec media.VideoC
 func (t *tiles) stop(reason string) {
 	t.reason = reason
 	close(t.stopping)
+}
+
+// roomMember is PeopleTarget.RoomMember.
+func (t *tiles) roomMember(user id.UserID, joined bool) {
+	op := func() {
+		if joined {
+			delete(t.away, user)
+		} else {
+			t.away[user] = true
+		}
+	}
+	select {
+	case t.ops <- op:
+	case <-t.over:
+	}
 }
 
 func (t *tiles) loop() {
@@ -248,6 +274,9 @@ func (t *tiles) pass(now time.Time, stopped bool) {
 				t.close(x, reason)
 			}
 		}
+		if x.state == tileUp && t.away[x.call.Self()] { // LiveKit still has them, but nobody plays them
+			t.lost(x, x.call, "their ghost left the room")
+		}
 		if x.state == tileOpening {
 			opening++
 		}
@@ -294,7 +323,7 @@ func (t *tiles) moveOwn(now time.Time) {
 			t.own.hide()
 			t.ops <- func() { t.moving = false }
 		}()
-	case hidden && (here == 0 || lacking) && !now.Before(t.ownRetry.next):
+	case hidden && (here == 0 || lacking) && !now.Before(t.ownNext):
 		t.moving = true
 		go func() {
 			err := t.own.show()
@@ -307,11 +336,10 @@ func (t *tiles) moveOwn(now time.Time) {
 func (t *tiles) shown(err error) {
 	t.moving = false
 	if err == nil {
-		t.ownRetry = backoff{}
 		return
 	}
-	wait := t.ownRetry.again(time.Now())
-	t.log.Warn().Str(zerolog.ErrorFieldName, logid.Mask(err.Error())).Float64("retry_s", wait.Seconds()).
+	t.ownNext = time.Now().Add(ownRetry)
+	t.log.Warn().Err(logid.MaskError(err)).Float64("retry_s", ownRetry.Seconds()).
 		Msg("bringing our own tile back failed: whoever has none is not heard")
 }
 
@@ -339,7 +367,7 @@ func (t *tiles) open(x *tile) {
 		t.ops <- func() { t.opened(x, call, unmark) }
 		<-call.Done()
 		select {
-		case t.ops <- func() { t.lost(x, call) }:
+		case t.ops <- func() { t.lost(x, call, call.EndReason()) }:
 		case <-t.over:
 		}
 	}()
@@ -399,13 +427,14 @@ func (t *tiles) failed(x *tile, err error) {
 	default:
 		wait := x.retry.again(time.Now())
 		t.count(func(s *TileStats) { s.Failed++ })
-		x.log.Warn().Str(zerolog.ErrorFieldName, logid.Mask(err.Error())).Float64("retry_s", wait.Seconds()).
+		x.log.Warn().Err(logid.MaskError(err)).Float64("retry_s", wait.Seconds()).
 			Bool("own_tile_hidden", t.own.isHidden()).Msg("opening a person's tile failed: they are heard on the bot's track")
 	}
 }
 
-// lost is the end of call; it came by itself if x still has it up.
-func (t *tiles) lost(x *tile, call MatrixCall) {
+// lost is the end of call for reason; it came by itself if x still has it up. If their ghost
+// left the room, the next open finds none (ErrNoGhost).
+func (t *tiles) lost(x *tile, call MatrixCall, reason string) {
 	if x.state != tileUp || x.call != call {
 		return
 	}
@@ -415,7 +444,7 @@ func (t *tiles) lost(x *tile, call MatrixCall) {
 	}
 	wait := x.retry.again(now)
 	t.count(func(s *TileStats) { s.Lost++ })
-	x.log.Warn().Str("reason", call.EndReason()).Float64("retry_s", wait.Seconds()).
+	x.log.Warn().Str("reason", reason).Float64("retry_s", wait.Seconds()).
 		Bool("own_tile_hidden", t.own.isHidden()).Msg("a person's tile was lost: they are heard on the bot's track")
 	t.close(x, "the tile was lost")
 }

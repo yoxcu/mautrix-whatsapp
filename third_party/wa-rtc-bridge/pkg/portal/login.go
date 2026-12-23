@@ -168,19 +168,16 @@ func (h *Hub) sweep(l *login) {
 		}
 		log := l.log.With().Stringer("room_id", m.Room).Str("user", logid.Mask(string(m.User))).Logger()
 		cleared, err := h.clearMembership(ctx, m)
-		why := ""
-		if err != nil {
-			why = logid.Mask(err.Error()) // a failed request's holds its URL, and that the ghost's number
-		}
+		err = logid.MaskError(err)
 		switch {
 		case err != nil && ctx.Err() != nil:
-			log.Warn().Str(zerolog.ErrorFieldName, why).Msg("sweep cut short; the rest is swept at the next start")
+			log.Warn().Err(err).Msg("sweep cut short; the rest is swept at the next start")
 			return
 		case err != nil:
-			log.Warn().Str(zerolog.ErrorFieldName, why).Msg("clearing a call membership left over from the last run failed")
+			log.Warn().Err(err).Msg("clearing a call membership left over from the last run failed")
 			if !noticed[m.Room] {
 				noticed[m.Room] = true
-				h.botNotice(context.WithoutCancel(ctx), m.Room, noticeSweepFailed(why), log)
+				h.botNotice(context.WithoutCancel(ctx), m.Room, noticeSweepFailed(err.Error()), log)
 			}
 		case cleared:
 			log.Info().Msg("cleared a call membership left over from the last run")

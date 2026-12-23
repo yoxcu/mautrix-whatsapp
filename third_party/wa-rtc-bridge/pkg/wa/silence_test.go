@@ -53,6 +53,10 @@ func (r *tiledRoom) ShowPeople(p bridge.People) {
 	}
 }
 
+func (r *tiledRoom) RoomMember(id.UserID, bool) {}
+
+var _ bridge.PeopleTarget = (*tiledRoom)(nil)
+
 // The core's watchdog on a real Leg whose people all have tiles, in virtual time. The
 // limits follow the call's kind (m8-plan D58): a group call's, and those of a 1:1 call to
 // a group's one member (D51) from the roster on that adds someone. And a voice on a tile,

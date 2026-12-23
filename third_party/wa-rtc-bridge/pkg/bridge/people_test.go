@@ -17,6 +17,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
 	"wa-rtc-bridge/pkg/media"
@@ -60,6 +61,11 @@ type crowdCall struct {
 	c    *crowd
 	name string
 }
+
+// ghostOf is the user name's tile joins as.
+func ghostOf(name string) id.UserID { return id.UserID("@" + name + ":hs") }
+
+func (l *crowdCall) Self() id.UserID { return ghostOf(l.name) }
 
 func (l *crowdCall) ConnectMedia(ctx context.Context, codec media.VideoCodec) error {
 	l.c.add(l.name + " connect")
@@ -465,6 +471,68 @@ func TestTileLost(t *testing.T) {
 	})
 }
 
+// Nobody plays a ghost that left the room, though LiveKit keeps it: the voice goes back to
+// the bot's track at once, the next open finds no ghost, and so our own tile comes back. A
+// ghost that is back by then has a new tile. Others who come and go change nothing.
+func TestTileGhostLeavesRoom(t *testing.T) {
+	crowdTest(t, func(t *testing.T, c *crowd, bot *matrixCall, logs *logBuf) {
+		gone := false
+		c.onJoin = func(_ context.Context, name string, _ int) error {
+			if name == "A" && gone {
+				return ErrNoGhost
+			}
+			return nil
+		}
+		lost := []string{"play nil", "return", "hangup the tile was lost", "unmark"}
+		c.enter(c.person("A"), c.person("B"))
+		time.Sleep(3 * time.Second)
+		bot.RoomMember(ghostOf("A"), true) // a new name
+		bot.RoomMember("@bob:hs", false)
+		time.Sleep(time.Minute)
+		c.want(t, "A", opened...)
+		c.wantOwn(t, "everyone has a tile", "leave")
+
+		bot.RoomMember(ghostOf("A"), false)
+		c.want(t, "A", steps(opened, lost)...)
+		bot.RoomMember(ghostOf("A"), true)
+		time.Sleep(3 * time.Second)
+		c.want(t, "A", steps(opened, lost, opened)...)
+
+		gone = true
+		bot.RoomMember(ghostOf("A"), false)
+		time.Sleep(tileLack + time.Second)
+		c.want(t, "A", steps(opened, lost, opened, lost, []string{"join"})...)
+		c.want(t, "B", opened...)
+		c.wantOwn(t, "A has no tile", "leave", "join")
+		if s := bot.Stats().Tiles; s != (TileStats{Opened: 3, Most: 2, Lost: 2, NoGhost: 1}) {
+			t.Errorf("stats %+v", s)
+		}
+		if l := logs.line("a person's tile was lost: they are heard on the bot's track"); l["reason"] != "their ghost left the room" {
+			t.Errorf("line %v", l)
+		}
+	})
+}
+
+// The same for a ghost that leaves the room while its tile opens: the open may succeed.
+func TestTileGhostLeavesRoomDuringOpen(t *testing.T) {
+	crowdTest(t, func(t *testing.T, c *crowd, bot *matrixCall, _ *logBuf) {
+		c.unheard = true
+		c.onJoin = func(_ context.Context, _ string, n int) error {
+			if n > 1 {
+				return ErrNoGhost
+			}
+			return nil
+		}
+		c.enter(c.person("A"))
+		bot.RoomMember(ghostOf("A"), false)
+		time.Sleep(time.Minute)
+		if got := c.steps("A"); !slices.Contains(got, "return") || got[len(got)-1] != "join" {
+			t.Errorf("A: %q, want the voice back on the bot's track and no tile", got)
+		}
+		c.wantOwn(t, "A has no tile")
+	})
+}
+
 // Whoever returns while their tile is still leaving gets a new one only once it has left:
 // both have the same state key.
 func TestTileReturnDuringClose(t *testing.T) {
@@ -615,7 +683,12 @@ func (w crowdWA) People() People { return w.people }
 
 type crowdTarget struct {
 	*fakeCall
-	shown []People
+	shown   []People
+	members []string // RoomMember's, before the call's end
+}
+
+func (c *crowdTarget) RoomMember(user id.UserID, joined bool) {
+	c.members = append(c.members, fmt.Sprint(user, " ", joined))
 }
 
 func (c *crowdTarget) ShowPeople(p People) { c.shown = append(c.shown, p) }
@@ -646,6 +719,25 @@ func TestConnectPeople(t *testing.T) {
 	bot.Hangup("over")
 	if bot.tiles != nil || c.asked != 0 {
 		t.Error("a room without WithPeople shows people")
+	}
+}
+
+// A PeopleTarget hears who joins and leaves the room, also those the call is not for: a
+// group call's ghosts.
+func TestRoomMembersToPeopleTarget(t *testing.T) {
+	r := newRun()
+	r.call.callers = func(u id.UserID) bool { return u == alice }
+	target := &crowdTarget{fakeCall: r.call}
+	r.room.as = target
+	r.dialOut(options(), nil, nil)
+	r.rang(t)
+	r.events <- leftRoom(ghostOf("A"), ghostOf("A"), 1)
+	r.events <- roomMember(ghostOf("A"), ghostOf("A"), 2, event.MembershipJoin)
+	r.events <- leftRoom("@bot:hs", ghostOf("B"), 3)
+	r.events <- decline(alice, notif)
+	r.wait(t)
+	if want := []string{"@A:hs false", "@A:hs true", "@B:hs false"}; !slices.Equal(target.members, want) {
+		t.Errorf("heard of %q, want %q", target.members, want)
 	}
 }
 

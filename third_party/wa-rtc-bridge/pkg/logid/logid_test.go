@@ -1,6 +1,10 @@
 package logid
 
-import "testing"
+import (
+	"errors"
+	"fmt"
+	"testing"
+)
 
 func TestHash(t *testing.T) {
 	// sha256("4917312345678") = 4f3bafed…; stable across runs and builds.
@@ -27,6 +31,17 @@ func TestMask(t *testing.T) {
 		if got := Mask(c.in); got != c.want {
 			t.Errorf("Mask(%q) = %q, want %q", c.in, got, c.want)
 		}
+	}
+}
+
+func TestMaskError(t *testing.T) {
+	cause := errors.New("no answer")
+	err := MaskError(fmt.Errorf("Put state/@whatsapp_4917312345678:hs: %w", cause))
+	if want := "Put state/@whatsapp_pn-" + Hash("4917312345678") + ":hs: no answer"; err.Error() != want || !errors.Is(err, cause) {
+		t.Errorf("MaskError = %v, want %s, which is still its cause", err, want)
+	}
+	if MaskError(nil) != nil {
+		t.Error("MaskError(nil) is not nil")
 	}
 }
 

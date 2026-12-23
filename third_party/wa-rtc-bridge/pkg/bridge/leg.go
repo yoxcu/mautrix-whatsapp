@@ -36,14 +36,14 @@ type VideoTarget interface {
 }
 
 // Connect glues two legs: each plays the other's AudioOut, video goes from a VideoSource
-// to a VideoTarget in either direction, and a PeopleTarget shows a PeopleSource's people.
+// to a VideoTarget in either direction, and b, if it is a PeopleTarget, shows the people of
+// a, the far leg, if it is a PeopleSource.
 func Connect(a, b Leg) {
 	a.Play(b.AudioOut())
 	b.Play(a.AudioOut())
 	connectVideo(a, b)
 	connectVideo(b, a)
 	connectPeople(a, b)
-	connectPeople(b, a)
 }
 
 // connectVideo sends from's video to to, if from is a VideoSource and to a VideoTarget.

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -261,8 +262,8 @@ func TestOwnTileHangupDuringShow(t *testing.T) {
 	}
 }
 
-// A failed return is tried again after 2, 5, ... s, each try bounded by showTimeout, while
-// it is still needed; a failed hiding hides all the same, since the delayed leave will do
+// A failed return is tried again after ownRetry each time, each try bounded by showTimeout,
+// while it is still needed; a failed hiding hides all the same, since the delayed leave will do
 // it. Neither error shows a number in the log.
 func TestOwnTileErrors(t *testing.T) {
 	crowdTest(t, func(t *testing.T, c *crowd, bot *matrixCall, logs *logBuf) {
@@ -286,7 +287,7 @@ func TestOwnTileErrors(t *testing.T) {
 		c.enter(c.person("B"))
 		time.Sleep(time.Minute)
 		c.wantOwn(t, "after the third try", "leave", "join")
-		if got := waits(at); !slices.Equal(got, []time.Duration{2 * time.Second, showTimeout + 5*time.Second}) {
+		if got := waits(at); !slices.Equal(got, []time.Duration{ownRetry, showTimeout + ownRetry}) {
 			t.Errorf("waited %v", got)
 		}
 		if n := len(logs.lines("bringing our own tile back failed: whoever has none is not heard")); n != 2 {
@@ -296,6 +297,49 @@ func TestOwnTileErrors(t *testing.T) {
 			strings.Contains(logs.String(), "4917300000001") {
 			t.Errorf("log:\n%s", logs)
 		}
+	})
+}
+
+// However long the homeserver was away, our own tile is back at most ownRetry after it, and a
+// failure for someone who has left since does not hold it up for the next one: they wait for
+// tileLack, as ever.
+func TestOwnTileAfterOutage(t *testing.T) {
+	const tick = time.Second // the loop's
+	crowdTest(t, func(t *testing.T, c *crowd, bot *matrixCall, _ *logBuf) {
+		var down atomic.Bool
+		join := bot.own.join
+		bot.own.join = func(ctx context.Context) (membership, error) {
+			if down.Load() {
+				return nil, errors.New("connection refused")
+			}
+			return join(ctx)
+		}
+		c.noGhost("B", "D")
+		b, d := c.person("B"), c.person("D")
+		c.enter(c.person("A"))
+		time.Sleep(3 * time.Second)
+		down.Store(true)
+		c.enter(b)
+		time.Sleep(10*time.Minute + 20*time.Second)
+		c.wantOwn(t, "the homeserver is down", "leave")
+		down.Store(false)
+		time.Sleep(tileLack + tick) // no longer than it takes to find that someone lacks one
+		c.wantOwn(t, "the homeserver is back", "leave", "join")
+		c.leave(b)
+		time.Sleep(tileGrace + tick)
+		c.wantOwn(t, "B left", "leave", "join", "leave")
+
+		down.Store(true)
+		c.enter(b)
+		time.Sleep(10*time.Minute + tileLack + tick)
+		c.leave(b)
+		time.Sleep(tileGrace)
+		down.Store(false)
+		c.enter(d)
+		time.Sleep(tileLack - tick)
+		c.wantOwn(t, "D is new", "leave", "join", "leave")
+		time.Sleep(2 * tick)
+		c.wantOwn(t, "D has no tile", "leave", "join", "leave", "join")
 	})
 }
 

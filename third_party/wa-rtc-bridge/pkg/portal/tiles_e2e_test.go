@@ -515,6 +515,7 @@ func TestE2ETiles(t *testing.T) {
 	t.Run("leave and return, also during the close", func(t *testing.T) { e.testTileReturns(t, x, f) })
 	t.Run("the bot's tile: back for an outsider and for nobody, hung up while hidden", func(t *testing.T) { e.testBotTile(t, x) })
 	t.Run("a killed tile connection", func(t *testing.T) { e.testTileLost(t, x) })
+	t.Run("a ghost leaves the room", func(t *testing.T) { e.testGhostLeaves(t, x) })
 	t.Run("burst: people come and go", func(t *testing.T) { e.testTileBurst(t, x) })
 	t.Run("detach with 31 tiles, one of them stuck", func(t *testing.T) { e.testTileStuck(t, x, f) })
 	x.h.Detach(x.l.key)
@@ -768,6 +769,47 @@ func (e *e2eEnv) testTileLost(t *testing.T, x *e2eHub) {
 	r.lost(t, []int{1, 2}, killed.Add(-time.Second), 500*time.Millisecond)
 	r.clean(t, 4*time.Second, upTo(3), nil)
 	r.end(t, 4, 0, 1)
+	if l := e.callOverLine(t, r.start); e2eCount(l["tiles_lost"]) != 1 {
+		t.Errorf("call over %v, want tiles_lost 1", l)
+	}
+}
+
+// testGhostLeaves: a person's ghost leaves the room while they stay in the call. Element plays
+// it no more, so they are heard on the bot's track, and its tile comes back for them. Nobody
+// else notices. The ghost can no longer clear its membership: it does here, back in the room.
+func (e *e2eEnv) testGhostLeaves(t *testing.T, x *e2eHub) {
+	r := e.tilesCall(t, x, 3)
+	for i := range 3 {
+		r.onTile(t, i, 20*time.Second)
+	}
+	r.hides(t, 4*time.Second)
+	who, ghost, room := tilesPerson(0), e.as.NewMautrixClient(e.tilesGhost(0)), e.rooms["G"].ID
+	member := func(in bool) {
+		e.res.mu.Lock()
+		defer e.res.mu.Unlock()
+		if delete(e.res.members, who); in {
+			e.res.members[who] = ghost.UserID
+		}
+	}
+	member(false)
+	left := time.Now()
+	if _, err := ghost.LeaveRoom(t.Context(), room); err != nil {
+		t.Fatal(err)
+	}
+	r.onBot(t, 0, 10*time.Second)
+	t.Logf("on the bot's tile %v after the ghost left the room", time.Since(left).Round(10*time.Millisecond))
+	r.clean(t, 4*time.Second, []int{1, 2}, []int{0})
+	r.lost(t, []int{1, 2}, left.Add(-time.Second), 500*time.Millisecond)
+
+	if _, err := e.as.NewMautrixClient(e.botID).InviteUser(t.Context(), room, &mautrix.ReqInviteUser{UserID: ghost.UserID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ghost.JoinRoomByID(t.Context(), room); err != nil {
+		t.Fatal(err)
+	}
+	member(true)
+	e.rawLeaveAs(t, ghost, room, rtc.StateKey(ghost.UserID, GhostDevice, "10"))
+	r.end(t, 3, 1, 1)
 	if l := e.callOverLine(t, r.start); e2eCount(l["tiles_lost"]) != 1 {
 		t.Errorf("call over %v, want tiles_lost 1", l)
 	}

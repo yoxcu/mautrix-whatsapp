@@ -458,7 +458,7 @@ func (r *callState) setupFailed(err error) {
 	if r.ctx.Err() != nil {
 		r.end(Interrupted, "interrupted", nil)
 	} else {
-		r.fail(fmt.Errorf("joining the Matrix call: %w", err))
+		r.fail(fmt.Errorf("joining the Matrix call: %w", logid.MaskError(err)))
 	}
 }
 
@@ -467,7 +467,7 @@ func (r *callState) setupFailed(err error) {
 func (r *callState) snapshot() {
 	members, err := r.call.Present(r.ctx)
 	if err != nil {
-		r.log.Warn().Err(err).Msg("reading who is in the call failed; waiting for joins")
+		r.log.Warn().Err(logid.MaskError(err)).Msg("reading who is in the call failed; waiting for joins")
 	}
 	for key, m := range members {
 		if !r.notHuman(m.Sender) {
@@ -508,6 +508,7 @@ func (r *callState) start() bool {
 // ring rings the room and starts the ring timeout.
 func (r *callState) ring() {
 	notification, err := r.call.Ring(r.ctx, r.o.RingTimeout)
+	err = logid.MaskError(err)
 	switch {
 	case err != nil:
 		r.log.Warn().Err(err).Msg("ringing the room failed; waiting for a joiner until the ring timeout")
@@ -689,11 +690,18 @@ func (r *callState) callMember(evt *event.Event, now time.Time) {
 
 // roomMember drops the call memberships older than a user's leaving the room (also
 // kicked or banned): their client can no longer clear them, and js-sdk ignores
-// memberships of senders not joined (m3-verify §matrix-wire 3). Our own removal ends
-// the call through the Matrix leg.
+// memberships of senders not joined (m3-verify §matrix-wire 3). For the same reason a
+// PeopleTarget hears who joins and leaves: a ghost that left is not played any more.
+// Our own identity's removal is not handled: the room does not hear us then, and the call
+// goes on until someone ends it.
 func (r *callState) roomMember(evt *event.Event, now time.Time) {
-	user := id.UserID(*evt.StateKey)
-	if r.notHuman(user) || evt.Content.AsMember().Membership == event.MembershipJoin {
+	// Raw, not AsMember: the appservice's state store keeps the parsed content and changes it
+	// when a ghost joins or leaves.
+	user, joined := id.UserID(*evt.StateKey), evt.Content.Raw["membership"] == string(event.MembershipJoin)
+	if people, ok := r.call.(PeopleTarget); ok {
+		people.RoomMember(user, joined)
+	}
+	if joined || r.notHuman(user) {
 		return
 	}
 	for key, m := range r.members {
@@ -806,7 +814,7 @@ func (r *callState) notice(ctx context.Context, kind, text string) {
 	ctx, cancel := context.WithTimeout(ctx, noticeTimeout)
 	defer cancel()
 	if err := r.room.Notice(ctx, text); err != nil {
-		r.log.Warn().Err(err).Str("notice", kind).Msg("posting the notice failed")
+		r.log.Warn().Err(logid.MaskError(err)).Str("notice", kind).Msg("posting the notice failed")
 	}
 }
 

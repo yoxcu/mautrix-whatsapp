@@ -966,6 +966,27 @@ func TestLegacyInviteRejected(t *testing.T) {
 	}
 }
 
+// The requests the hub makes as the ghost get no answer: the lines name the ghost without its
+// number.
+func TestGhostErrorsMasked(t *testing.T) {
+	e := newEnv(t, Config{})
+	e.h.d.NewClient = func(u id.UserID) *mautrix.Client {
+		cli := e.client(u)
+		cli.HomeserverURL.Host, cli.Log = "127.0.0.1:1", zerolog.Nop() // mautrix's own lines are not ours
+		return cli
+	}
+	e.h.OnEvent(t.Context(), &event.Event{Type: event.CallInvite, Sender: owner, RoomID: roomA, ID: "$inv",
+		Content: event.Content{Raw: map[string]any{"call_id": "legacy1", "version": "1"}}})
+	e.h.sendDeclines(t.Context(), roomA, "$ring", []id.UserID{ghostA})
+	masked := "whatsapp_pn-" + logid.Hash("4917300000001")
+	for _, msg := range []string{"rejecting a legacy call invite failed", "declining the ring notification failed"} {
+		waitFor(t, msg, func() bool { return e.logs.line(msg) != nil })
+		if err, _ := e.logs.line(msg)["error"].(string); !strings.Contains(err, masked) || strings.Contains(err, "4917300000001") {
+			t.Errorf("%s: the error %q, want the ghost masked", msg, err)
+		}
+	}
+}
+
 // TestDeclineRoutedToCall: a decline of the ghost's ring reaches the inbound call.
 func TestDeclineRoutedToCall(t *testing.T) {
 	e := newEnv(t, Config{})

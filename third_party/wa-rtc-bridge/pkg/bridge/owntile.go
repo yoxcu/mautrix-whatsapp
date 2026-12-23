@@ -64,7 +64,7 @@ func (o *ownTile) hide() {
 	ctx, cancel := context.WithTimeout(context.Background(), leaveTimeout)
 	defer cancel()
 	if err := o.current().Leave(ctx); err != nil {
-		o.log.Warn().Str(zerolog.ErrorFieldName, logid.Mask(err.Error())).Float64("delayed_leave_s", rtc.DelayedLeave.Seconds()).
+		o.log.Warn().Err(logid.MaskError(err)).Float64("delayed_leave_s", rtc.DelayedLeave.Seconds()).
 			Msg("hiding our own tile failed; the delayed leave removes it within delayed_leave_s")
 	} else {
 		o.log.Info().Msg("our own tile is hidden: everyone has a tile")

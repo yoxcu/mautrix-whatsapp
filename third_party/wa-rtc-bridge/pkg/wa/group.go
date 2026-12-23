@@ -83,23 +83,9 @@ func (s *Session) DialGroup(ctx context.Context, group types.JID, targets []type
 	return leg, nil
 }
 
-// maskedError is an error of meowcaller's or whatsmeow's as the bridge passes it on to
-// its logs and the room's failure notice (m8-plan D56): Error is MaskText of the text,
-// Unwrap the original, so errors.Is sees through it.
-type maskedError struct{ err error }
-
-func (e maskedError) Error() string { return MaskText(e.err.Error()) }
-func (e maskedError) Unwrap() error { return e.err }
-
 // MaskError is err as the bridge passes an error of meowcaller's or whatsmeow's on to a
-// log line or a notice (m8-plan D56): its text masked by MaskText, errors.Is and As
-// through it; nil stays nil.
-func MaskError(err error) error {
-	if err == nil {
-		return nil
-	}
-	return maskedError{err}
-}
+// log line or a notice (m8-plan D56): logid.MaskError, but by MaskText.
+func MaskError(err error) error { return logid.MaskErrorBy(err, MaskText) }
 
 // keptNames are the names in a text that LogJID writes and MaskText keeps: a pseudonym
 // (pn-<logid.Hash>, also a masked group's parts), a LID with its device, a call's own

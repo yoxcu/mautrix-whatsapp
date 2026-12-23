@@ -47,6 +47,27 @@ func Mask(s string) string {
 	return b.String()
 }
 
+// MaskError is err for a log line or a notice: its text through Mask, and errors.Is and As
+// see through it; nil stays nil. For every Matrix request made as a ghost: the error of one
+// without an answer holds its URL, and that the user ID, maybe with a number.
+func MaskError(err error) error { return MaskErrorBy(err, Mask) }
+
+// MaskErrorBy is MaskError with a mask of its own (wa.MaskText).
+func MaskErrorBy(err error, mask func(string) string) error {
+	if err == nil {
+		return nil
+	}
+	return &maskedError{err, mask}
+}
+
+type maskedError struct {
+	err  error
+	mask func(string) string
+}
+
+func (e *maskedError) Error() string { return e.mask(e.err.Error()) }
+func (e *maskedError) Unwrap() error { return e.err }
+
 // shortLen is how much of a UUID ShortID keeps: 8 hex digits, 32 bits, unique enough
 // among the handful of accounts and devices a call log names.
 const shortLen = 8

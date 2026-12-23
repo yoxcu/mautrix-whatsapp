@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -372,6 +373,48 @@ func TestNoticeFailureLogsKind(t *testing.T) {
 	}
 	if strings.Contains(logs.String(), "Alice") || strings.Contains(logs.String(), "+491") {
 		t.Errorf("the log names the peer:\n%s", logs)
+	}
+}
+
+// Each Matrix request of a call may be a ghost's, and the error of one without an answer names
+// the ghost: no line, notice or outcome shows its number.
+func TestMatrixErrorsMasked(t *testing.T) {
+	const number = "4917300000001"
+	refused := errors.New("Put \"https://hs/x?user_id=%40whatsapp_" + number + "%3Ahs\": connection refused")
+	for _, c := range []struct {
+		line string // which has the error
+		set  func(r *run)
+	}{
+		{"posting the notice failed", func(r *run) { r.room.noticeErr = refused }},
+		{"ringing the room failed; waiting for a joiner until the ring timeout", func(r *run) { r.call.ringErr = refused }},
+		{"reading who is in the call failed; waiting for joins", func(r *run) { r.call.presentErr = refused }},
+		{"", func(r *run) { r.room.joinErr = refused }},
+		{"", func(r *run) { r.call.connectErr = refused }},
+	} {
+		for _, inbound := range []bool{true, false} {
+			o, logs := logged()
+			o.RingTimeout = 50 * time.Millisecond
+			r := newRun()
+			c.set(r)
+			if inbound {
+				r.start(o)
+			} else {
+				r.dialOut(o, nil, nil)
+			}
+			out := r.wait(t)
+			var shown string
+			if c.line != "" {
+				shown, _ = logs.line(c.line)["error"].(string)
+			} else if shown = out.Reason; out.Result != Failed || !errors.Is(out.Err, refused) {
+				t.Errorf("a failed join: %+v", out)
+			}
+			if !strings.Contains(shown, "whatsapp_pn-") {
+				t.Errorf("%q: the error %q, want the masked one", c.line, shown)
+			}
+			if all := fmt.Sprint(logs, r.room.posted(), out); strings.Contains(all, number) {
+				t.Errorf("%q: the number in %s", c.line, all)
+			}
+		}
 	}
 }
 

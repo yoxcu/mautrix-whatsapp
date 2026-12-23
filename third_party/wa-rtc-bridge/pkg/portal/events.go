@@ -236,7 +236,7 @@ func (h *Hub) onLegacyInvite(ctx context.Context, evt *event.Event) {
 			err = rtc.RejectLegacyInvite(ctx, cli, evt)
 		}
 		if err != nil {
-			log.Warn().Err(err).Msg("rejecting a legacy call invite failed")
+			log.Warn().Err(logid.MaskError(err)).Msg("rejecting a legacy call invite failed")
 			return
 		}
 		log.Info().Msg("legacy call invite (m.call.invite) in a portal: rejected; calls use Element Call")
@@ -322,7 +322,7 @@ func (h *Hub) sendDeclines(ctx context.Context, room id.RoomID, notification id.
 		err := rtc.Decline(dctx, h.d.NewClient(user), room, notification)
 		cancel()
 		if err != nil {
-			log.Warn().Err(err).Msg("declining the ring notification failed")
+			log.Warn().Err(logid.MaskError(err)).Msg("declining the ring notification failed")
 			continue
 		}
 		log.Info().Msg("declined the ring notification")
