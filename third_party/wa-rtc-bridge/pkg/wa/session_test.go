@@ -374,8 +374,11 @@ func TestIncomingOffer(t *testing.T) {
 				at       time.Time
 			}
 			var calls []got
-			f.sess.OnIncomingCall(func(call *meowcaller.Call, offeredAt time.Time) {
-				calls = append(calls, got{call.ID(), call.Peer().String(), call.IsVideo(), offeredAt})
+			f.sess.OnIncomingCall(func(o Offer) {
+				if o.Chat() != o.Call.Peer() {
+					t.Errorf("a 1:1 call rings in %v", o.Chat())
+				}
+				calls = append(calls, got{o.Call.ID(), o.Call.Peer().String(), o.Call.IsVideo(), o.At})
 			})
 			at := time.Now().Add(-c.age).Truncate(time.Second)
 			var extra []waBinary.Node
@@ -401,33 +404,52 @@ func TestIncomingOffer(t *testing.T) {
 	}
 }
 
-// Group offers are dropped, as are stale ones; an offer whose timestamp the pre-handler
-// never saw counts as fresh. (meowcaller surfaces a group offer only after a group
-// preaccept went out, which an unconnected client cannot send.)
+// A stale offer is refused, and a group call that has no group's room to ring in: one
+// without a group ID, a voice chat, one our own account started. None of that refuses a 1:1
+// call, nor makes it a group's. An offer the pre-handler never saw counts as fresh.
 func TestAdmit(t *testing.T) {
 	f := newFixture(t, nil)
 	now := time.Now()
-	f.sess.offers["fresh"], f.sess.offers["stale"], f.sess.offers["group"] = now, now.Add(-time.Minute), now
+	all := offered{at: now, group: newGroup, lightweight: true, own: true}
+	f.sess.offers = map[string]offered{"fresh": {at: now}, "stale": {at: now.Add(-time.Minute)}, "1:1 with all": all,
+		"group": {at: now, group: newGroup}, "stale group": {at: now.Add(-time.Minute), group: newGroup}, "nameless": {at: now},
+		"voice chat": {at: now, group: newGroup, lightweight: true}, "own": {at: now, group: newGroup, own: true}}
 	for _, c := range []struct {
 		id    string
 		group bool
 		want  bool
 		msg   string
+		why   string
 	}{
-		{"fresh", false, true, ""},
-		{"stale", false, false, "ignoring stale call offer (replayed after being offline)"},
-		{"group", true, false, "ignoring group call offer"},
-		{"unknown", false, true, "offer timestamp unknown; treating call as fresh"},
+		{"fresh", false, true, "", ""},
+		{"stale", false, false, "ignoring stale call offer (replayed after being offline)", ""},
+		{"1:1 with all", false, true, "", ""},
+		{"unknown", false, true, "offer timestamp unknown; treating call as fresh", ""},
+		{"group", true, true, "", ""},
+		{"stale group", true, false, "ignoring stale call offer (replayed after being offline)", ""},
+		{"nameless", true, false, "ignoring group call offer", "it names no group"},
+		{"unknown group", true, false, "ignoring group call offer", "it names no group"},
+		{"voice chat", true, false, "ignoring group call offer", "a voice chat (lightweight), which rings nobody"},
+		{"own", true, false, "ignoring group call offer", "your own account started it on another device"},
 	} {
-		if _, ok := f.sess.admit(c.id, peerLID.String(), c.group); ok != c.want {
+		f.logs.Reset()
+		o, ok := f.sess.admit(c.id, peerLID.String(), c.group)
+		if ok != c.want {
 			t.Errorf("%s: admitted %v, want %v", c.id, ok, c.want)
 		}
-		if c.msg != "" && len(f.lines(t, c.msg)) != 1 {
-			t.Errorf("%s: no %q line", c.id, c.msg)
+		if want := (c.group && c.want); (o.Group == newGroup) != want || !want && !o.Group.IsEmpty() {
+			t.Errorf("%s: group %v", c.id, o.Group)
 		}
+		if ok && c.msg == "" && !o.At.Equal(now) {
+			t.Errorf("%s: offered at %v", c.id, o.At)
+		}
+		if l := f.lines(t, c.msg); c.msg != "" && (len(l) != 1 || c.why != "" && l[0]["why"] != c.why) {
+			t.Errorf("%s: no %q line with %q:\n%s", c.id, c.msg, c.why, f.logs)
+		}
+		noLeak(t, f.logs.Bytes())
 	}
 	if len(f.sess.offers) != 0 {
-		t.Errorf("timestamps not consumed: %v", f.sess.offers)
+		t.Errorf("offers not consumed: %v", f.sess.offers)
 	}
 }
 
@@ -551,8 +573,8 @@ func (f *fixture) recordSends(t *testing.T) *sends {
 // follows. The ringing leg ends as answered elsewhere and nothing at all is sent for the
 // call, then or after (the call is gone in meowcaller too), also when we answered but
 // our <accept> still waited for the caller's <mute_v2> (AE-SF1). A call nobody bridged
-// is dropped in meowcaller the same way (AE-SF2), a group call's full offer too (m8-plan
-// D52). An accept from the caller, from this
+// is dropped in meowcaller the same way (AE-SF2; a group call nobody bridged is gone at
+// once, TestGroupOfferNotBridged). An accept from the caller, from this
 // device, or after our <accept> went out changes nothing.
 func TestAcceptedElsewhere(t *testing.T) {
 	ownPhoneLID := types.JID{User: ownLID.User, Server: types.HiddenUserServer}
@@ -563,7 +585,7 @@ func TestAcceptedElsewhere(t *testing.T) {
 		name     string
 		from     types.JID
 		unwired  bool // OnIncomingCall's fn does not bridge the call
-		group    bool // a group call's full offer (never bridged, m8-plan D52)
+		group    bool // a group call's full offer
 		answer   bool // we answer before the accept
 		muteV2   bool // then the caller's mute_v2: meowcaller sends our accept
 		ends     bool
@@ -585,9 +607,9 @@ func TestAcceptedElsewhere(t *testing.T) {
 			f := newFixture(t, nil)
 			sent := f.recordSends(t)
 			var leg *Leg
-			f.sess.OnIncomingCall(func(mc *meowcaller.Call, _ time.Time) {
+			f.sess.OnIncomingCall(func(o Offer) {
 				if !c.unwired {
-					leg = f.sess.NewLeg(mc, DefaultRing, zerolog.Nop())
+					leg = f.sess.NewLeg(o.Call, DefaultRing, zerolog.Nop())
 				}
 			})
 			var extra []waBinary.Node

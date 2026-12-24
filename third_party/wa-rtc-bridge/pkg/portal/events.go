@@ -151,7 +151,7 @@ func (h *Hub) onCallMember(ctx context.Context, evt *event.Event) {
 // Without group calls nothing, as before M8.
 func (h *Hub) groupMember(ctx context.Context, room Room, log zerolog.Logger) {
 	h.mu.Lock()
-	late := time.Now().Before(h.late[room.ID])
+	late := h.late[room.ID].open(time.Now())
 	h.mu.Unlock()
 	var n notice
 	switch {
@@ -184,9 +184,10 @@ func noticeGroupHint(prefix string) notice {
 }
 
 // noticeGroupCallEnded is noticeCallEnded in a group portal: your late answer put you in
-// the room's Element call, where the call button does not call (D49).
+// the room's Element call, where the call button does not call (D49). It does not say that
+// the call ended: one that others started may go on without you (D76).
 func noticeGroupCallEnded(prefix string) notice {
-	return notice{noticeCallEnded.kind, "The WhatsApp call has already ended. " + groupCallHow(prefix)}
+	return notice{noticeCallEnded.kind, "This WhatsApp call no longer rings here. " + groupCallHow(prefix)}
 }
 
 // onNotification fills in a pending decline: the ring notification from the room's

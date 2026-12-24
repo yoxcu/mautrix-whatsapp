@@ -395,7 +395,7 @@ func TestDialPeople(t *testing.T) {
 	for n := range 3 { // members; 0: a DM call
 		f := newFixture(t, nil)
 		d := placingDialer{}
-		f.sess.OnIncomingCall(func(mc *meowcaller.Call, _ time.Time) { d.call = mc }) // a real one to place
+		f.sess.OnIncomingCall(func(o Offer) { d.call = o.Call }) // a real one to place
 		f.receive(f.offer(t, "C1", time.Now(), nil))
 		f.sess.dial = d
 		var l *Leg

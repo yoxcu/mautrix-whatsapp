@@ -18,40 +18,69 @@ import (
 )
 
 // offer is an incoming WhatsApp call as the hub sees it (wa.Session.OnIncomingCall
-// hands out a *meowcaller.Call; the adapter wraps it).
+// hands out a wa.Offer; the adapter wraps it).
 type offer struct {
 	callID string
-	peer   types.JID
-	video  bool // a WhatsApp video call (m6-plan D12: rings as one unless the owner's setting limits it, D21)
+	chat   types.JID // where it rings: the caller, or the group of a group call (wa.Offer.Chat, D76)
+	video  bool      // a WhatsApp video call (m6-plan D12: rings as one unless the owner's setting limits it, D21)
 	at     time.Time
 	// newLeg wires the call; it runs once, before anything answers.
-	newLeg func(log zerolog.Logger) bridge.InboundLeg
+	newLeg func(log zerolog.Logger) inboundLeg
+}
+
+// inboundLeg is an incoming call's leg (*wa.Leg).
+type inboundLeg interface {
+	bridge.InboundLeg
+	// EndLocally drops the call here without a word to WhatsApp, unless it is answered.
+	EndLocally(reason string) bool
+}
+
+// callKey names a call in a login: two logins in one WhatsApp group get offers of the same
+// call ID.
+type callKey struct {
+	login  LoginKey
+	callID string
+}
+
+// bridgedCall is what is kept of an incoming call that was bridged (Hub.bridged).
+type bridgedCall struct {
+	at     time.Time // when it was admitted
+	live   bool      // it still runs here; guarded by Hub.mu, as at
+	notice string    // the last notice about it (portalRoom.Notice), by the call's goroutine while live
 }
 
 // offer decides an incoming call synchronously, inside meowcaller's handler and so
 // before mautrix-whatsapp's handler posts its notice for the same event: a bridged call
-// is recorded for Bridged before this returns. Not bridged: no DM portal, the owner's
-// call setting off (or unreadable), a refusing gate (busy, the startup sweep), a detached
-// login.
+// is recorded for Bridged before this returns. Not bridged: no portal, a group call that
+// groupOfferRefusal refuses, the owner's call setting off (or unreadable), a refusing gate
+// (busy, the startup sweep), a detached login. WhatsApp may offer a call again after we
+// stopped ringing: if that offer is not bridged, the call is forgotten, so it gets the
+// notice.
 func (h *Hub) offer(l *login, o offer) {
 	log := h.log.With().Str("direction", "inbound").Str("call_id", o.callID).
-		Str("peer_jid", l.sess.LogJID(l.ctx, o.peer)).Logger()
+		Str("peer_jid", l.sess.LogJID(l.ctx, o.chat)).Logger()
+	key := callKey{l.login, o.callID}
+	before := h.forgetBridged(key)
 	if l.ctx.Err() != nil { // saves the lookup; the check under h.mu below decides
 		log.Info().Msg("offer on a detached login: not bridged")
 		return
 	}
 	ctx, cancel := context.WithTimeout(l.ctx, requestTimeout)
-	room, err := h.d.Resolver.Inbound(ctx, l.login, o.peer)
+	room, err := h.d.Resolver.Inbound(ctx, l.login, o.chat)
 	cancel()
 	switch {
-	case err != nil && !errors.Is(err, ErrNoPortal):
-		log.Warn().Err(err).Msg("looking up the portal failed: not bridged")
+	case errors.Is(err, ErrNoPortal), errors.Is(err, ErrSharedPortal), errors.Is(err, ErrNoLogin):
+		log.Info().Str("why", err.Error()).Msg(notBridged)
 		return
-	case room == nil:
-		log.Info().Msg("no DM portal for the caller: not bridged")
+	case err != nil:
+		log.Warn().Err(err).Msg("looking up the portal failed: not bridged")
 		return
 	}
 	log = log.With().Stringer("room_id", room.ID).Logger()
+	if why := h.groupOfferRefusal(*room, o.video); why != "" {
+		log.Info().Str("why", why).Msg(notBridged)
+		return
+	}
 	// l.ctx, not the lookup's ctx: that one is cancelled (setting bounds its own read).
 	s, err := h.setting(l.ctx, room.Owner)
 	if err != nil {
@@ -77,29 +106,55 @@ func (h *Hub) offer(l *login, o offer) {
 	}
 	if why != "" {
 		h.mu.Unlock()
-		log.Info().Str("why", why).Msg("not bridged; it keeps ringing on the phones")
+		log.Info().Str("why", why).Msg(notBridged)
 		return
 	}
-	c := &activeCall{events: make(chan *event.Event, eventBuffer)}
+	c := &activeCall{events: make(chan *event.Event, eventBuffer), offer: h.markBridged(key, before)}
 	h.room(room.ID).call = c
-	h.markBridged(o.callID)
 	l.wg.Add(1)
 	h.mu.Unlock()
 	log.Info().Time("offered_at", o.at).Bool("video", o.video).Stringer("setting", s).
 		Msg("incoming call: bridging it into the portal")
 	leg := o.newLeg(log)
-	go h.runInbound(l, *room, o.peer, c, leg, s.limit(bridge.IncomingVideo(o.video)), log)
+	go h.runInbound(l, *room, c, leg, room.videoLimit(s.limit(bridge.IncomingVideo(o.video))), log)
 }
 
-// runInbound runs an admitted incoming call as the ghost.
-func (h *Hub) runInbound(l *login, room Room, peer types.JID, c *activeCall, leg bridge.InboundLeg, video bridge.VideoMode,
-	log zerolog.Logger) {
+// notBridged is the log line of an offer that the hub leaves to the phones.
+const notBridged = "not bridged; it keeps ringing on the phones"
+
+// groupOfferRefusal is why a group call that someone else started does not ring in room
+// (D76), "" if nothing here speaks against it, or room is a DM portal. A call offered as a
+// group call has two or more other members, so it needs D65's multi as well.
+func (h *Hub) groupOfferRefusal(room Room, video bool) string {
+	switch {
+	case !room.group():
+		return ""
+	case !h.cfg.groupCalls(room.Owner):
+		return "group calls are not switched on for this account"
+	case !h.cfg.GroupCalls.Multi:
+		return "calls to groups with more than one other member are not switched on"
+	case video:
+		return "a group video call"
+	}
+	return ""
+}
+
+// runInbound runs an admitted incoming call as the room's identity. In a group portal only
+// a join after the ring is the answer (portalRoom.mayRing, RingFirst), and a call we stop
+// ringing for is dropped: WhatsApp may offer it again, and that is a new ring. A contact's
+// call stays known until WhatsApp ends it (D7).
+func (h *Hub) runInbound(l *login, room Room, c *activeCall, leg inboundLeg, video bridge.VideoMode, log zerolog.Logger) {
 	defer l.wg.Done()
-	pr := &portalRoom{h: h, l: l, room: room, log: log}
+	pr := &portalRoom{h: h, l: l, room: room, log: log, offer: c.offer}
 	var out bridge.Outcome
 	defer func() { h.callOver(l, room, c, nil, h.belongsUntil(out)) }()
 	defer pr.unmarkCall()
-	out = bridge.RunInbound(l.ctx, leg, pr, c.events, h.callOptions(l.sess.Label(l.ctx, peer), video, log))
+	o := h.callOptions(room.label(l.ctx, l.sess), video, log)
+	o.RingFirst = room.group()
+	out = bridge.RunInbound(l.ctx, leg, pr, c.events, o)
+	if room.group() && out.Answered.IsZero() {
+		leg.EndLocally("no longer offered here")
+	}
 }
 
 // callOptions are the core's options of a call in either direction.
@@ -114,18 +169,18 @@ func (h *Hub) callOptions(peer string, video bridge.VideoMode, log zerolog.Logge
 // call's, or `!wa call`'s, m7-plan D42) went out and nobody joined: your client may still
 // send its answer, for LateAnswerWindow after the call ended or the ring expired,
 // whichever came first. Zero otherwise, also for a call that never rang.
-func (h *Hub) belongsUntil(out bridge.Outcome) time.Time {
+func (h *Hub) belongsUntil(out bridge.Outcome) lateJoin {
 	now := time.Now()
 	if !out.Lost.IsZero() {
-		return now.Add(h.t.lateRejoin)
+		return lateJoin{until: now.Add(h.t.lateRejoin), rejoin: true}
 	}
 	if out.Rang.IsZero() || !out.FirstJoin.IsZero() {
-		return time.Time{}
+		return lateJoin{}
 	}
 	if expired := out.Rang.Add(h.t.ring); expired.Before(now) {
 		now = expired
 	}
-	return now.Add(h.t.lateAnswer)
+	return lateJoin{until: now.Add(h.t.lateAnswer)}
 }
 
 // outboundRefusal is why an outgoing call in room on l (nil: the login is not attached),
@@ -149,7 +204,7 @@ func (h *Hub) outboundRefusal(room id.RoomID, l *login, s callSetting, settingEr
 // WhatsApp for the roster (m8-plan D51), and outboundRefusal again at the admission.
 func (h *Hub) callRefusal(room id.RoomID, l *login, s callSetting, settingErr error) notice {
 	switch {
-	case time.Now().Before(h.late[room]):
+	case h.late[room].open(time.Now()):
 		return noticeCallEnded
 	case settingErr != nil:
 		return noticeSettingUnreadable
@@ -261,20 +316,23 @@ func (h *Hub) runOutbound(l *login, room Room, c *activeCall, p *pending, target
 // callOver frees the gate and the room after a call; p, an outgoing call's pending
 // decline, ends unless a decline still waits for its notification. Until late
 // (belongsUntil) a trigger or `!wa call` is refused as belonging to this call.
-func (h *Hub) callOver(l *login, room Room, c *activeCall, p *pending, late time.Time) {
+func (h *Hub) callOver(l *login, room Room, c *activeCall, p *pending, late lateJoin) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	l.gate.Release()
 	if rs := h.rooms[room.ID]; rs != nil && rs.call == c {
 		rs.call = nil
 	}
+	if c.offer != nil {
+		c.offer.live = false
+	}
 	now := time.Now()
-	for r, until := range h.late {
-		if !now.Before(until) {
+	for r, l := range h.late {
+		if !l.open(now) {
 			delete(h.late, r)
 		}
 	}
-	if now.Before(late) {
+	if late.open(now) {
 		h.late[room.ID] = late
 	}
 	if p != nil && len(p.decliners) == 0 {
@@ -310,6 +368,8 @@ type portalRoom struct {
 	l    *login
 	room Room
 	log  zerolog.Logger
+	// offer is the incoming call this is for; nil for a call from Matrix.
+	offer *bridgedCall
 	// unmark drops the identity's sweep marker; set once JoinCall succeeded, run by
 	// unmarkCall after the core hung the call up. Only the call's goroutine touches it.
 	unmark func()
@@ -322,13 +382,24 @@ var _ bridge.MatrixRoom = (*portalRoom)(nil)
 
 // Notice posts the core's end notice (the portal's calls have no start notice). In a group
 // portal it says to leave the Element call, which Element Call never does by itself there
-// and which would make the next `!wa call` refuse (m8-plan D55, D50).
+// and which would make the next `!wa call` refuse (m8-plan D55, D50); not if we never
+// joined that call, so nobody was rung there. An incoming call that WhatsApp offers again
+// does not repeat its last notice.
 func (r *portalRoom) Notice(ctx context.Context, text string) error {
-	if r.room.group() {
+	if r.room.group() && r.unmark != nil {
 		text += ". " + groupLeaveHint
 	}
+	if r.offer != nil && r.offer.notice == text {
+		return nil
+	}
 	user, _ := r.room.identity(r.h.d.Bot)
-	return bridge.SendNotice(ctx, r.h.d.NewClient(user), r.room.ID, text)
+	if err := bridge.SendNotice(ctx, r.h.d.NewClient(user), r.room.ID, text); err != nil {
+		return err
+	}
+	if r.offer != nil {
+		r.offer.notice = text
+	}
+	return nil
 }
 
 // groupLeaveHint ends a group call's end notice: groupCallHow's leave step alone (the
@@ -338,8 +409,14 @@ const groupLeaveHint = "If you are still in the Element call, leave it."
 // JoinCall makes the portal callable first (a portal created before the fork lacks
 // the power levels; a group portal has none before its first call, m8-plan D57), then
 // joins as the identity's call device for the room's callers, so a failure of either
-// ends the call as failed with the identity's notice.
+// ends the call as failed with the identity's notice. For an incoming group call that may
+// not ring now (mayRing) it does neither, so the bot does not show up in your call.
 func (r *portalRoom) JoinCall(ctx context.Context, video bridge.VideoMode) (bridge.MatrixCall, error) {
+	if r.offer != nil && r.room.group() {
+		if err := r.mayRing(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if err := r.h.ensurePowerLevels(ctx, r.room.ID, r.room.levels(), r.log); err != nil {
 		return nil, fmt.Errorf("allowing calls in the portal: %w", err)
 	}
@@ -352,6 +429,34 @@ func (r *portalRoom) JoinCall(ctx context.Context, video bridge.VideoMode) (brid
 	r.unmark = unmark
 	return call, err
 }
+
+// mayRing is nil, or the bridge.NotRung of an incoming group call: a join that is no answer
+// to its ring would open your microphone to the group (D76). You are in the room's Element
+// call already, or that cannot be read; or your connection was lost in the last call here,
+// and your client may rejoin by itself (D75). The core looks again right before the ring
+// (bridge.CallOptions.RingFirst).
+func (r *portalRoom) mayRing(ctx context.Context) error {
+	r.h.mu.Lock()
+	late := r.h.late[r.room.ID]
+	r.h.mu.Unlock()
+	if late.rejoin && late.open(time.Now()) {
+		return notRungLost
+	}
+	switch in, _, err := r.h.callerInCall(ctx, r.room, r.log); {
+	case err != nil:
+		return notRungUnreadable
+	case in:
+		return bridge.AlreadyInCall
+	}
+	return nil
+}
+
+// mayRing's other reasons.
+const (
+	notRungLost bridge.NotRung = "your connection was lost in the last call here, and Element may still rejoin it " +
+		"by itself"
+	notRungUnreadable bridge.NotRung = "this room's Element call could not be read"
+)
 
 // joinPerson is a group call's bridge.PersonJoin (m8b-plan D66): person, a WhatsApp JID,
 // joins as their ghost in the room, for nobody, voice only. Only one of the call's people

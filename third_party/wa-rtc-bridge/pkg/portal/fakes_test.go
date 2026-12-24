@@ -306,12 +306,13 @@ func (f *fakeHS) groupPortal(room id.RoomID, announce bool) {
 
 // fakeResolver knows the portals of loginA.
 type fakeResolver struct {
-	mu       sync.Mutex
-	rooms    map[id.RoomID]Room
-	err      error
-	groupErr error                   // Outbound's error for a group portal, if set (ErrSharedPortal, ErrNoLogin)
-	inbound  func()                  // runs at the start of Inbound, if set
-	members  map[types.JID]id.UserID // Member's: who has a ghost in every group portal
+	mu         sync.Mutex
+	rooms      map[id.RoomID]Room
+	err        error
+	groupErr   error                   // Outbound's error for a group portal, if set (ErrSharedPortal, ErrNoLogin)
+	inbound    func()                  // runs at the start of Inbound, if set
+	inboundErr error                   // Inbound's error, if set
+	members    map[types.JID]id.UserID // Member's: who has a ghost in every group portal
 }
 
 func (r *fakeResolver) Inbound(_ context.Context, login LoginKey, peer types.JID) (*Room, error) {
@@ -320,8 +321,11 @@ func (r *fakeResolver) Inbound(_ context.Context, login LoginKey, peer types.JID
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.err != nil {
+	switch {
+	case r.err != nil:
 		return nil, r.err
+	case r.inboundErr != nil:
+		return nil, r.inboundErr
 	}
 	for _, room := range r.rooms {
 		if room.Peer == peer && login == loginA {
@@ -509,7 +513,7 @@ type fakeLeg struct {
 	targets               []types.JID // DialGroup's targets
 
 	mu       sync.Mutex
-	log      []string // "answer", "reject", "hangup <reason>"
+	log      []string // "answer", "reject", "drop", "hangup <reason>"
 	hungUpAt time.Time
 	reason   string
 }
@@ -575,6 +579,14 @@ func (l *fakeLeg) Hangup(reason string) {
 	l.end(reason)
 }
 func (l *fakeLeg) Answer() error { l.record("answer"); return nil }
+func (l *fakeLeg) EndLocally(reason string) bool {
+	if l.EndReason() != "" { // as wa.Leg: over already
+		return false
+	}
+	l.record("drop")
+	l.end(reason)
+	return true
+}
 func (l *fakeLeg) Reject() error { l.record("reject"); l.end("rejected"); return nil }
 
 // fakeCall is the ghost's MatrixCall without LiveKit: its membership, ring and reads go
@@ -585,8 +597,8 @@ type fakeCall struct {
 	room   id.RoomID
 	key    string
 	out    media.Source
-	hangup func()       // runs at the start of Hangup, if set (may block)
-	lost   *atomic.Bool // env.lost
+	hangup func() // runs at the start of Hangup, if set (may block)
+	env    *env   // its lost, silent and changed
 
 	done     chan struct{}
 	once     sync.Once
@@ -608,8 +620,9 @@ func (c *fakeCall) ConnectMedia(context.Context, media.VideoCodec) error {
 }
 func (c *fakeCall) Bound() <-chan struct{}    { return nil }
 func (c *fakeCall) Heard() <-chan struct{}    { return nil }
-func (c *fakeCall) HungUp(string) bool        { return !c.lost.Load() }
-func (c *fakeCall) Hangups() <-chan struct{}  { return nil }
+func (c *fakeCall) HungUp(string) bool        { return !c.env.lost.Load() }
+func (c *fakeCall) Lost(string) bool          { return c.env.silent.Load() }
+func (c *fakeCall) Changes() <-chan struct{}  { return c.env.changed }
 func (c *fakeCall) Stats() bridge.MatrixStats { return bridge.MatrixStats{} }
 func (c *fakeCall) Ring(ctx context.Context, lifetime time.Duration) (id.EventID, error) {
 	ring, err := rtc.Ring(ctx, c.cli, c.room, "$ghostmember", []id.UserID{owner}, lifetime, rtc.IntentAudio)
@@ -664,6 +677,9 @@ type env struct {
 	hangup     func() // becomes every ghost call's hangup hook
 	// lost: whoever leaves a call lost the connection; false: they hang up.
 	lost atomic.Bool
+	// silent: whoever is in a call was sending and sends no more; changed tells the call.
+	silent  atomic.Bool
+	changed chan struct{}
 }
 
 type syncBuffer struct {
@@ -706,7 +722,7 @@ func (s *syncBuffer) line(msg string) map[string]any {
 // newEnv makes a hub with cfg (Enabled is set) on the fakes; set e.h.t before attach.
 func newEnv(t *testing.T, cfg Config) *env {
 	cfg.Enabled = true
-	e := &env{t: t, hs: newFakeHS(t), kv: &fakeKV{m: map[string]string{}}, sess: newFakeSession(),
+	e := &env{t: t, hs: newFakeHS(t), kv: &fakeKV{m: map[string]string{}}, sess: newFakeSession(), changed: make(chan struct{}, 1),
 		logs: &syncBuffer{}, calls: make(chan *fakeCall, 8), botModes: make(chan bridge.VideoMode, 8),
 		res: &fakeResolver{rooms: map[id.RoomID]Room{
 			roomA: {ID: roomA, Ghost: ghostA, Owner: owner, Peer: peerA},
@@ -796,7 +812,7 @@ func (e *env) ghostJoin(ctx context.Context, cli *mautrix.Client, room id.RoomID
 		rtc.MemberContent(cli.UserID, cli.DeviceID, "https://lk.hs", room, rtc.IntentAudio)); err != nil {
 		return nil, err
 	}
-	c := &fakeCall{joinOptions: o, cli: cli, room: room, key: key, out: media.NewMixer(), hangup: e.hangup, lost: &e.lost,
+	c := &fakeCall{joinOptions: o, cli: cli, room: room, key: key, out: media.NewMixer(), hangup: e.hangup, env: e,
 		done: make(chan struct{})}
 	e.calls <- c
 	return c, nil
@@ -866,11 +882,11 @@ func (e *env) ghostState(room id.RoomID, ghost id.UserID) map[string]any {
 	return e.hs.content(room, rtc.CallMemberType, rtc.StateKey(ghost, GhostDevice, "10"))
 }
 
-// incoming offers an incoming call from peer on l and returns its leg.
+// incoming offers an incoming call from peer (or in it, a group) on l and returns its leg.
 func (e *env) incoming(l *login, callID string, peer types.JID, video bool) *fakeLeg {
 	leg := newFakeLeg()
-	e.h.offer(l, offer{callID: callID, peer: peer, video: video, at: time.Now(),
-		newLeg: func(zerolog.Logger) bridge.InboundLeg { return leg }})
+	e.h.offer(l, offer{callID: callID, chat: peer, video: video, at: time.Now(),
+		newLeg: func(zerolog.Logger) inboundLeg { return leg }})
 	return leg
 }
 

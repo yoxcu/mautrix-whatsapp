@@ -92,3 +92,44 @@ func TestHoldRejoinTooLate(t *testing.T) {
 		})
 	}
 }
+
+// The contact hangs up while your media is lost, before your membership ended. Whatever comes
+// of your client later, the leave or a rejoin, does not call them.
+func TestLostMediaFarEnds(t *testing.T) {
+	e := newEnv(t, Config{HoldPauseMedia: true})
+	e.h.t.lateRejoin = 400 * time.Millisecond
+	e.attach()
+	leg := e.incoming(e.l, "CALL1", peerA, false)
+	e.ghostJoined(t)
+	waitFor(t, "the ring", func() bool { return len(e.hs.sent(roomA, rtc.NotificationType)) == 1 })
+	e.ownerJoins(roomA)
+	waitFor(t, "the answer", func() bool { return slices.Contains(leg.calls(), "answer") })
+	e.silent.Store(true)
+	e.changed <- struct{}{}
+	waitFor(t, "the pause", func() bool { return slices.Contains(leg.calls(), "pause") })
+	leg.end("hangup by peer")
+	e.waitCallOver(roomA)
+	over := time.Now()
+	e.silent.Store(false)
+
+	e.ownerJoins(roomA) // back before the leave: the same membership
+	e.noDial(t)
+	if got := e.hs.notices(roomA, bot); len(got) != 0 {
+		t.Errorf("notices for a membership that went on: %q", got)
+	}
+	e.ownerLeaves(roomA) // the leave, after the end
+	e.ownerJoins(roomA)
+	waitFor(t, "the notice", func() bool { return len(e.hs.notices(roomA, bot)) == 1 })
+	if got := e.hs.notices(roomA, bot)[0]; got != noticeCallEnded.text {
+		t.Errorf("notice %q", got)
+	}
+	e.noDial(t)
+
+	e.ownerLeaves(roomA)
+	time.Sleep(time.Until(over.Add(450 * time.Millisecond)))
+	e.ownerJoins(roomA) // a new call
+	e.ghostJoined(t)
+	e.dialled(t)
+	e.ownerLeaves(roomA)
+	e.waitCallOver(roomA)
+}

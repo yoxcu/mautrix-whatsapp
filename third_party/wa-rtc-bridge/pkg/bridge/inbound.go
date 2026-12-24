@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -21,6 +22,16 @@ const answerGoneWait = time.Second
 // as CallerGone (Answered if we had answered but our accept had not gone out yet), with
 // its own end notice.
 const AnsweredElsewhere = "answered on another device"
+
+// NotRung is why an incoming call does not ring the room, though it rings on the user's
+// phones: JoinCall's error, or AlreadyInCall. The call ends as Missed, with a notice that
+// says to answer it on the phone and, in NotRung's words, why.
+type NotRung string
+
+func (n NotRung) Error() string { return string(n) }
+
+// AlreadyInCall is CallOptions.RingFirst's.
+const AlreadyInCall NotRung = "you are in this room's Element call"
 
 // InboundLeg is an incoming far-side call (*wa.Leg implements it for WhatsApp).
 type InboundLeg interface {
@@ -50,8 +61,18 @@ func RunInbound(ctx context.Context, leg InboundLeg, room MatrixRoom, events <-c
 		}
 		Connect(leg, in.call)
 		in.snapshot()
-		return !in.callerGone(0) && in.start()
+		return !in.callerGone(0) && (!in.o.RingFirst || in.nobodyYet(events)) && in.start()
 	})
+}
+
+// nobodyYet is RingFirst's check right before the ring: it ends the call as AlreadyInCall if
+// someone is in the Matrix call, by the snapshot or an event that came since.
+func (in *inbound) nobodyYet(events <-chan *event.Event) bool {
+	in.catchUp(events) // a join among them is firstJoin's
+	if in.inCall() > 0 {
+		in.setupFailed(AlreadyInCall)
+	}
+	return in.out.Result == ""
 }
 
 // inbound is RunInbound's direction: it answers WhatsApp for the first joiner.
@@ -81,8 +102,13 @@ func (in *inbound) callerGone(wait time.Duration) bool {
 	return true
 }
 
-// firstJoin answers WhatsApp for the first human in the call.
+// firstJoin answers WhatsApp for the first human in the call; with RingFirst not before our
+// ring went out, nor if it never did.
 func (in *inbound) firstJoin(now time.Time) {
+	if in.o.RingFirst && in.notification == "" {
+		in.setupFailed(AlreadyInCall)
+		return
+	}
 	in.out.FirstJoin = now
 	if err := in.leg.Answer(); err != nil {
 		if !in.callerGone(answerGoneWait) {
@@ -130,11 +156,15 @@ func (in *inbound) leave(string) {
 }
 
 func (in *inbound) endNotice() (kind, text string) {
+	var why NotRung
 	switch {
 	case in.leg.EndReason() == AnsweredElsewhere:
 		return "answered_elsewhere", fmt.Sprintf("%s call from %s answered on another device", in.o.Network.Name, in.o.Peer)
 	case in.answered():
 		return "end_answered", fmt.Sprintf("%s call from %s %s", in.o.Network.Name, in.o.Peer, in.endedAfter())
+	case errors.As(in.out.Err, &why):
+		return "not_rung", fmt.Sprintf("Incoming %s call from %s. Use the %s app to answer: %s", in.o.Network.Name, in.o.Peer,
+			in.o.Network.Name, why)
 	case in.out.Result == Declined:
 		return "declined", "Declined " + in.o.Network.Name + " call from " + in.o.Peer
 	case in.out.Result == Failed:

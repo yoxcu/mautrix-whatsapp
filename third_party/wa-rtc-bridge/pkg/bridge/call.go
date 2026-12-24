@@ -120,8 +120,9 @@ type CallOptions struct {
 	// Hold is how long an answered call waits for a human whose connection was lost
 	// (hold.go); default DefaultHold.
 	Hold time.Duration
-	// NoHoldPause keeps sending media (silence) to the far side during a hold. Without it
-	// the far leg pauses, if it is a Pausable, so that the far side sees a lost connection.
+	// NoHoldPause keeps sending media (silence) to the far side while every human is lost.
+	// Without it the far leg pauses, if it is a Pausable, so that the far side sees a lost
+	// connection.
 	NoHoldPause bool
 	// Video is the call's VideoMode; the zero value bridges the far side's camera into a
 	// voice call (D21's voice gives VideoNone). An outgoing call is dialled as a WhatsApp
@@ -130,6 +131,11 @@ type CallOptions struct {
 	// NoStartNotice skips the start notice (in a portal the ring and the call tile are
 	// the start, m5-plan §1.5).
 	NoStartNotice bool
+	// RingFirst (inbound only): only a join after our ring went out is the answer. Whoever
+	// is in the Matrix call before that ends the incoming call as NotRung: a client that
+	// never left the room's call, or rejoined by itself, must not open its microphone to
+	// the caller (D76).
+	RingFirst bool
 	// NoRing (outbound only) never rings the room: the call was started by a member's
 	// own call.member, so nobody in the call at the join means they already left, which
 	// ends the call as caller gone with nothing dialled.
@@ -190,7 +196,7 @@ const (
 	// Missed: the called side did not answer (inbound: nobody joined within the ring
 	// timeout, WhatsApp left ringing; outbound: no accept within the dial timeout, or
 	// WhatsApp ended the call unanswered).
-	Missed Result = "missed"
+	Missed Result = "missed" // also NotRung
 	// CallerGone: the calling side gave up before the answer (inbound: the WhatsApp
 	// caller hung up, or your own WhatsApp answered it elsewhere, AnsweredElsewhere;
 	// outbound: nobody joined, the ring was declined or the last human left while
@@ -217,10 +223,12 @@ type Outcome struct {
 	// decoded (outbound possibly before the accept); Ended: the end was decided (before
 	// the teardown).
 	Joining, Bound, Rang, FirstJoin, Dialed, Answered, Ready, Ended time.Time
-	// Lost is when the last human's connection was lost, if the call ended before anyone
-	// came back, whatever ended it (hold.go): their client may still rejoin by itself.
+	// Lost is when the last human's connection was seen to be lost, by their media or their
+	// membership, if the call ended before anyone came back, whatever ended it (hold.go):
+	// their client may still rejoin by itself.
 	Lost time.Time
-	// Err is set for Failed, and for an inbound Declined when sending the reject failed.
+	// Err is set for Failed, for an inbound Declined when sending the reject failed, and for
+	// a Missed that did not ring (NotRung).
 	Err error
 	// RingErr is why no ring was sent when one was due (nobody was in the call at
 	// join): ringing failed, or there was nobody else in the room to ring.
@@ -258,7 +266,8 @@ type callState struct {
 	notification id.EventID                // our ring, "" if none was sent
 	members      map[string]rtc.CallMember // others' call.member state: state key → the newest event seen
 	lastLeft     string                    // the state key whose membership ended last
-	holdC        <-chan time.Time          // the end of the hold; nil without one (hold.go)
+	heldAt       time.Time                 // the start of the hold; zero without one (hold.go)
+	holdC        <-chan time.Time          // its end; nil without one
 	waitC        <-chan time.Time          // pre-answer timer: the ring timeout, then outbound the dial timeout
 	maxC         <-chan time.Time          // max duration, once answered
 	lastAudio    time.Time                 // inbound WhatsApp audio, for the watchdog
@@ -403,7 +412,7 @@ func (r *callState) over() {
 	if t.holds > 0 {
 		held := t.held
 		if r.held() {
-			held += o.Ended.Sub(o.Lost)
+			held += o.Ended.Sub(r.heldAt)
 		}
 		e.Int("holds", t.holds).Float64("held_s", held.Seconds())
 	}
@@ -476,9 +485,13 @@ func (r *callState) join() bool {
 
 // setupFailed decides the result of a failed JoinCall or ConnectMedia.
 func (r *callState) setupFailed(err error) {
-	if r.ctx.Err() != nil {
+	var why NotRung
+	switch {
+	case r.ctx.Err() != nil:
 		r.end(Interrupted, "interrupted", nil)
-	} else {
+	case errors.As(err, &why):
+		r.end(Missed, why.Error(), why)
+	default:
 		r.fail(fmt.Errorf("joining the Matrix call: %w", logid.MaskError(err)))
 	}
 }
@@ -550,10 +563,14 @@ func (r *callState) ring() {
 func (r *callState) answer(now time.Time) {
 	r.out.Answered, r.lastAudio = now, now
 	r.waitC, r.maxC = nil, time.After(r.o.MaxDuration)
+	r.presence(now) // lost while it rang?
 }
 
-// bridged tells OnAnswered that the legs are connected. Each direction connects once.
+// bridged runs once, when the call is answered and its legs are connected: the far side's
+// people get their tiles (not while it rings, whoever is in it already), and OnAnswered is
+// told.
 func (r *callState) bridged() {
+	connectPeople(r.far, r.call)
 	if r.o.OnAnswered != nil {
 		r.o.OnAnswered()
 	}
@@ -588,8 +605,9 @@ func (r *callState) loop(events <-chan *event.Event) {
 			r.end(Answered, "max duration reached", nil)
 		case <-r.holdC:
 			r.recheck(events, true)
-		case <-r.call.Hangups():
+		case <-r.call.Changes():
 			r.recheck(events, false)
+			r.presence(time.Now())
 		case <-r.accepted:
 			if r.ending() {
 				r.acceptPending(time.Now()) // the end's case comes next
@@ -615,7 +633,11 @@ func (r *callState) loop(events <-chan *event.Event) {
 			r.event(evt, time.Now())
 		case now := <-tick.C:
 			s := r.stats(now)
-			if r.answered() && !r.held() {
+			switch {
+			case !r.answered():
+			case r.resting():
+				r.lastAudio = now
+			default:
 				r.watchdog(now, s.FarRx)
 			}
 		}
@@ -757,11 +779,12 @@ func (r *callState) membersChanged(now time.Time) {
 	switch n := r.inCall(); {
 	case r.out.FirstJoin.IsZero() && n > 0:
 		r.dir.firstJoin(now)
-	case n > 0 && r.held():
-		r.resume(now)
-	case n == 0 && r.answered():
+	case n > 0:
+		r.release(now)
+		r.presence(now)
+	case r.answered():
 		r.nobodyLeft(now)
-	case n == 0 && !r.out.FirstJoin.IsZero():
+	case !r.out.FirstJoin.IsZero():
 		r.end(CallerGone, reasonEveryoneLeft, nil)
 	}
 }

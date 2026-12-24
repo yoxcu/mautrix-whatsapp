@@ -29,7 +29,7 @@ func TestNilHub(t *testing.T) {
 		t.Fatal("New with calls disabled returned a hub")
 	}
 	var h *Hub
-	if h.EventTypes() != nil || h.Bridged("x") {
+	if h.EventTypes() != nil || h.Bridged(loginA, "x") {
 		t.Error("nil hub reports types or bridged calls")
 	}
 	h.OnEvent(context.Background(), member(roomA, owner, "DEV", true, 0))
@@ -436,7 +436,8 @@ func TestBelongsUntil(t *testing.T) {
 			Lost: now.Add(-30 * time.Second)}, now.Add(LateRejoinWindow)},
 	} {
 		got := h.belongsUntil(tc.out)
-		if tc.want.IsZero() != got.IsZero() || got.Sub(tc.want).Abs() > time.Second {
+		if tc.want.IsZero() != got.until.IsZero() || got.until.Sub(tc.want).Abs() > time.Second ||
+			got.rejoin != !tc.out.Lost.IsZero() {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
 		}
 	}
@@ -638,7 +639,7 @@ func TestInbound(t *testing.T) {
 			e := newEnv(t, Config{})
 			e.attach()
 			leg := e.incoming(e.l, "CALL1", peerA, video)
-			if !e.h.Bridged("CALL1") {
+			if !e.h.Bridged(loginA, "CALL1") {
 				t.Fatal("not recorded as bridged")
 			}
 			if c := e.ghostJoined(t); c.mode != bridge.IncomingVideo(video) {
@@ -686,7 +687,7 @@ func TestInboundUnbridged(t *testing.T) {
 			e.attach()
 			tc.setup(e)
 			e.incoming(e.l, "CALL1", tc.peer, false)
-			if e.h.Bridged("CALL1") {
+			if e.h.Bridged(loginA, "CALL1") {
 				t.Error("bridged")
 			}
 			e.noDial(t)
@@ -815,7 +816,7 @@ func TestSweep(t *testing.T) {
 	<-held
 	// Meanwhile the gate is held: an offer is not bridged, a trigger is refused.
 	e.incoming(l, "CALL1", peerA, false)
-	if e.h.Bridged("CALL1") {
+	if e.h.Bridged(loginA, "CALL1") {
 		t.Error("an offer during the sweep was bridged")
 	}
 	e.ownerJoins(roomB)
@@ -927,14 +928,14 @@ func TestBridgedExpires(t *testing.T) {
 	e.h.t.recordMaxAge = 50 * time.Millisecond
 	e.attach()
 	leg := e.incoming(e.l, "CALL1", peerA, false)
-	if !e.h.Bridged("CALL1") {
+	if !e.h.Bridged(loginA, "CALL1") {
 		t.Fatal("not bridged")
 	}
 	e.ghostJoined(t)
 	leg.end("hung up by the peer")
 	e.waitCallOver(roomA)
 	time.Sleep(60 * time.Millisecond)
-	if e.h.Bridged("CALL1") {
+	if e.h.Bridged(loginA, "CALL1") {
 		t.Error("the record did not expire")
 	}
 	leg = e.incoming(e.l, "CALL2", peerA, false)
@@ -942,7 +943,7 @@ func TestBridgedExpires(t *testing.T) {
 	leg.end("hung up by the peer")
 	e.waitCallOver(roomA)
 	e.h.mu.Lock()
-	_, kept := e.h.bridged["CALL1"]
+	_, kept := e.h.bridged[callKey{loginA, "CALL1"}]
 	e.h.mu.Unlock()
 	if kept {
 		t.Error("the expired record was not dropped")

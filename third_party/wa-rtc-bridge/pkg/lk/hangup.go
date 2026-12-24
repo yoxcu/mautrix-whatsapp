@@ -49,8 +49,8 @@ func (r *Room) HungUp(identity string) bool {
 	return r.hangups.hungUp(identity)
 }
 
-// Hangups gets a value after HungUp may have become true for someone; it holds one.
-func (r *Room) Hangups() <-chan struct{} { return r.hangup }
+// Changes gets a value after HungUp or Lost may have changed for someone; it holds one.
+func (r *Room) Changes() <-chan struct{} { return r.changed }
 
 func (r *Room) participantJoined(rp *lksdk.RemoteParticipant) {
 	if !r.hears(rp.Identity()) {
@@ -59,7 +59,7 @@ func (r *Room) participantJoined(rp *lksdk.RemoteParticipant) {
 	r.mu.Lock()
 	r.hangups.joined(rp.Identity(), rp)
 	r.mu.Unlock()
-	r.wakeHangup() // its end may have been seen first
+	r.wake() // its end may have been seen first
 }
 
 func (r *Room) participantLeft(rp *lksdk.RemoteParticipant) {
@@ -73,13 +73,14 @@ func (r *Room) participantLeft(rp *lksdk.RemoteParticipant) {
 	}
 	r.mu.Lock()
 	r.hangups.hung(rp.Identity(), rp)
+	delete(r.lives, rp.Identity()) // not lost; a newer session is noticed again
 	r.mu.Unlock()
-	r.wakeHangup()
+	r.wake()
 }
 
-func (r *Room) wakeHangup() {
+func (r *Room) wake() {
 	select {
-	case r.hangup <- struct{}{}:
+	case r.changed <- struct{}{}:
 	default:
 	}
 }

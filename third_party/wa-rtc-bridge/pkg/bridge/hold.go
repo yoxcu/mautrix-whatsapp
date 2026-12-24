@@ -9,11 +9,16 @@ import (
 	"wa-rtc-bridge/pkg/logid"
 )
 
-// The hold (D75). An answered call whose last human membership ended was hung up, or that
-// human lost the connection: the homeserver sends the same leave for both. LiveKit tells
-// them apart (MatrixCall.HungUp), before or after the leave. Unless it says "hung up" the
-// far call is held for CallOptions.Hold: a human who comes back resumes it. The one state
-// is out.Lost: set while the call is held, and still set when it ended held.
+// A lost connection (D75). While every human in an answered call is lost, nobody at the far
+// side should hear silence: its media pauses, and its phone shows a lost connection. That
+// is one state, away (out.Lost, still set when the call ended in it), with two causes:
+//   - their media stopped (MatrixCall.Lost), a few seconds after the loss. Their
+//     memberships go on, and the call with them;
+//   - their memberships ended, at their clients' delayed leave: nobody is left, and the call
+//     is held for CallOptions.Hold. An ordinary hangup is the same leave, but LiveKit tells
+//     it apart (MatrixCall.HungUp), before or after the leave, and it ends the call at once.
+//
+// presence is the rule of both.
 
 const (
 	// DefaultHold is how long a call is held for a human who lost the connection. It
@@ -24,23 +29,66 @@ const (
 	reasonEveryoneLeft = "everyone left the Matrix call"
 )
 
-// held reports whether the call is on hold.
-func (r *callState) held() bool { return !r.out.Lost.IsZero() }
+// away reports whether every human is lost.
+func (r *callState) away() bool { return !r.out.Lost.IsZero() }
 
-// release ends the hold without ending the call, and returns how long it was.
-func (r *callState) release(now time.Time) time.Duration {
-	if !r.held() {
-		return 0
+// held reports whether the call is on hold: nobody is left in it.
+func (r *callState) held() bool { return !r.heldAt.IsZero() }
+
+// presence brings away, and the pause with it, up to date: true when no human with an active
+// membership is still there, false as soon as one is. Someone LiveKit cannot judge, because
+// they are muted, only listen or are just joining, is there.
+func (r *callState) presence(now time.Time) {
+	if !r.answered() || r.out.Result != "" {
+		return
 	}
-	d := now.Sub(r.out.Lost)
-	r.out.Lost, r.holdC = time.Time{}, nil
-	r.totals.held += d
-	return d
+	lost := true
+	for _, m := range r.members {
+		lost = lost && (!m.Active || r.call.Lost(m.Identity))
+	}
+	switch far := r.pausable(); {
+	case lost == r.away():
+	case lost:
+		r.out.Lost = now
+		r.log.Info().Int("members", r.inCall()).Bool("pausing", far != nil).
+			Msg("the connection of everyone in the Matrix call is lost")
+		if far != nil {
+			far.PauseMedia(true)
+		}
+	default:
+		r.log.Info().Float64("lost_s", now.Sub(r.out.Lost).Seconds()).
+			Msg("back in the Matrix call: resuming the " + r.o.Network.Name + " call")
+		r.out.Lost = time.Time{}
+		if far != nil {
+			far.PauseMedia(false)
+		}
+	}
+}
+
+// pausable is the far leg if its media pauses while away: it can, and the options want it.
+func (r *callState) pausable() Pausable {
+	if far, ok := r.far.(Pausable); ok && !r.o.NoHoldPause {
+		return far
+	}
+	return nil
+}
+
+// resting reports whether the watchdog rests, to start anew afterwards: a far side that
+// hears nothing from us, or that nobody listens to, may have stopped sending.
+func (r *callState) resting() bool { return r.held() || r.away() && r.pausable() != nil }
+
+// release ends the hold, if there is one, without ending the call.
+func (r *callState) release(now time.Time) {
+	if r.held() {
+		r.totals.held += now.Sub(r.heldAt)
+		r.heldAt, r.holdC = time.Time{}, nil
+	}
 }
 
 // hungUp ends the call: the last human left on purpose, or left the room.
 func (r *callState) hungUp() {
 	r.release(time.Now())
+	r.out.Lost = time.Time{}
 	r.end(Answered, reasonEveryoneLeft, nil)
 }
 
@@ -50,46 +98,21 @@ func (r *callState) nobodyLeft(now time.Time) {
 	case r.call.HungUp(r.members[r.lastLeft].Identity):
 		r.hungUp()
 	case !r.held():
-		r.out.Lost, r.holdC = now, time.After(r.o.Hold)
+		r.heldAt, r.holdC = now, time.After(r.o.Hold)
 		r.totals.holds++
 		r.log.Info().Str("user", logid.Mask(string(r.members[r.lastLeft].Sender))).Float64("for_s", r.o.Hold.Seconds()).
 			Msg("nobody is left in the Matrix call and nobody hung up (yet): holding the " + r.o.Network.Name + " call")
-		r.pauseFar(true)
+		r.presence(now)
 	}
 }
 
-// resume ends the hold: a human is back. The watchdog did not run meanwhile, and starts
-// anew: the far side may have stopped sending while it heard nothing from us.
-func (r *callState) resume(now time.Time) {
-	d := r.release(now)
-	r.lastAudio = now
-	r.pauseFar(false)
-	r.log.Info().Float64("held_s", d.Seconds()).Msg("back in the Matrix call: resuming the " + r.o.Network.Name + " call")
-}
-
-// pauseFar pauses or resumes what the far side gets, if its leg can and the options want it.
-func (r *callState) pauseFar(paused bool) {
-	if far, ok := r.far.(Pausable); ok && !r.o.NoHoldPause {
-		far.PauseMedia(paused)
-	}
-}
-
-// recheck runs on a goodbye in LiveKit and at the end of the hold (over), after the events
+// recheck runs on a change in LiveKit (a goodbye?) and at the end of the hold (over), after the events
 // that already wait: a human who is back by one of them keeps the call.
 func (r *callState) recheck(events <-chan *event.Event, over bool) {
 	if !r.held() {
 		return
 	}
-	for waiting := true; waiting; {
-		select {
-		case evt, ok := <-events:
-			if waiting = ok; ok {
-				r.event(evt, time.Now())
-			}
-		default:
-			waiting = false
-		}
-	}
+	r.catchUp(events)
 	switch {
 	case !r.held():
 	case over:
@@ -99,10 +122,25 @@ func (r *callState) recheck(events <-chan *event.Event, over bool) {
 	}
 }
 
+// catchUp handles the events that already wait.
+func (r *callState) catchUp(events <-chan *event.Event) {
+	for {
+		select {
+		case evt, ok := <-events:
+			if !ok {
+				return
+			}
+			r.event(evt, time.Now())
+		default:
+			return
+		}
+	}
+}
+
 // endedAfter is the end notices' text on an answered call's length.
 func (r *callState) endedAfter() string {
 	s := "ended after " + minSec(r.out.Ended.Sub(r.out.Answered))
-	if r.held() {
+	if r.away() {
 		s += " (your connection was lost)"
 	}
 	return s

@@ -332,19 +332,187 @@ func TestHoldNoPause(t *testing.T) {
 
 // The watchdog rests during a hold, and starts anew at the resume.
 func TestHoldWatchdog(t *testing.T) {
+	for _, noPause := range []bool{false, true} {
+		holdTest(t, func(_ *holdRun, o *CallOptions) { o.NoHoldPause = noPause }, func(h *holdRun) {
+			h.setAudio(0)
+			h.sleep(20 * time.Second)
+			h.send(left(alice, key1))
+			h.sleep(29 * time.Second)
+			h.up("20 s + 29 s of silence")
+			h.send(joined(alice, key1))
+			h.sleep(29 * time.Second)
+			h.up("29 s after the resume")
+			o := h.wait()
+			check(t, o, Answered, "watchdog: no WhatsApp audio for 30s")
+			if got := o.Ended.Sub(h.epoch); got < 84*time.Second || got > 85*time.Second {
+				t.Errorf("ended after %s, want 30 s after the resume at 54 s", got)
+			}
+		})
+	}
+}
+
+// Their media stopped: the far side's pauses at once and comes again with theirs, as long as
+// the membership goes on, with no hold.
+func TestLostMedia(t *testing.T) {
 	holdTest(t, nil, func(h *holdRun) {
-		h.setAudio(0)
+		h.call.media(aliceID, false)
 		h.sleep(20 * time.Second)
+		h.far("play", "answer", "pause")
+		h.call.media(aliceID, false) // nothing new
+		h.call.media(aliceID, true)
+		h.sleep(0)
+		h.far("play", "answer", "pause", "resume")
+		h.sleep(time.Minute)
+		h.up("back")
+		h.call.goodbye(aliceID)
 		h.send(left(alice, key1))
-		h.sleep(29 * time.Second)
-		h.up("20 s + 29 s of silence")
-		h.send(joined(alice, key1))
-		h.sleep(29 * time.Second)
-		h.up("29 s after the resume")
-		o := h.wait()
-		check(t, o, Answered, "watchdog: no WhatsApp audio for 30s")
-		if got := o.Ended.Sub(h.epoch); got < 84*time.Second || got > 85*time.Second {
-			t.Errorf("ended after %s, want 30 s after the resume at 54 s", got)
+		if o := h.ended(85*time.Second, reasonEveryoneLeft); !o.Lost.IsZero() {
+			t.Error("a hangup after a loss counts as lost")
 		}
+	})
+}
+
+// The two causes are one pause: the leave starts the hold in it, and a membership alone does
+// not end it.
+func TestLostMediaThenHold(t *testing.T) {
+	t.Run("nobody back", func(t *testing.T) {
+		holdTest(t, nil, func(h *holdRun) {
+			h.call.media(aliceID, false)
+			h.sleep(12 * time.Second)
+			h.send(left(alice, key1))
+			o := h.ended(47*time.Second, nobodyBack) // the hold is from the leave
+			if got := o.Lost.Sub(h.epoch); got != 5*time.Second {
+				t.Errorf("lost at %s, want 5s", got)
+			}
+			h.far("play", "answer", "pause", "hangup "+nobodyBack)
+		})
+	})
+	t.Run("back", func(t *testing.T) {
+		holdTest(t, nil, func(h *holdRun) {
+			h.call.media(aliceID, false)
+			h.sleep(12 * time.Second)
+			h.send(left(alice, key1))
+			h.sleep(20 * time.Second)
+			h.send(joined(alice, key1))
+			h.sleep(time.Minute)
+			h.up("the hold is over")
+			h.far("play", "answer", "pause")
+			h.call.media(aliceID, true)
+			h.sleep(0)
+			h.far("play", "answer", "pause", "resume")
+			h.send(left(alice, key1))
+			h.ended(127*time.Second, nobodyBack)
+		})
+	})
+	t.Run("hung up after all", func(t *testing.T) {
+		holdTest(t, nil, func(h *holdRun) {
+			h.call.media(aliceID, false)
+			h.sleep(12 * time.Second)
+			h.call.goodbye(aliceID)
+			h.send(left(alice, key1))
+			if o := h.ended(17*time.Second, reasonEveryoneLeft); !o.Lost.IsZero() {
+				t.Error("a hangup counts as lost")
+			}
+		})
+	})
+}
+
+// The far side pauses only while every human is lost; one who cannot be judged is there.
+func TestLostMediaSeveralHumans(t *testing.T) {
+	const bobID = "@bob:hs:DEV"
+	holdTest(t, nil, func(h *holdRun) {
+		h.send(joined(bob, keyBob)) // muted
+		h.call.media(aliceID, false)
+		h.sleep(time.Minute)
+		h.far("play", "answer")
+		h.call.media(bobID, false)
+		h.sleep(0)
+		h.far("play", "answer", "pause")
+		h.call.media(aliceID, true)
+		h.sleep(0)
+		h.far("play", "answer", "pause", "resume")
+		h.call.media(aliceID, false)
+		h.sleep(0)
+		h.send(joinedWith(alice, keyDev2, "DEV2")) // a second device
+		h.far("play", "answer", "pause", "resume", "pause", "resume")
+		h.call.session("@alice:hs:DEV2")
+		h.send(left(alice, keyDev2)) // the lost ones are left
+		h.far("play", "answer", "pause", "resume", "pause", "resume", "pause")
+		h.sleep(time.Minute)
+		h.up("their memberships go on")
+		h.cancel()
+		h.wait()
+	})
+}
+
+// The call ends while they are lost, before their membership did: Lost says that their client
+// may still rejoin.
+func TestLostMediaFarEnds(t *testing.T) {
+	for _, noPause := range []bool{false, true} {
+		holdTest(t, func(_ *holdRun, o *CallOptions) { o.NoHoldPause = noPause }, func(h *holdRun) {
+			h.call.media(aliceID, false)
+			h.sleep(8 * time.Second)
+			h.wa.end("hangup by peer")
+			o := h.ended(13*time.Second, "whatsapp: hangup by peer")
+			if got := o.Lost.Sub(h.epoch); got != 5*time.Second {
+				t.Errorf("lost at %s, want 5s", got)
+			}
+			if h.call.media(aliceID, true); !noPause {
+				h.far("play", "answer", "pause")
+			} else {
+				h.far("play", "answer")
+			}
+			h.check("notices", h.room.posted(),
+				[]string{h.notice, "WhatsApp call from Alice (+491) ended after 0:13 (your connection was lost)"})
+		})
+	}
+}
+
+// The watchdog rests while the far side's media is paused and starts anew after it; without
+// the pause it goes on.
+func TestLostMediaWatchdog(t *testing.T) {
+	for _, tc := range []struct {
+		noPause bool
+		ends    time.Duration
+	}{{false, 84 * time.Second}, {true, 35 * time.Second}} {
+		holdTest(t, func(_ *holdRun, o *CallOptions) { o.NoHoldPause = tc.noPause }, func(h *holdRun) {
+			h.setAudio(0)
+			h.sleep(20 * time.Second)
+			h.call.media(aliceID, false)
+			go func() {
+				time.Sleep(29 * time.Second)
+				h.call.media(aliceID, true)
+			}()
+			o := h.wait()
+			check(t, o, Answered, "watchdog: no WhatsApp audio for 30s")
+			if got := o.Ended.Sub(h.epoch); (got - tc.ends).Abs() > time.Second {
+				t.Errorf("no pause %v: ended after %s, want about %s", tc.noPause, got, tc.ends)
+			}
+			time.Sleep(time.Minute) // for the goroutine
+		})
+	}
+}
+
+// Lost while the contact's phone rang: paused from the accept on.
+func TestLostMediaBeforeTheAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newRun()
+		r.call.session(aliceID)
+		r.dialOut(options(), nil, nil)
+		time.Sleep(time.Second)
+		r.events <- joined(alice, key1)
+		time.Sleep(time.Second)
+		r.call.media(aliceID, false)
+		synctest.Wait()
+		if slices.Contains(r.wa.calls(), "pause") {
+			t.Error("paused while it rings")
+		}
+		close(r.wa.accepted)
+		synctest.Wait()
+		if !slices.Contains(r.wa.calls(), "pause") {
+			t.Error("not paused at the accept")
+		}
+		r.wa.end("hangup by peer")
+		r.wait(t)
 	})
 }

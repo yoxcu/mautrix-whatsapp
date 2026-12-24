@@ -19,22 +19,24 @@ type Config struct {
 	// RingRecipientPulse is how long the bot stays in the call, from Synapse's answer to
 	// its join; 0 = DefaultRingRecipientPulse.
 	RingRecipientPulse time.Duration `yaml:"ring_recipient_pulse"`
-	// HoldPauseMedia pauses what the contact gets while an answered call is held for you
-	// after a connection loss (D75), so that their phone shows a lost connection; false =
-	// they hear silence. The call is held either way.
+	// HoldPauseMedia pauses what the contact gets while your connection is lost in an
+	// answered call (D75), so that their phone shows a lost connection; false = they hear
+	// silence. The call goes on, and is held for you, either way.
 	HoldPauseMedia bool `yaml:"hold_pause_media"`
 	// GroupCalls switches on group calls in group portals (m8-plan D65).
 	GroupCalls GroupCalls `yaml:"group_calls"`
 }
 
-// GroupCalls is who may call WhatsApp groups from their group portals, and how far
-// (m8-plan D65): `call` there, the call button's hint and the call power levels.
+// GroupCalls is who has WhatsApp group calls in their group portals, and how far (m8-plan
+// D65): `call` there, the ring of a call that someone else starts (D76), the call button's
+// hint and the call power levels.
 type GroupCalls struct {
 	// Users are the Matrix users whose logins may; empty = none, and group portals behave
 	// as without calls.
 	Users []id.UserID `yaml:"users"`
-	// Multi allows groups with 2 to 31 other members too (a WhatsApp group call); false
-	// = only groups with one other member, called 1:1 (D51).
+	// Multi allows groups with 2 to 31 other members too (a WhatsApp group call), and the
+	// calls others start in a group; false = only groups with one other member, called 1:1
+	// (D51), whose calls ring in the contact's chat.
 	Multi bool `yaml:"multi"`
 }
 
@@ -59,19 +61,21 @@ calls:
     # How long the bot stays in the call, as a duration (1.5s, 2s). Measured from Synapse's answer to its join, so its
     # join and leave never reach Element X in the same sync (EC would then never see the bot and hang up at 90 s again).
     ring_recipient_pulse: 1.5s
-    # When your connection is lost during a call, the call is held for 30 s until you are back. true = the contact
-    # gets no audio and video meanwhile, which their phone should show as "Reconnecting"; false = they hear silence.
-    # Set it to false if phones hang up during such a pause.
+    # When your connection is lost during a call, the call is held until you are back, at most until 30 s after Matrix
+    # noticed (about 45 s after the loss). true = from 2 s after the loss the contact gets no audio and video, their
+    # phone shows "Reconnecting" and hangs up by itself about 33 s after the loss; false = they hear silence.
     hold_pause_media: true
     # WhatsApp group calls from group portals: "!wa call" in a group portal rings you, and your answer calls the
-    # group on WhatsApp as a voice call. Not in group portals shared with another Matrix user's login or with a relay.
+    # group on WhatsApp as a voice call. With multi, a voice call that someone else starts in the group rings you
+    # there too; while it rings (up to 90 s), another incoming call rings on your phone only. Not in group portals
+    # shared with another Matrix user's login or with a relay.
     group_calls:
-        # The Matrix users whose logins may call their groups, e.g. ["@you:example.com"]. Empty = nobody: group
+        # The Matrix users whose logins have group calls, e.g. ["@you:example.com"]. Empty = nobody: group
         # portals stay as they are. A group portal's first call allows call memberships and call declines there
         # for good (its power levels), which enables Element's call buttons in it.
         users: []
         # false = only groups with one other member, called 1:1. true = groups with up to 31 other members too:
-        # every member's phone rings.
+        # "!wa call" rings every member's phone, and calls that others start ring here.
         multi: false
 `
 

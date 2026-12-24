@@ -5,7 +5,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/purpshell/meowcaller"
 	"github.com/rs/zerolog"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
@@ -60,9 +59,9 @@ func (h *Hub) Attach(key any, lk LoginKey, cli *whatsmeow.Client) error {
 		return err
 	}
 	l := h.attach(key, lk, waSession{s})
-	s.OnIncomingCall(func(call *meowcaller.Call, at time.Time) {
-		h.offer(l, offer{callID: call.ID(), peer: call.Peer(), video: call.IsVideo(), at: at,
-			newLeg: func(log zerolog.Logger) bridge.InboundLeg { return s.NewLeg(call, wa.DefaultRing, log) }})
+	s.OnIncomingCall(func(o wa.Offer) {
+		h.offer(l, offer{callID: o.Call.ID(), chat: o.Chat(), video: o.Call.IsVideo(), at: o.At,
+			newLeg: func(log zerolog.Logger) inboundLeg { return s.NewLeg(o.Call, wa.DefaultRing, log) }})
 	})
 	log.Info().Msg("meowcaller attached")
 	return nil

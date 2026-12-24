@@ -693,8 +693,8 @@ func (c *crowdTarget) RoomMember(user id.UserID, joined bool) {
 
 func (c *crowdTarget) ShowPeople(p People) { c.shown = append(c.shown, p) }
 
-// Connect shows a leg's people on a PeopleTarget, and nothing for a leg without any (a DM
-// portal's call) or that is no PeopleSource (Signal). A room that cannot join as people
+// connectPeople shows a leg's people on a PeopleTarget, and nothing for a leg without any (a
+// DM portal's call) or that is no PeopleSource (Signal). A room that cannot join as people
 // never asks who they are.
 func TestConnectPeople(t *testing.T) {
 	c := newCrowd()
@@ -708,17 +708,56 @@ func TestConnectPeople(t *testing.T) {
 		{"no source", newFakeWA(), nil},
 	} {
 		target := &crowdTarget{fakeCall: newFakeCall()}
-		Connect(tc.leg, target)
+		connectPeople(tc.leg, target)
 		if !slices.Equal(target.shown, tc.want) {
 			t.Errorf("%s: shown %v", tc.name, target.shown)
 		}
 	}
-	Connect(crowdWA{newFakeWA(), c}, newFakeCall()) // no target
+	connectPeople(crowdWA{newFakeWA(), c}, newFakeCall()) // no target
 	bot, _, _ := newTestCall(t, nil, nil)
-	Connect(crowdWA{newFakeWA(), c}, bot)
+	connectPeople(crowdWA{newFakeWA(), c}, bot)
 	bot.Hangup("over")
 	if bot.tiles != nil || c.asked != 0 {
 		t.Error("a room without WithPeople shows people")
+	}
+}
+
+// The far side's people are shown at the answer, once, in both directions (D76): a group
+// call that rings here has people in it already, and one we placed has a leg before anyone
+// accepts.
+func TestPeopleShownAtTheAnswer(t *testing.T) {
+	for _, inbound := range []bool{true, false} {
+		t.Run(fmt.Sprintf("inbound=%v", inbound), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				leg, target := crowdWA{newFakeWA(), newCrowd()}, &crowdTarget{fakeCall: newFakeCall()}
+				room := &fakeRoom{as: target}
+				events, out := make(chan *event.Event, 8), make(chan Outcome, 1)
+				if inbound {
+					go func() { out <- RunInbound(t.Context(), leg, room, events, options()) }()
+				} else {
+					dial := func(context.Context, bool) (OutboundLeg, error) { return leg, nil }
+					go func() { out <- RunOutbound(t.Context(), dial, room, events, options()) }()
+					events <- joined(alice, key1)
+				}
+				synctest.Wait()
+				if len(target.shown) != 0 {
+					t.Error("people shown while it rings")
+				}
+				if inbound {
+					events <- joined(alice, key1)
+				} else {
+					close(leg.accepted)
+				}
+				synctest.Wait()
+				if len(target.shown) != 1 {
+					t.Errorf("people shown %d times at the answer", len(target.shown))
+				}
+				leg.end("over")
+				if o := <-out; o.Result != Answered || len(target.shown) != 1 {
+					t.Errorf("%s, people shown %d times", o.Result, len(target.shown))
+				}
+			})
+		})
 	}
 }
 

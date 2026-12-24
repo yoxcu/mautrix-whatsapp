@@ -542,7 +542,7 @@ func TestNilHubHooks(t *testing.T) {
 	wa := &WhatsAppConnector{}
 	events := map[event.Type]int{}
 	wa.calls.PowerLevels(events)
-	if len(events) != 0 || wa.calls.Bridged("call") {
+	if len(events) != 0 || wa.calls.Bridged("login", "call") {
 		t.Error("a nil hub changed the power levels or claims a call")
 	}
 	wa.calls.Detach(nil)

@@ -44,15 +44,14 @@ type Pausable interface {
 	PauseMedia(paused bool)
 }
 
-// Connect glues two legs: each plays the other's AudioOut, video goes from a VideoSource
-// to a VideoTarget in either direction, and b, if it is a PeopleTarget, shows the people of
-// a, the far leg, if it is a PeopleSource.
+// Connect glues two legs: each plays the other's AudioOut, and video goes from a VideoSource
+// to a VideoTarget in either direction. The far leg's people are shown once the call is
+// answered (connectPeople): an incoming call is connected before that.
 func Connect(a, b Leg) {
 	a.Play(b.AudioOut())
 	b.Play(a.AudioOut())
 	connectVideo(a, b)
 	connectVideo(b, a)
-	connectPeople(a, b)
 }
 
 // connectVideo sends from's video to to, if from is a VideoSource and to a VideoTarget.

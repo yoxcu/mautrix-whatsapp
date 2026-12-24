@@ -215,7 +215,7 @@ func TestInboundSetting(t *testing.T) {
 			e.attach()
 			tc.setup(e)
 			e.incoming(e.l, "CALL1", peerA, true)
-			if e.h.Bridged("CALL1") || !e.idle(roomA) || len(e.calls) != 0 {
+			if e.h.Bridged(loginA, "CALL1") || !e.idle(roomA) || len(e.calls) != 0 {
 				t.Error("bridged")
 			}
 			line := e.logs.line(tc.log)

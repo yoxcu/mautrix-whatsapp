@@ -246,19 +246,31 @@ func (h *Hub) groupTargets(ctx context.Context, room Room, l *login, log zerolog
 	case wa.IsGroupCall(targets) && !h.cfg.GroupCalls.Multi: // DialGroup's split (D51)
 		return nil, time.Time{}, replyMultiOff
 	}
-	readAt := time.Now()
-	rctx, cancel = context.WithTimeout(ctx, requestTimeout)
-	present, err := rtc.CallMembers(rctx, h.d.NewClient(h.d.Bot), room.ID, readAt)
-	cancel()
-	if err != nil {
-		log.Warn().Err(err).Msg("reading the room's call memberships failed")
+	switch in, readAt, err := h.callerInCall(ctx, room, log); {
+	case err != nil:
 		return nil, time.Time{}, replyCallState
+	case in:
+		return nil, time.Time{}, replyInElementCall(h.d.CommandPrefix)
+	default:
+		return targets, readAt, notice{}
+	}
+}
+
+// callerInCall reports whether one of the group portal room's callers is in its Element call
+// (D50; one state read, begun at readAt): before a ring of ours, which their membership
+// would answer at once. It logs a failed read.
+func (h *Hub) callerInCall(ctx context.Context, room Room, log zerolog.Logger) (in bool, readAt time.Time, err error) {
+	readAt = time.Now()
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	present, err := rtc.CallMembers(ctx, h.d.NewClient(h.d.Bot), room.ID, readAt)
+	if err != nil {
+		log.Warn().Err(logid.MaskError(err)).Msg("reading the room's call memberships failed")
+		return false, readAt, err
 	}
 	callers := room.callers()
 	for _, m := range present {
-		if m.Active && callers(m.Sender) {
-			return nil, time.Time{}, replyInElementCall(h.d.CommandPrefix)
-		}
+		in = in || m.Active && callers(m.Sender)
 	}
-	return targets, readAt, notice{}
+	return in, readAt, nil
 }

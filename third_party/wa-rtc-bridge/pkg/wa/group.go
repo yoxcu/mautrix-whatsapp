@@ -11,6 +11,7 @@ import (
 	"github.com/rs/zerolog"
 	"go.mau.fi/whatsmeow/types"
 
+	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/logid"
 )
 
@@ -124,6 +125,9 @@ type Roster struct {
 	// States are the latest's members by state ("connected:1,invited:2"), without our
 	// own entry (meowcaller's GroupCallParticipant.Self, its rule for GroupCallTargets).
 	States string
+	// Self is our own entry's state, of the account: "connected" also when only another
+	// device of ours is in the call; "" without an entry.
+	Self string
 	// Connected and MaxConnected (of every snapshot) count a group call's members'
 	// devices that are connected with a PID, the ones meowcaller receives; 0
 	// for a 1:1 call.
@@ -138,7 +142,7 @@ func (l *Leg) Roster() Roster {
 	return l.roster
 }
 
-// SilenceLimits are the group values for a group call we placed and for a 1:1 call the
+// SilenceLimits are the group values for a group call and for a 1:1 call the
 // contact turned into one (from that roster on, whoever's voice Stats then counts); zero
 // for a 1:1 call, also D51's to a group's one other member, which keeps the caller's own
 // values that catch meowcaller's silence bug (m8-plan D58).
@@ -164,12 +168,15 @@ func (l *Leg) AcceptedBy() string {
 // closes Accepted; in a 1:1 call the first snapshot with a second member besides us
 // means the contact added someone (D59). A roster of the contact alone escalates
 // nothing: whether WhatsApp ever sends a 1:1 call one is [I], and meowcaller takes any
-// group_update for a known call.
+// group_update for a known call. A group call that still rings here ends once another
+// device of our account is in it: whether its answer reaches us in any other way is [U].
 func (l *Leg) groupState(st meowcaller.GroupCallState) {
 	states, members, connected := l.rosterCounts(st)
+	self := ownEntry(st)
 	l.gmu.Lock()
 	l.roster.Snapshots++
 	l.roster.Transaction, l.roster.States, l.roster.Connected = st.TransactionID, states, connected
+	l.roster.Self = self.State
 	l.roster.MaxConnected = max(l.roster.MaxConnected, connected)
 	escalate := !l.group && !l.turned && members >= 2
 	l.turned = l.turned || escalate
@@ -178,7 +185,7 @@ func (l *Leg) groupState(st meowcaller.GroupCallState) {
 		l.log.Info().Msg("the contact added someone: the WhatsApp call is now a group call")
 		l.escalated()
 	}
-	ev := l.log.Info().Uint32("transaction", st.TransactionID).Str("states", states)
+	ev := l.log.Info().Uint32("transaction", st.TransactionID).Str("states", states).Str("self", self.State)
 	if l.group {
 		ev = ev.Int("connected_devices", connected)
 	}
@@ -188,7 +195,20 @@ func (l *Leg) groupState(st meowcaller.GroupCallState) {
 		if connected > 0 {
 			l.acceptBy(AcceptedByRoster)
 		}
+		if l.incoming && connectedDevices(self, l.ownOther) > 0 && l.EndLocally(bridge.AnsweredElsewhere) {
+			l.log.Info().Msg("another device of this account is in the whatsapp group call: ended here, nothing sent")
+		}
 	}
+}
+
+// ownEntry is our own account's entry in st, zero if it has none.
+func ownEntry(st meowcaller.GroupCallState) meowcaller.GroupCallParticipant {
+	for _, p := range st.Participants {
+		if p.Self {
+			return p
+		}
+	}
+	return meowcaller.GroupCallParticipant{}
 }
 
 // rosterCounts is st's members by state, how many there are (our own entry, meowcaller's
@@ -203,24 +223,25 @@ func (l *Leg) rosterCounts(st meowcaller.GroupCallState) (states string, members
 		members++
 		byState[p.State]++
 		if l.group {
-			connected += connectedDevices(p)
+			connected += connectedDevices(p, nil)
 		}
 	}
 	return countsText(byState), members, connected
 }
 
-// connectedDevices is how many of p's devices are in the call: connected with a PID.
-func connectedDevices(p meowcaller.GroupCallParticipant) int {
+// connectedDevices is how many of p's devices that count (nil: every one) are in the call:
+// connected with a PID.
+func connectedDevices(p meowcaller.GroupCallParticipant, counts func(types.JID) bool) int {
 	n := 0
 	for _, d := range p.Devices {
-		if p.State == "connected" && d.HasPID {
+		if p.State == "connected" && d.HasPID && (counts == nil || counts(d.JID)) {
 			n++
 		}
 	}
 	return n
 }
 
-// setGroup makes l a group call we placed (DialGroup), before meowcaller's callbacks are
+// setGroup makes l a group call (DialGroup, or NewLeg for one that others started), before meowcaller's callbacks are
 // registered. Its audio is its people's (people.go; lid is Session.LID). It takes no video
 // either way from its start, as a 1:1 call does after escalated (D48, D59; R78's fallback,
 // no camera stanza in a group call): the peer's frames are dropped (the switch sealed), a

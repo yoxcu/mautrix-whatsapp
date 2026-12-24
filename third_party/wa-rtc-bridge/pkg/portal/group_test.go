@@ -271,7 +271,7 @@ func TestGroupCallCommandRefused(t *testing.T) {
 			}},
 		{name: "late answer", kind: "call_ended", reply: noticeCallEnded.text, setup: func(e *env) {
 			e.h.mu.Lock()
-			e.h.late[roomG] = time.Now().Add(time.Minute)
+			e.h.late[roomG] = lateJoin{until: time.Now().Add(time.Minute)}
 			e.h.mu.Unlock()
 		}},
 		{name: "calls off", kind: "calls_off", reply: noticeCallsOff("!wa").text,
@@ -392,7 +392,7 @@ func TestGroupCallCommandJoinDuringRead(t *testing.T) {
 // Your call membership in a group portal never dials (m8-plan D49): one hint per
 // membership, none for a refresh, none for another user or without group calls for you;
 // with your calls off the calls-off notice, and nothing while the setting is unreadable;
-// a late answer to our ring gets "already ended" with the hint's instruction; a DM portal
+// a late answer to our ring gets "no longer rings here" with the hint's instruction; a DM portal
 // still dials.
 func TestGroupCallMember(t *testing.T) {
 	hint := "Element's call button starts a call in Matrix only. To call this WhatsApp group, leave the Element " +
@@ -468,7 +468,7 @@ func TestGroupCallMember(t *testing.T) {
 		e.ownerJoins(roomG) // a late answer to the bot's ring
 		waitFor(t, "the bot's notice", func() bool { return len(e.hs.notices(roomG, bot)) == 2 })
 		got := e.hs.notices(roomG, bot)
-		late := "The WhatsApp call has already ended. To call this WhatsApp group, leave the Element call, then send " +
+		late := "This WhatsApp call no longer rings here. To call this WhatsApp group, leave the Element call, then send " +
 			"`!wa call`."
 		if !strings.HasPrefix(got[0], "Call to "+groupName+" cancelled") || got[1] != late {
 			t.Errorf("bot notices %q", got)

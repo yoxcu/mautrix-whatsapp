@@ -258,7 +258,7 @@ func TestGroupLegAcceptedByRoster(t *testing.T) {
 	if !accepted(l) || l.AcceptedBy() != AcceptedByRoster {
 		t.Fatalf("a connected member: accepted %v by %q", accepted(l), l.AcceptedBy())
 	}
-	if r := l.Roster(); r != (Roster{Snapshots: 4, Transaction: 6, States: "connected:1,rejected:1", Connected: 2,
+	if r := l.Roster(); r != (Roster{Snapshots: 4, Transaction: 6, States: "connected:1,rejected:1", Self: "connected", Connected: 2,
 		MaxConnected: 2}) {
 		t.Errorf("roster %+v", r)
 	}

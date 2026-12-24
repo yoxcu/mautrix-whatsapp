@@ -52,6 +52,7 @@ import (
 type (
 	callHub    = portal.Hub
 	callConfig = portal.Config
+	callLogin  = portal.LoginKey
 )
 
 func init() {

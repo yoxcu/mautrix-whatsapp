@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -198,7 +199,7 @@ type fakeCall struct {
 	stats      MatrixStats               // what Stats returns
 	bound      chan struct{}
 	heard      chan struct{}
-	hangup     chan struct{}
+	changed    chan struct{}
 	rang       chan time.Duration // gets the lifetime of every Ring
 	out        media.Source       // AudioOut, the same every call
 
@@ -210,11 +211,12 @@ type fakeCall struct {
 	done    chan struct{}
 	reason  string
 	lost    map[string]bool // who is not HungUp: everyone else left on purpose
+	silent  map[string]bool // who is Lost
 }
 
 func newFakeCall() *fakeCall {
 	return &fakeCall{bound: make(chan struct{}), heard: make(chan struct{}), rang: make(chan time.Duration, 1), done: make(chan struct{}),
-		hangup: make(chan struct{}, 1), lost: map[string]bool{}, out: media.NewMixer(), stats: MatrixStats{Membership: rtc.MembershipStats{Restarts: 1}}}
+		changed: make(chan struct{}, 1), lost: map[string]bool{}, silent: map[string]bool{}, out: media.NewMixer(), stats: MatrixStats{Membership: rtc.MembershipStats{Restarts: 1}}}
 }
 
 func (c *fakeCall) Play(src media.Source) {
@@ -279,7 +281,12 @@ func (c *fakeCall) HungUp(identity string) bool {
 	defer c.mu.Unlock()
 	return !c.lost[identity]
 }
-func (c *fakeCall) Hangups() <-chan struct{} { return c.hangup }
+func (c *fakeCall) Lost(identity string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.silent[identity]
+}
+func (c *fakeCall) Changes() <-chan struct{} { return c.changed }
 
 // session is identity's new LiveKit session, or a lost one: it did not hang up.
 func (c *fakeCall) session(identity string) {
@@ -293,7 +300,15 @@ func (c *fakeCall) goodbye(identity string) {
 	c.mu.Lock()
 	delete(c.lost, identity)
 	c.mu.Unlock()
-	c.hangup <- struct{}{}
+	c.changed <- struct{}{}
+}
+
+// media is identity's media stopping, or coming again.
+func (c *fakeCall) media(identity string, comes bool) {
+	c.mu.Lock()
+	c.silent[identity] = !comes
+	c.mu.Unlock()
+	c.changed <- struct{}{}
 }
 
 func (c *fakeCall) step(s string) {
@@ -1022,5 +1037,66 @@ func TestMinSec(t *testing.T) {
 		if got := minSec(d); got != want {
 			t.Errorf("minSec(%s) = %q, want %q", d, got, want)
 		}
+	}
+}
+
+// With RingFirst (an incoming group call, D76) only a join after our ring is the answer.
+// Someone in the Matrix call before that, by the snapshot or by an event that came while we
+// joined, ends the call unrung and unanswered, with a notice that says so; so does a join
+// after a ring that failed, and a room that refuses to be rung.
+func TestRingFirst(t *testing.T) {
+	present := map[string]rtc.CallMember{key1: {Sender: alice, Active: true}}
+	const refused = "Incoming WhatsApp call from Alice (+491). Use the WhatsApp app to answer: "
+	for _, tc := range []struct {
+		name  string
+		setup func(r *run)
+		rings bool
+		after bool // alice joins after the ring (or its failure)
+		why   NotRung
+	}{
+		{name: "in it at the join", setup: func(r *run) { r.call.present = present }, why: AlreadyInCall},
+		{name: "joins while we join", setup: func(r *run) {
+			r.room.join = func(context.Context) { r.events <- joined(alice, key1) }
+		}, why: AlreadyInCall},
+		{name: "leaves while we join", setup: func(r *run) {
+			r.call.present = present
+			r.room.join = func(context.Context) { r.events <- left(alice, key1) }
+		}, rings: true, after: true},
+		{name: "answers the ring", setup: func(*run) {}, rings: true, after: true},
+		{name: "joins without a ring", setup: func(r *run) { r.call.ringErr = errors.New("no") }, rings: true, after: true,
+			why: AlreadyInCall},
+		{name: "the room refuses", setup: func(r *run) { r.room.joinErr = fmt.Errorf("portal: %w", NotRung("so there")) },
+			why: "so there"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRun()
+			tc.setup(r)
+			o := options()
+			o.RingFirst = true
+			r.start(o)
+			if tc.rings {
+				r.rang(t)
+			}
+			if tc.after {
+				r.events <- joined(alice, key1)
+			}
+			if tc.why == "" {
+				waitFor(t, "the answer", func() bool { return slices.Contains(r.wa.calls(), "answer") })
+				r.wa.end("over")
+				check(t, r.wait(t), Answered, "whatsapp: over")
+				return
+			}
+			got := r.wait(t)
+			check(t, got, Missed, string(tc.why))
+			if steps := r.call.setup(); !tc.rings && len(steps) != 0 {
+				t.Errorf("before the ring: %q", steps)
+			}
+			if slices.Contains(r.wa.calls(), "answer") || !got.Rang.IsZero() {
+				t.Errorf("the leg got %q, rang %v", r.wa.calls(), got.Rang)
+			}
+			if n := r.room.posted(); n[len(n)-1] != refused+string(tc.why) {
+				t.Errorf("notices %q", n)
+			}
+		})
 	}
 }

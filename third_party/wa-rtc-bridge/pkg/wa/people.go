@@ -195,7 +195,7 @@ func (p *people) update(st meowcaller.GroupCallState) {
 	for _, m := range st.Participants {
 		who := p.account(m.JID, m.PN)
 		who.self = who.self || m.Self
-		if !who.self && connectedDevices(m) > 0 {
+		if !who.self && connectedDevices(m, nil) > 0 {
 			in[who] = true
 		}
 	}

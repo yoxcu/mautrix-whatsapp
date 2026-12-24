@@ -44,8 +44,35 @@ type Session struct {
 	signalling zerolog.Level
 
 	mu     sync.Mutex
-	offers map[string]time.Time // call ID → offer timestamp, until OnIncomingCall consumes it
+	offers map[string]offered   // call ID → what its offer said, until OnIncomingCall consumes it
 	calls  map[string]*incoming // incoming call ID → the call meowcaller surfaced, until it ends
+}
+
+// offered is what admit needs of an offer and meowcaller does not say.
+type offered struct {
+	at time.Time
+	// group is the group the stanza names, empty if none. Only a call with a roster is a
+	// group call: a plain 1:1 offer may name a group too.
+	group       types.JID
+	lightweight bool // reportedly a voice chat, which rings nobody
+	own         bool // our own account started the call, on another device
+}
+
+// Offer is an incoming call that OnIncomingCall admitted.
+type Offer struct {
+	Call *meowcaller.Call
+	At   time.Time // when it was offered
+	// Group is the WhatsApp group of a group call that someone else started (D76); empty
+	// for a 1:1 call.
+	Group types.JID
+}
+
+// Chat is where the call rings: its group, or the caller.
+func (o Offer) Chat() types.JID {
+	if !o.Group.IsEmpty() {
+		return o.Group
+	}
+	return o.Call.Peer()
 }
 
 // incoming is a call meowcaller surfaced (OnIncomingCall), bridged or not: acceptedElsewhere
@@ -90,7 +117,7 @@ func Observe(cli *whatsmeow.Client, log zerolog.Logger) *Session {
 // newSession is Attach's and Observe's Session, without meowcaller, its preHandle
 // registered on cli; signalling is the level of the signalling lines.
 func newSession(cli *whatsmeow.Client, log zerolog.Logger, signalling zerolog.Level) *Session {
-	s := &Session{WA: cli, log: log, signalling: signalling, offers: make(map[string]time.Time),
+	s := &Session{WA: cli, log: log, signalling: signalling, offers: make(map[string]offered),
 		calls: make(map[string]*incoming)}
 	cli.AddEventHandler(s.preHandle)
 	return s
@@ -101,7 +128,7 @@ func newSession(cli *whatsmeow.Client, log zerolog.Logger, signalling zerolog.Le
 // wa-test shows them). Call it before connecting.
 func (s *Session) SetSignallingLevel(level zerolog.Level) { s.signalling = level }
 
-// preHandle runs before meowcaller for every event. It records offer timestamps and the
+// preHandle runs before meowcaller for every event. It records each offer's offered and the
 // caller's LID↔PN mapping, ends an incoming call that another device of our account
 // answered (acceptedElsewhere), and logs the call stanzas meowcaller does not explain:
 // which device accepted, rejected or ended a call, an offer's ended-shaped attributes and
@@ -112,12 +139,14 @@ func (s *Session) preHandle(evt any) {
 	switch e := evt.(type) {
 	case *events.CallOffer:
 		s.mu.Lock()
-		for id, at := range s.offers { // offers meowcaller never surfaces (ended)
-			if time.Since(at) > MaxOfferAge {
+		for id, o := range s.offers { // offers meowcaller never surfaces (ended, repeated)
+			if time.Since(o.at) > MaxOfferAge {
 				delete(s.offers, id)
 			}
 		}
-		s.offers[e.CallID] = e.Timestamp
+		own, _ := s.ownDevice(e.CallCreator)
+		s.offers[e.CallID] = offered{at: e.Timestamp, group: groupOf(e.BasicCallMeta, e.Data),
+			lightweight: nodeAttr(e.Data, "lightweight") == "1", own: own}
 		s.mu.Unlock()
 		// whatsmeow does not persist the offer's caller_pn/caller_lid; without this a
 		// stranger's number is usually unknown to Describe.
@@ -127,7 +156,7 @@ func (s *Session) preHandle(evt any) {
 		ended, reason := nodeAttr(e.Data, "is_call_ended"), nodeAttr(e.Data, "terminate_reason")
 		ev := s.callLine(ctx, s.log.WithLevel(s.signalling), e.BasicCallMeta, e.Data, true).
 			Str("is_call_ended", ended).Str("terminate_reason", reason).
-			Str("lightweight", nodeAttr(e.Data, "lightweight")) // "1": reportedly a voice chat, which rings nobody
+			Str("lightweight", nodeAttr(e.Data, "lightweight")) // offered.lightweight
 		stanzaDetails(ev, e.Data).Msg("whatsapp call offer")
 	case *events.CallOfferNotice:
 		// A group call started (m8-plan D54, D56); mautrix-whatsapp posts its notice. The
@@ -170,18 +199,13 @@ func (s *Session) preHandle(evt any) {
 }
 
 // callLine adds what every call stanza line names: the call ID, the sending device and,
-// if creator, the call's creator by LogJID, and the group masked, from the stanza or
-// its <group_info>, when it names one.
+// if creator, the call's creator by LogJID, and the group masked, when it names one.
 func (s *Session) callLine(ctx context.Context, ev *zerolog.Event, m types.BasicCallMeta, data *waBinary.Node, creator bool) *zerolog.Event {
 	ev = ev.Str("call_id", m.CallID).Str("from", s.LogJID(ctx, m.From))
 	if creator {
 		ev = ev.Str("creator", s.LogJID(ctx, m.CallCreator))
 	}
-	group := m.GroupJID
-	if info, ok := groupInfo(data); ok && group.IsEmpty() {
-		group = info.AttrGetter().OptionalJIDOrEmpty("group-jid")
-	}
-	if !group.IsEmpty() {
+	if group := groupOf(m, data); !group.IsEmpty() {
 		ev = ev.Str("group", s.LogJID(ctx, group))
 	}
 	return ev
@@ -247,6 +271,14 @@ func groupInfo(data *waBinary.Node) (waBinary.Node, bool) {
 	return data.GetOptionalChildByTag("group_info")
 }
 
+// groupOf is the group a call stanza names, itself or in its <group_info>; empty if none.
+func groupOf(m types.BasicCallMeta, data *waBinary.Node) types.JID {
+	if info, ok := groupInfo(data); ok && m.GroupJID.IsEmpty() {
+		return info.AttrGetter().OptionalJIDOrEmpty("group-jid")
+	}
+	return m.GroupJID
+}
+
 // acceptedElsewhere ends the incoming call callID locally when from, an accept's sender,
 // is another device of our own account (m5-plan R1). Seen on morty (2026-11-04): your
 // phone's answer of a call ringing here reaches this companion as that accept only, from
@@ -255,9 +287,8 @@ func groupInfo(data *waBinary.Node) (waBinary.Node, bool) {
 // Matrix, a later join would answer a call long over, and meowcaller's state for it (a
 // media session it may have started while ringing, its relaylatency answers) would stay.
 //
-// A bridged call ends as bridge.AnsweredElsewhere (Leg.endElsewhere); a call nobody
-// bridged (no portal, calls off, busy, stale, a group call, ...) only has its meowcaller
-// state dropped. Nothing is sent to WhatsApp (meowcaller's Call.EndLocally): a terminate
+// A bridged call ends as bridge.AnsweredElsewhere (Leg.EndLocally); a call nobody
+// bridged (no portal, calls off, busy, stale, ...) only has its meowcaller state dropped. Nothing is sent to WhatsApp (meowcaller's Call.EndLocally): a terminate
 // or reject from this device could end the call on the phone. Until our own <accept> went
 // out, which meowcaller defers from Answer to the caller's first <mute_v2> (mc/engine.go
 // :666-717), the call is not ours and still ends; after it the call is answered here and
@@ -279,7 +310,7 @@ func (s *Session) acceptedElsewhere(callID string, from types.JID) {
 	}
 	var ended, over bool
 	if in.leg != nil {
-		ended = in.leg.endElsewhere(bridge.AnsweredElsewhere)
+		ended = in.leg.EndLocally(bridge.AnsweredElsewhere)
 		over = closed(in.leg.Done())
 	} else {
 		ended = in.call.EndLocally(bridge.AnsweredElsewhere)
@@ -298,53 +329,76 @@ func (s *Session) acceptedElsewhere(callID string, from types.JID) {
 // ownOtherDevice reports whether jid is a device of our own account, by its LID or its
 // phone-number JID, other than this one.
 func (s *Session) ownOtherDevice(jid types.JID) bool {
-	for _, own := range []types.JID{s.WA.Store.GetLID(), s.WA.Store.GetJID()} {
-		if !own.IsEmpty() && jid.User == own.User && jid.Server == own.Server && jid.Device != own.Device {
-			return true
+	own, this := s.ownDevice(jid)
+	return own && !this
+}
+
+// ownDevice reports whether jid is our own account, by its LID or its phone-number JID, and
+// whether it is this device of it.
+func (s *Session) ownDevice(jid types.JID) (own, this bool) {
+	for _, us := range []types.JID{s.WA.Store.GetLID(), s.WA.Store.GetJID()} {
+		if !us.IsEmpty() && jid.User == us.User && jid.Server == us.Server {
+			return true, jid.Device == us.Device
 		}
 	}
-	return false
+	return false, false
 }
 
 // NewLeg wires an incoming call (from OnIncomingCall's fn, before anything answers it)
 // as a Leg, which the session ends if another device of our account answers the call
-// before we do (acceptedElsewhere).
+// before we do (acceptedElsewhere, or a group call's roster). A call with a roster is a
+// group call's Leg (setGroup).
 func (s *Session) NewLeg(call *meowcaller.Call, rx RingConfig, log zerolog.Logger) *Leg {
-	l := wireLeg(call, rx, log, nil) // replaces track's OnEnd: the leg's end forgets the call
-	in := &incoming{call: call, leg: l}
-	l.mu.Lock()
-	l.onDone = func() { s.forget(call.ID(), in) }
-	l.mu.Unlock()
-	s.mu.Lock()
-	s.calls[call.ID()] = in
-	s.mu.Unlock()
-	return l
+	_, group := call.GroupState()
+	// The setup comes before the callbacks: the roster's replay can end the leg already.
+	return wireLeg(call, rx, log, func(l *Leg) {
+		l.incoming, l.ownOther = true, s.ownOtherDevice
+		if group {
+			l.setGroup(func(j types.JID) types.JID { return s.LID(s.WA.BackgroundEventCtx, j) })
+		}
+		in := &incoming{call: call, leg: l}
+		l.onDone = func() { s.forget(call.ID(), in) } // wireLeg replaces track's OnEnd
+		s.mu.Lock()
+		s.calls[call.ID()] = in
+		s.mu.Unlock()
+	})
 }
 
-// OnIncomingCall registers the handler for fresh 1:1 offers; stale replayed offers and
-// group offers are logged and ignored. Every offer meowcaller surfaced is tracked until it
-// ends (acceptedElsewhere). fn runs on whatsmeow's event goroutine (under its handler
-// lock), after meowcaller's preaccept: it must not block or call AddEventHandler (design
-// §5). whatsmeow handles one stanza at a time, so a NewLeg in fn runs before an accept of
-// the call is handled.
-func (s *Session) OnIncomingCall(fn func(call *meowcaller.Call, offeredAt time.Time)) {
+// OnIncomingCall registers the handler for the calls admit lets through. Every offer
+// meowcaller surfaced is tracked until it ends (acceptedElsewhere). fn runs on whatsmeow's
+// event goroutine (under its handler lock), after meowcaller's preaccept: it must not
+// block or call AddEventHandler (design §5). whatsmeow handles one stanza at a time, so a
+// NewLeg in fn runs before an accept of the call is handled.
+//
+// A group call that fn did not wire (NewLeg) is dropped from meowcaller, without a word to
+// WhatsApp: WhatsApp may offer it again, and that offer is to come here again. A 1:1 call
+// stays known there until it ends (D7).
+func (s *Session) OnIncomingCall(fn func(Offer)) {
 	s.Calls.OnIncomingCall(func(call *meowcaller.Call) {
-		s.track(call)
+		in := s.track(call)
 		_, group := call.GroupState()
-		if at, ok := s.admit(call.ID(), s.LogJID(s.WA.BackgroundEventCtx, call.Peer().ToNonAD()), group); ok {
-			fn(call, at)
+		if o, ok := s.admit(call.ID(), s.LogJID(s.WA.BackgroundEventCtx, call.Peer().ToNonAD()), group); ok {
+			o.Call = call
+			fn(o)
+		}
+		s.mu.Lock()
+		unwired := s.calls[call.ID()] == in
+		s.mu.Unlock()
+		if group && unwired {
+			call.EndLocally("not bridged")
 		}
 	})
 }
 
 // track records a call meowcaller surfaced until meowcaller ends it (or, once NewLeg wired
 // it, until its leg is done).
-func (s *Session) track(call *meowcaller.Call) {
+func (s *Session) track(call *meowcaller.Call) *incoming {
 	in := &incoming{call: call}
 	s.mu.Lock()
 	s.calls[call.ID()] = in
 	s.mu.Unlock()
 	call.OnEnd(func(string) { s.forget(call.ID(), in) })
+	return in
 }
 
 // forget drops in, the record of callID, unless a newer one replaced it.
@@ -356,28 +410,43 @@ func (s *Session) forget(callID string, in *incoming) {
 	}
 }
 
-// admit is OnIncomingCall's filter for an offer meowcaller surfaced: it consumes the
-// offer's timestamp and reports whether the offer is fresh and 1:1. peer is the caller
-// by LogJID, for the log.
-func (s *Session) admit(callID, peer string, group bool) (offeredAt time.Time, ok bool) {
+// admit is OnIncomingCall's filter for an offer meowcaller surfaced: it consumes what
+// preHandle kept of it. A stale offer, replayed after we were offline, is refused; so is a
+// group call (group: it has a roster) that cannot ring in a group's room: a voice chat, a
+// call without a group ID, one our own account started. peer is the caller by LogJID, for
+// the log. The Offer lacks its Call.
+func (s *Session) admit(callID, peer string, group bool) (o Offer, ok bool) {
 	s.mu.Lock()
-	at, known := s.offers[callID]
+	of, known := s.offers[callID]
 	delete(s.offers, callID)
 	s.mu.Unlock()
 	log := s.log.With().Str("call_id", callID).Str("peer", peer).Logger()
 	if !known {
 		log.Warn().Msg("offer timestamp unknown; treating call as fresh")
-		at = time.Now()
+		of.at = time.Now()
 	}
-	if age := time.Since(at); age > MaxOfferAge {
+	if age := time.Since(of.at); age > MaxOfferAge {
 		log.Info().Float64("age_s", age.Seconds()).Msg("ignoring stale call offer (replayed after being offline)")
-		return at, false
+		return o, false
 	}
-	if group {
-		log.Info().Msg("ignoring group call offer")
-		return at, false
+	o.At = of.at
+	if !group {
+		return o, true
 	}
-	return at, true
+	why := ""
+	switch {
+	case of.own:
+		why = "your own account started it on another device"
+	case of.lightweight:
+		why = "a voice chat (lightweight), which rings nobody"
+	case of.group.IsEmpty():
+		why = "it names no group"
+	default:
+		o.Group = of.group
+		return o, true
+	}
+	log.Info().Str("why", why).Msg("ignoring group call offer")
+	return o, false
 }
 
 // ErrNotOnWhatsApp is Resolve's error for a number without a WhatsApp account.

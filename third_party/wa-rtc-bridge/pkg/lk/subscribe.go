@@ -25,6 +25,7 @@ type remotePublication interface {
 	SID() string
 	Identity() string // its participant's
 	Kind() lksdk.TrackKind
+	IsMuted() bool
 	SetSubscribed(subscribed bool) error
 	// Each setter sends all of the track's settings: the quality and the enabled state.
 	SetVideoQuality(quality livekit.VideoQuality) error
@@ -42,9 +43,11 @@ type sdkPublication struct {
 func (p sdkPublication) Identity() string { return p.rp.Identity() }
 
 // remoteRoom is what the subscriptions read of the SDK room (an interface so tests can
-// fake it): the remote publications it lists now, and whether it is connected.
+// fake it): the remote publications and participants it lists now, and whether it is
+// connected.
 type remoteRoom interface {
 	publications() []remotePublication
+	identities() []string
 	connected() bool
 }
 
@@ -59,6 +62,14 @@ func (s sdkRemote) publications() []remotePublication {
 				out = append(out, sdkPublication{p, rp})
 			}
 		}
+	}
+	return out
+}
+
+func (s sdkRemote) identities() []string {
+	var out []string
+	for _, rp := range s.GetRemoteParticipants() {
+		out = append(out, rp.Identity())
 	}
 	return out
 }

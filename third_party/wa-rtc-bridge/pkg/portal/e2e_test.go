@@ -349,8 +349,8 @@ func (x *e2eHub) idle(t *testing.T, room id.RoomID, timeout time.Duration) {
 func (x *e2eHub) offer(t *testing.T, callID string, peer types.JID, video bool) *e2eLeg {
 	leg := newE2ELeg(x.sess.clip)
 	t.Cleanup(leg.close)
-	x.h.offer(x.l, offer{callID: callID, peer: peer, video: video, at: time.Now(),
-		newLeg: func(zerolog.Logger) bridge.InboundLeg { return leg }})
+	x.h.offer(x.l, offer{callID: callID, chat: peer, video: video, at: time.Now(),
+		newLeg: func(zerolog.Logger) inboundLeg { return leg }})
 	return leg
 }
 
@@ -359,7 +359,7 @@ func (e *e2eEnv) testInboundAudio(t *testing.T, x *e2eHub) {
 	memberBefore := e.stateEventID(t, room.ID, event.StateMember.Type, string(room.Ghost))
 	start := time.Now()
 	leg := x.offer(t, "E2E-IN-1", room.Peer, false)
-	if !x.h.Bridged("E2E-IN-1") {
+	if !x.h.Bridged(loginA, "E2E-IN-1") {
 		t.Fatal("offer not recorded as bridged")
 	}
 	ring := e.waitRing(t, start)
@@ -760,7 +760,7 @@ func (e *e2eEnv) testSettingOff(t *testing.T, x *e2eHub) {
 	e.setting(t, x, "off")
 	start := time.Now()
 	x.offer(t, "E2E-IN-OFF", room.Peer, false)
-	if x.h.Bridged("E2E-IN-OFF") {
+	if x.h.Bridged(loginA, "E2E-IN-OFF") {
 		t.Error("the offer was bridged")
 	}
 	if line := e.lastLine(t, "not bridged; it keeps ringing on the phones"); line["why"] != "calls are off for this account" {
@@ -1219,7 +1219,7 @@ type e2eLeg struct {
 	stop     chan struct{}
 
 	mu       sync.Mutex
-	log      []string // "answer", "reject", "hangup <reason>", "play nil"
+	log      []string // "answer", "reject", "drop", "hangup <reason>", "play nil"
 	answered bool
 	rec      []float32
 	reason   string
@@ -1343,7 +1343,15 @@ func (l *e2eLeg) pickUp() {
 }
 func (l *e2eLeg) Accepted() <-chan struct{} { return l.accepted }
 func (l *e2eLeg) Reject() error             { l.record("reject"); l.end("rejected"); return nil }
-func (l *e2eLeg) Ready() <-chan struct{}    { return l.ready }
+func (l *e2eLeg) EndLocally(reason string) bool {
+	if l.EndReason() != "" {
+		return false
+	}
+	l.record("drop")
+	l.end(reason)
+	return true
+}
+func (l *e2eLeg) Ready() <-chan struct{} { return l.ready }
 
 // Refused is wa.Leg's: WhatsApp's server refused the offer ("server:<code>").
 func (l *e2eLeg) Refused() bool { return strings.HasPrefix(l.EndReason(), "server:") }

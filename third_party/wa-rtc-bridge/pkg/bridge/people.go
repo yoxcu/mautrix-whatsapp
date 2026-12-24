@@ -40,8 +40,8 @@ type Person interface {
 	Return()
 }
 
-// PeopleTarget is a leg that can show a call's people (matrixCall); Connect hands it a
-// PeopleSource's. Without a way to join as them (Matrix.WithPeople) it does nothing.
+// PeopleTarget is a leg that can show a call's people (matrixCall); it gets a PeopleSource's
+// at the answer (callState.bridged). Without a way to join as them (Matrix.WithPeople) it does nothing.
 type PeopleTarget interface {
 	ShowPeople(People) // until the leg's Hangup; never waits for the network
 	// RoomMember says that user joined the room, or is not joined in it any more: a person

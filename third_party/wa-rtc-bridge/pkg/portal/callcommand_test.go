@@ -183,7 +183,7 @@ func TestCallCommandRefused(t *testing.T) {
 		{name: "not the owner", kind: "not_owner", reply: replyNotOwner.text, sender: carol},
 		{name: "late answer", kind: "call_ended", reply: noticeCallEnded.text, setup: func(e *env) {
 			e.h.mu.Lock()
-			e.h.late[roomA] = time.Now().Add(time.Minute)
+			e.h.late[roomA] = lateJoin{until: time.Now().Add(time.Minute)}
 			e.h.mu.Unlock()
 		}},
 		{name: "setting unreadable", kind: "setting_unreadable", reply: noticeSettingUnreadable.text,
