@@ -79,7 +79,7 @@ func TestCallsConfigUpgrade(t *testing.T) {
 	full := up.MergeUpgraders(base, &up.ProxyUpgrader{Target: upgrader, Prefix: []string{"network"}})
 	// The example's group_calls.users is an empty list, not a missing one.
 	noGroups := portal.GroupCalls{Users: []id.UserID{}}
-	defaults := portal.Config{RingRecipientWorkaround: true, RingRecipientPulse: portal.DefaultRingRecipientPulse,
+	defaults := portal.Config{RingRecipientWorkaround: true, RingRecipientPulse: portal.DefaultRingRecipientPulse, HoldPauseMedia: true,
 		GroupCalls: noGroups}
 	mine := strings.Replace(upstreamExampleConfig, "os_name: Mautrix-WhatsApp bridge", "os_name: mine", 1)
 	if mine == upstreamExampleConfig {
@@ -91,13 +91,13 @@ func TestCallsConfigUpgrade(t *testing.T) {
 	}{
 		{"before the fork", mine, defaults},
 		{"set", mine + "calls:\n    enabled: true\n    ring_recipient_pulse: 3s\n",
-			portal.Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: 3 * time.Second,
+			portal.Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: 3 * time.Second, HoldPauseMedia: true,
 				GroupCalls: noGroups}},
 		{"workaround off", mine + "calls:\n    enabled: true\n    ring_recipient_workaround: false\n",
-			portal.Config{Enabled: true, RingRecipientPulse: portal.DefaultRingRecipientPulse, GroupCalls: noGroups}},
+			portal.Config{Enabled: true, RingRecipientPulse: portal.DefaultRingRecipientPulse, HoldPauseMedia: true, GroupCalls: noGroups}},
 		{"group calls", mine + "calls:\n    enabled: true\n    group_calls:\n        users: ['@bob:example.com']\n" +
 			"        multi: true\n        video: true\n",
-			portal.Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: portal.DefaultRingRecipientPulse,
+			portal.Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: portal.DefaultRingRecipientPulse, HoldPauseMedia: true,
 				GroupCalls: portal.GroupCalls{Users: []id.UserID{"@bob:example.com"}, Multi: true, Video: true}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
