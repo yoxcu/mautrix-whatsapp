@@ -19,7 +19,8 @@ package connector
 // The glue between mautrix-whatsapp and wa-rtc-bridge's call layer (pkg/portal), which
 // bridges 1:1 WhatsApp voice and video calls into the DM portals and, from a group
 // portal's `call` command, WhatsApp group voice calls (m8-plan D43-D65), whose people join
-// as their ghosts (m8b-plan). Everything here is
+// as their ghosts (m8b-plan), and rings a group portal for one that someone else starts
+// (D76). Everything here is
 // reached from the one-line hooks tagged "wa-rtc-bridge" in the upstream files; with
 // network.calls.enabled false the hub is nil and every hook does what upstream does.
 
@@ -204,20 +205,26 @@ type callResolver struct {
 
 var _ portal.Resolver = callResolver{}
 
-// Inbound finds the portal of the login's chat with an offer's caller: the chat
-// handleWACallStart posts its notice in, since the offer's LID-PN mapping is stored
-// before either runs.
-func (r callResolver) Inbound(ctx context.Context, login portal.LoginKey, peer types.JID) (*portal.Room, error) {
+// Inbound finds the portal of the login's chat with an offer's caller, or of a group call's
+// group (D76): the chat handleWACallStart posts its notice in, since the offer's LID-PN
+// mapping is stored before either runs. A group portal is refused as Outbound's for the
+// login's user; the call stays this login's, also when that user has another one in the group.
+func (r callResolver) Inbound(ctx context.Context, login portal.LoginKey, chat types.JID) (*portal.Room, error) {
 	ul, w, err := r.login(login)
 	if err != nil {
 		return nil, err
 	}
-	key := w.makeWAPortalKey(w.maybeConvertJIDToLID(ctx, peer.ToNonAD()))
+	key := w.makeWAPortalKey(w.maybeConvertJIDToLID(ctx, chat.ToNonAD()))
 	p, err := r.wa.Bridge.GetExistingPortalByKey(ctx, key)
 	if err != nil {
 		return nil, err
 	}
-	room, err := r.room(p, ul)
+	var room *portal.Room
+	if p != nil && p.RoomType != database.RoomTypeDM {
+		room, _, err = r.group(ctx, p, ul.UserMXID)
+	} else {
+		room, err = r.room(p, ul)
+	}
 	if err != nil {
 		return nil, err
 	} else if room == nil {

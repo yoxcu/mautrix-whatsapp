@@ -695,6 +695,67 @@ func TestResolverOutbound(t *testing.T) {
 	}
 }
 
+// TestResolverInbound: an offer's chat is the caller's DM portal or, for a group call (D76),
+// the group's portal, the login's own with split_portals, with Outbound's refusals for the
+// login's user. A chat without a portal, or with one that is no group, is ErrNoPortal: the
+// hub's Room is never nil without an error.
+func TestResolverInbound(t *testing.T) {
+	f := newResolverFixture(t, portal.Config{})
+	ctx := context.Background()
+	r := callResolver{wa: f.wa, mc: f.wa.Bridge.Matrix.(*matrix.Connector)}
+	jid := func(s string) types.JID { return types.NewJID(s, types.GroupServer) }
+	var aliceLogin portal.LoginKey
+	for _, l := range f.wa.Bridge.GetAllCachedUserLogins() {
+		if l.UserMXID == alice {
+			aliceLogin = portal.LoginKey(l.ID)
+		}
+	}
+	group := func(room id.RoomID, chat types.JID) *portal.Room {
+		return &portal.Room{ID: room, Owner: bob, Peer: chat, Name: "Gamma group " + string(room)}
+	}
+	for _, tc := range []struct {
+		name  string
+		split bool
+		login portal.LoginKey
+		chat  types.JID
+		want  *portal.Room
+		err   error
+	}{
+		{name: "caller", chat: f.dm,
+			want: &portal.Room{ID: "!dm:example.com", Ghost: "@whatsapp_lid-100000000000001:example.com", Owner: bob, Peer: f.dm}},
+		{name: "caller's device", chat: types.JID{User: f.dm.User, Device: 3, Server: types.HiddenUserServer},
+			want: &portal.Room{ID: "!dm:example.com", Ghost: "@whatsapp_lid-100000000000001:example.com", Owner: bob, Peer: f.dm}},
+		{name: "unknown caller", chat: types.NewJID("100000000000002", types.HiddenUserServer), err: portal.ErrNoPortal},
+		{name: "group", chat: f.group, want: group("!group:example.com", f.group)},
+		{name: "group, split", split: true, chat: jid("120363000000000002"),
+			want: group("!split:example.com", jid("120363000000000002"))},
+		{name: "group without a portal", chat: jid("120363000000000099"), err: portal.ErrNoPortal},
+		{name: "group, another login", login: aliceLogin, chat: f.group, err: portal.ErrNoLogin},
+		{name: "shared", chat: jid("120363000000000003"), err: portal.ErrSharedPortal},
+		{name: "shared, the other login", login: aliceLogin, chat: jid("120363000000000003"), err: portal.ErrSharedPortal},
+		{name: "relay", chat: jid("120363000000000004"), err: portal.ErrSharedPortal},
+		{name: "community space", chat: jid("120363000000000005"), err: portal.ErrNoPortal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.wa.Bridge.Config.SplitPortals = tc.split
+			login := tc.login
+			if login == "" {
+				login = portal.LoginKey(f.bob)
+			}
+			room, err := r.Inbound(ctx, login, tc.chat)
+			if !errors.Is(err, tc.err) || (tc.err == nil) != (err == nil) {
+				t.Fatalf("error %v, want %v", err, tc.err)
+			}
+			if !reflect.DeepEqual(room, tc.want) {
+				t.Errorf("Inbound = %+v, want %+v", room, tc.want)
+			}
+		})
+	}
+	if _, err := r.Inbound(ctx, "nobody", f.group); err == nil || errors.Is(err, portal.ErrNoPortal) {
+		t.Errorf("a login that is not loaded is %v", err)
+	}
+}
+
 // members is the appservice's state store, as far as Member reads it.
 type members struct {
 	appservice.StateStore
