@@ -545,6 +545,14 @@ func (l *fakeLeg) end(reason string) {
 
 func (l *fakeLeg) accept() { close(l.accepted) }
 
+func (l *fakeLeg) PauseMedia(paused bool) {
+	if paused {
+		l.record("pause")
+	} else {
+		l.record("resume")
+	}
+}
+
 func (l *fakeLeg) Play(media.Source)         {}
 func (l *fakeLeg) AudioOut() media.Source    { return l.out }
 func (l *fakeLeg) Done() <-chan struct{}     { return l.done }
@@ -577,7 +585,8 @@ type fakeCall struct {
 	room   id.RoomID
 	key    string
 	out    media.Source
-	hangup func() // runs at the start of Hangup, if set (may block)
+	hangup func()       // runs at the start of Hangup, if set (may block)
+	lost   *atomic.Bool // env.lost
 
 	done     chan struct{}
 	once     sync.Once
@@ -599,6 +608,8 @@ func (c *fakeCall) ConnectMedia(context.Context, media.VideoCodec) error {
 }
 func (c *fakeCall) Bound() <-chan struct{}    { return nil }
 func (c *fakeCall) Heard() <-chan struct{}    { return nil }
+func (c *fakeCall) HungUp(string) bool        { return !c.lost.Load() }
+func (c *fakeCall) Hangups() <-chan struct{}  { return nil }
 func (c *fakeCall) Stats() bridge.MatrixStats { return bridge.MatrixStats{} }
 func (c *fakeCall) Ring(ctx context.Context, lifetime time.Duration) (id.EventID, error) {
 	ring, err := rtc.Ring(ctx, c.cli, c.room, "$ghostmember", []id.UserID{owner}, lifetime, rtc.IntentAudio)
@@ -651,6 +662,8 @@ type env struct {
 	// beforeJoin, if set, runs in the ghost's join before its membership is sent.
 	beforeJoin func()
 	hangup     func() // becomes every ghost call's hangup hook
+	// lost: whoever leaves a call lost the connection; false: they hang up.
+	lost atomic.Bool
 }
 
 type syncBuffer struct {
@@ -783,7 +796,7 @@ func (e *env) ghostJoin(ctx context.Context, cli *mautrix.Client, room id.RoomID
 		rtc.MemberContent(cli.UserID, cli.DeviceID, "https://lk.hs", room, rtc.IntentAudio)); err != nil {
 		return nil, err
 	}
-	c := &fakeCall{joinOptions: o, cli: cli, room: room, key: key, out: media.NewMixer(), hangup: e.hangup,
+	c := &fakeCall{joinOptions: o, cli: cli, room: room, key: key, out: media.NewMixer(), hangup: e.hangup, lost: &e.lost,
 		done: make(chan struct{})}
 	e.calls <- c
 	return c, nil

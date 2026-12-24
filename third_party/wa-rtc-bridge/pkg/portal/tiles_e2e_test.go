@@ -225,7 +225,7 @@ func (e *e2eEnv) attend(t *testing.T, cli *mautrix.Client, room id.RoomID, devic
 	}
 	var once sync.Once
 	ear.leave = func() {
-		once.Do(func() { e.rawLeaveAs(t, cli, room, key); ear.room.Close() })
+		once.Do(func() { e.rawLost(t, cli, room, key); ear.room.Close() })
 	}
 	t.Cleanup(ear.leave)
 	if err := ear.room.Publish(context.WithoutCancel(t.Context()), "e2e", media.NewClip(e2eSine(hz), true), media.RealClock{}); err != nil {
@@ -524,6 +524,8 @@ func TestE2ETiles(t *testing.T) {
 	t.Run("cameras: each on its tile, six at once", func(t *testing.T) { e.testPeopleCameras(t, x) })
 	t.Run("a killed tile connection", func(t *testing.T) { e.testTileLost(t, x) })
 	t.Run("a ghost leaves the room", func(t *testing.T) { e.testGhostLeaves(t, x) })
+	t.Run("your connection lost and back: the tiles stay", func(t *testing.T) { e.testTilesHeld(t, x) })
+	t.Run("your connection lost and back in a video call: the cameras", func(t *testing.T) { e.testCamerasHeld(t, x) })
 	t.Run("burst: people come and go", func(t *testing.T) { e.testTileBurst(t, x) })
 	t.Run("detach with 31 tiles, one of them stuck", func(t *testing.T) { e.testTileStuck(t, x, f) })
 	x.h.Detach(x.l.key)
@@ -1106,10 +1108,101 @@ func (e *e2eEnv) testGhostLeaves(t *testing.T, x *e2eHub) {
 		t.Fatal(err)
 	}
 	member(true)
-	e.rawLeaveAs(t, ghost, room, rtc.StateKey(ghost.UserID, GhostDevice, "10"))
+	e.rawLost(t, ghost, room, rtc.StateKey(ghost.UserID, GhostDevice, "10"))
 	r.end(t, 3, 1, 1)
 	if l := e.callOverLine(t, r.start); e2eCount(l["tiles_lost"]) != 1 {
 		t.Errorf("call over %v, want tiles_lost 1", l)
+	}
+}
+
+// testTilesHeld: your membership ends without a goodbye in LiveKit, and 5 s later it is back
+// (D75). The call is held, and everyone's tile and voice stay as they are.
+func (e *e2eEnv) testTilesHeld(t *testing.T, x *e2eHub) {
+	r := e.tilesCall(t, x, 3)
+	for i := range 3 {
+		r.onTile(t, i, 20*time.Second)
+	}
+	r.hides(t, 4*time.Second)
+	room, lost := e.rooms["G"].ID, time.Now()
+	e.rawLost(t, e.human, room, rtc.StateKey(e.human.UserID, "E2ERAW", "10"))
+	r.clean(t, 5*time.Second, upTo(3), nil)
+	e.rawJoinAs(t, e.human, room, "E2ERAW")
+	r.clean(t, 4*time.Second, upTo(3), nil)
+	r.lost(t, upTo(3), lost.Add(-time.Second), 500*time.Millisecond)
+	r.end(t, 3, 0, 1)
+	if l := e.callOverLine(t, r.start); e2eCount(l["tiles_lost"]) != 0 || l["holds"] == nil || l["reason"] != "everyone left the Matrix call" {
+		t.Errorf("call over %v, want no lost tile, a hold and the hangup", l)
+	}
+}
+
+// testCamerasHeld: testTilesHeld in a `!wa call video` with your camera and three people's on
+// (D73, D74), one of them turned. During the hold WhatsApp gets no frame of yours, also when your
+// camera is back before your membership; after it your picture starts at a key frame. The people
+// keep their places: who still watches one sees no gap, and who comes back gets a picture.
+func (e *e2eEnv) testCamerasHeld(t *testing.T, x *e2eHub) {
+	const turned = 0
+	x.sess.mu.Lock()
+	x.sess.film = func(i int) [][]byte { return e2evideo.ColourClip(t, i+1, i == turned) }
+	x.sess.mu.Unlock()
+	defer func() { x.sess.mu.Lock(); x.sess.film = nil; x.sess.mu.Unlock() }()
+	r := e.tilesCall(t, x, 3, "video")
+	shown := &r.leg.shown
+	r.people[turned].SetOrientation(1)
+	for i, who := range r.people {
+		r.onTile(t, i, 20*time.Second)
+		who.Start(false)
+	}
+	r.hides(t, 5*time.Second)
+	watches := e.view(t, e.ghostID(1), "WATCHES")
+	watches.shows(t, r.start, 1, 320, 240, 10*time.Second)
+	cam := e.camera(t, e.human, "E2ECAM")
+	e2evideo.Wait(t, "bob's camera on WhatsApp", 15*time.Second, func() bool { return len(shown.Units()) > e2evideo.FPS })
+
+	room := e.rooms["G"].ID
+	e.rawLost(t, e.human, room, rtc.StateKey(e.human.UserID, "E2ERAW", "10"))
+	e2evideo.Wait(t, "the hold", 5*time.Second, r.leg.pause.is)
+	held := time.Now()
+	time.Sleep(2 * time.Second)
+	cam.Leave()
+	e2evideo.Wait(t, "our camera off", 5*time.Second, func() bool {
+		s := shown.StatesSince(held)
+		return len(s) > 0 && !s[len(s)-1].On
+	})
+	time.Sleep(2 * time.Second)
+	cam = e.camera(t, e.human, "E2ECAM")
+	e2evideo.Wait(t, "the new camera's subscription", 10*time.Second, func() bool { return cam.Subscriptions() > 0 })
+	time.Sleep(2 * time.Second)
+	if n := len(shown.UnitsSince(held.Add(100 * time.Millisecond))); n != 0 || !r.leg.pause.is() {
+		t.Errorf("%d frames went to WhatsApp during the hold; paused %v", n, r.leg.pause.is())
+	}
+
+	back := time.Now()
+	e.rawJoinAs(t, e.human, room, "E2ERAW")
+	e2evideo.Wait(t, "bob's camera on WhatsApp again", 10*time.Second, func() bool { return len(shown.UnitsSince(back)) > e2evideo.FPS })
+	first := shown.UnitsSince(back)[0]
+	if !first.Key() {
+		t.Error("bob's picture does not start at a key frame")
+	}
+	t.Logf("MEASURED held for %.1f s; bob's picture is back %v after his membership was sent", back.Sub(held).Seconds(),
+		first.At.Sub(back).Round(time.Millisecond))
+	for i, size := range [][2]int{{240, 320}, {320, 240}, {320, 240}} {
+		v := e.view(t, e.ghostID(i), fmt.Sprintf("BACK%d", i))
+		joined := time.Now() // which may take the viewer's own LiveKit client 5 s (JoinWatching)
+		at := v.shows(t, back, i, size[0], size[1], 10*time.Second)
+		t.Logf("MEASURED a new viewer sees person %d's camera %v after joining", i, at.Sub(joined).Round(time.Millisecond))
+	}
+	at, gap := held, time.Duration(0)
+	for _, u := range watches.UnitsSince(held) {
+		gap, at = max(gap, u.At.Sub(at)), u.At
+	}
+	if gap = max(gap, time.Since(at)); gap > time.Second {
+		t.Errorf("the camera of someone still watched stopped for %v", gap)
+	}
+	cam.Leave()
+	r.end(t, 3, 0, 1)
+	l := e.callOverLine(t, r.start)
+	if e2eCount(l["holds"]) != 1 || e2eCount(l["tiles_lost"]) != 0 || e2eCount(l["tiles_cameras"]) != 3 || e2eCount(l["tiles_cameras_waited"]) != 0 {
+		t.Errorf("call over %v, want one hold, no lost tile and three cameras, none waiting", l)
 	}
 }
 

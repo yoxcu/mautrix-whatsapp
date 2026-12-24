@@ -44,6 +44,8 @@ func (r *tiledRoom) Present(context.Context) (map[string]rtc.CallMember, error) 
 }
 func (r *tiledRoom) Bound() <-chan struct{}    { return r.bound }
 func (r *tiledRoom) Heard() <-chan struct{}    { return nil }
+func (r *tiledRoom) HungUp(string) bool        { return true }
+func (r *tiledRoom) Hangups() <-chan struct{}  { return nil }
 func (r *tiledRoom) Stats() bridge.MatrixStats { return bridge.MatrixStats{} }
 
 func (r *tiledRoom) ShowPeople(p bridge.People) {

@@ -309,7 +309,7 @@ func (e *e2eEnv) newHub(t *testing.T, newClient func(id.UserID) *mautrix.Client,
 	if kv == nil {
 		kv = e.kv
 	}
-	h := New(Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse,
+	h := New(Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse, HoldPauseMedia: true,
 		GroupCalls: e.groupCalls},
 		Deps{NewClient: newClient, Bot: e.botID, Resolver: e.res, KV: kv, HTTP: hc, CommandPrefix: "!wa"},
 		e.log.With().Str("component", "calls").Logger())
@@ -1216,6 +1216,7 @@ func (s *e2eSession) dialled(t *testing.T, timeout time.Duration) *e2eLeg {
 type e2eLeg struct {
 	*e2evideo.Source
 	shown    e2evideo.Capture
+	pause    videoPause
 	say      media.Source
 	people   *e2ePeople // a group call's; else nil
 	tx       media.Switch
@@ -1319,8 +1320,51 @@ func (l *e2eLeg) Play(src media.Source) {
 }
 func (l *e2eLeg) AudioOut() media.Source { return l }
 func (l *e2eLeg) VideoIn(requestKeyframe func()) media.VideoSink {
-	return l.shown.VideoIn(requestKeyframe)
+	l.pause.sink = l.shown.VideoIn(requestKeyframe)
+	return &l.pause
 }
+
+// PauseMedia is meowcaller's for our video (its SetMediaPaused); the voice we play is
+// recorded all the time, as wa.Leg pulls it.
+func (l *e2eLeg) PauseMedia(paused bool) {
+	if l.pause.set(paused) {
+		l.shown.Ask()
+	}
+}
+
+// videoPause loses the frames of a pause, and those after it up to an IDR.
+type videoPause struct {
+	sink media.VideoSink
+
+	mu           sync.Mutex
+	paused, lost bool // lost: frames were, and no IDR came since
+}
+
+// set reports whether an IDR is to be asked for now.
+func (p *videoPause) set(paused bool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.paused = paused
+	return !paused && p.lost
+}
+
+func (p *videoPause) is() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.paused
+}
+
+func (p *videoPause) WriteVideo(f media.VideoFrame) {
+	p.mu.Lock()
+	p.lost = p.paused || p.lost && !f.Key()
+	lost := p.lost
+	p.mu.Unlock()
+	if !lost {
+		p.sink.WriteVideo(f)
+	}
+}
+
+func (p *videoPause) SetVideoActive(on bool) { p.sink.SetVideoActive(on) }
 
 // ReadPCM is AudioOut: the far side's tone once answered.
 func (l *e2eLeg) ReadPCM(dst []float32) bool {
@@ -1463,7 +1507,7 @@ func (e *e2eEnv) rawJoinAs(t *testing.T, cli *mautrix.Client, room id.RoomID, de
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { e.rawLeaveAs(t, cli, room, key) })
+	t.Cleanup(func() { e.rawLost(t, cli, room, key) })
 	return key, resp.EventID
 }
 
@@ -1471,7 +1515,17 @@ func (e *e2eEnv) rawLeave(t *testing.T, room id.RoomID, key string) {
 	e.rawLeaveAs(t, e.human, room, key)
 }
 
+// rawLeaveAs ends rawJoinAs's membership as a hangup: the participant leaves LiveKit first.
 func (e *e2eEnv) rawLeaveAs(t *testing.T, cli *mautrix.Client, room id.RoomID, key string) {
+	t.Helper()
+	device := strings.TrimSuffix(strings.TrimPrefix(key, "_"+string(cli.UserID)+"_"), "_m.call")
+	sfu := e.sfu(t, cli, room, id.DeviceID(device))
+	e2evideo.HangUp(t, sfu.URL, sfu.JWT)
+	e.rawLost(t, cli, room, key)
+}
+
+// rawLost ends a membership as the homeserver does for a client it lost.
+func (e *e2eEnv) rawLost(t *testing.T, cli *mautrix.Client, room id.RoomID, key string) {
 	if _, err := cli.SendStateEvent(context.Background(), room, rtc.CallMemberEventType, key, map[string]any{}); err != nil {
 		t.Error(err)
 	}
@@ -1660,6 +1714,7 @@ func (e *e2eEnv) recording(t *testing.T, dir string) []float32 {
 
 // e2eLKTest is lk-test running as bob.
 type e2eLKTest struct {
+	cmd  *exec.Cmd
 	log  string
 	done chan error
 }
@@ -1695,7 +1750,7 @@ func (e *e2eEnv) lkTestIn(t *testing.T, room id.RoomID, password string, tone in
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	l := &e2eLKTest{log: logf.Name(), done: make(chan error, 1)}
+	l := &e2eLKTest{log: logf.Name(), cmd: cmd, done: make(chan error, 1)}
 	go func() { l.done <- cmd.Wait(); logf.Close() }()
 	t.Cleanup(func() { cmd.Process.Kill() })
 	return l

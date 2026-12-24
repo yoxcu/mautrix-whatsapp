@@ -1051,20 +1051,8 @@ func (e *e2eEnv) testRotateVideo(t *testing.T) {
 // identity). It sends no call.member: the bridge does not count it as in the call.
 func (e *e2eEnv) subscribe(t *testing.T, device id.DeviceID) *e2evideo.Subscriber {
 	t.Helper()
-	cli, err := mautrix.NewClient(e.hs, e.human.UserID, e.human.AccessToken)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cli.DeviceID = device
-	svc, err := rtc.ServiceURL(t.Context(), cli)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sfu, err := rtc.GetSFU(t.Context(), &http.Client{}, cli, svc, e.room)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return e2evideo.Join(t, sfu.URL, sfu.JWT, e.log.With().Str("leg", string(device)).Logger())
+	url, token := e.sfuAs(t, device)
+	return e2evideo.Join(t, url, token, e.log.With().Str("leg", string(device)).Logger())
 }
 
 // botIdentity is the bot's LiveKit identity (lk-jwt: user:device).
@@ -1686,11 +1674,20 @@ func (e *e2eEnv) rawJoin(t *testing.T) string {
 		rtc.MemberContent(e.human.UserID, "E2ERAW", svc, e.room, rtc.IntentAudio)); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { e.rawLeave(t, key) })
+	t.Cleanup(func() { e.rawLost(t, key) })
 	return key
 }
 
+// rawLeave ends rawJoin's membership as a hangup: the participant leaves LiveKit first.
 func (e *e2eEnv) rawLeave(t *testing.T, key string) {
+	t.Helper()
+	url, token := e.sfuAs(t, "E2ERAW")
+	e2evideo.HangUp(t, url, token)
+	e.rawLost(t, key)
+}
+
+// rawLost ends a membership as the homeserver does for a client it lost.
+func (e *e2eEnv) rawLost(t *testing.T, key string) {
 	if _, err := e.human.SendStateEvent(context.Background(), e.room, rtc.CallMemberEventType, key, map[string]any{}); err != nil {
 		t.Error(err)
 	}
@@ -1766,6 +1763,20 @@ type e2eWA struct {
 	rec      []float32
 	reason   string
 	closed   bool
+	paused   []time.Time // PauseMedia's calls: a pause, a resume, and so on
+}
+
+// PauseMedia is not in log: a hangup whose leave comes first pauses for its milliseconds.
+func (w *e2eWA) PauseMedia(bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.paused = append(w.paused, time.Now())
+}
+
+func (w *e2eWA) pauses() []time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Clone(w.paused)
 }
 
 func newE2EWA(clip [][]byte) *e2eWA {

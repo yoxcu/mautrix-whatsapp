@@ -36,7 +36,7 @@ func (e *e2eEnv) rawJoinIntent(t *testing.T, room id.RoomID, intent rtc.Intent) 
 		rtc.MemberContent(e.human.UserID, "E2ERAW", svc, room, intent)); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { e.rawLeave(t, room, key) })
+	t.Cleanup(func() { e.rawLost(t, e.human, room, key) })
 	return key
 }
 

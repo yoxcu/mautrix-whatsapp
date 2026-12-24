@@ -94,11 +94,11 @@ func TestCallMembers(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]CallMember{
-		key:                          {Sender: bot, Timestamp: t0, Active: true},
-		"_@alice:hs_ALICEDEV_m.call": {Sender: "@alice:hs", Timestamp: t0, Active: true},
+		key:                          {Sender: bot, Timestamp: t0, Active: true, Identity: string(bot) + ":WARTCBRIDGE"},
+		"_@alice:hs_ALICEDEV_m.call": {Sender: "@alice:hs", Timestamp: t0, Active: true, Identity: "@alice:hs:ALICEDEV"},
 		"_@bob:hs_BOBDEV_m.call":     {Sender: "@bob:hs", Timestamp: t0},
-		"_@carol:hs_CAROLDEV_m.call": {Sender: "@carol:hs", Timestamp: t0},
-		"_@dave:hs_DAVEDEV_m.call":   {Sender: "@dave:hs", Timestamp: t0},
+		"_@carol:hs_CAROLDEV_m.call": {Sender: "@carol:hs", Timestamp: t0, Identity: "@carol:hs:ALICEDEV"},
+		"_@dave:hs_DAVEDEV_m.call":   {Sender: "@dave:hs", Timestamp: t0, Identity: "@dave:hs:ALICEDEV"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)

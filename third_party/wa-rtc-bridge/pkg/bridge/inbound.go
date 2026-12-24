@@ -134,8 +134,7 @@ func (in *inbound) endNotice() (kind, text string) {
 	case in.leg.EndReason() == AnsweredElsewhere:
 		return "answered_elsewhere", fmt.Sprintf("%s call from %s answered on another device", in.o.Network.Name, in.o.Peer)
 	case in.answered():
-		return "end_answered", fmt.Sprintf("%s call from %s ended after %s", in.o.Network.Name, in.o.Peer,
-			minSec(in.out.Ended.Sub(in.out.Answered)))
+		return "end_answered", fmt.Sprintf("%s call from %s %s", in.o.Network.Name, in.o.Peer, in.endedAfter())
 	case in.out.Result == Declined:
 		return "declined", "Declined " + in.o.Network.Name + " call from " + in.o.Peer
 	case in.out.Result == Failed:

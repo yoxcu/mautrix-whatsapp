@@ -101,6 +101,7 @@ type fakeCall struct {
 	calls                                []string
 	localVideo, active, keyframeRequired bool
 	gate, sendGated                      bool // the engine's videoGate (our 11 waits), the sender's
+	paused                               bool // SetMediaPaused's last
 	packets                              []packet
 }
 
@@ -151,6 +152,18 @@ func (f *fakeCall) IsVideo() bool                     { return f.video }
 func (f *fakeCall) Receive(sink meowcaller.AudioSink) { f.sink = sink }
 func (f *fakeCall) OnParticipantAudio(fn func(meowcaller.ParticipantAudioFrame)) {
 	f.onVoice = fn
+}
+
+// SetMediaPaused loses our video while paused, and asks at the end for the IDR an open
+// sender then waits for (mc's mediaResumed).
+func (f *fakeCall) SetMediaPaused(paused bool) {
+	f.mu.Lock()
+	ask := f.paused && !paused && f.active && !f.sendGated && f.keyframeRequired
+	f.paused = paused
+	f.mu.Unlock()
+	if ask {
+		f.onKeyframe()
+	}
 }
 func (f *fakeCall) AcceptVideo() error {
 	if f.acceptBlock != nil {
@@ -220,6 +233,10 @@ func (f *fakeCall) SendVideoWithDuration(au []byte, d time.Duration) error {
 		return errors.New("meowcaller: call has no active video media")
 	}
 	key := rtp.AUHasIDR(au)
+	if f.paused {
+		f.keyframeRequired = true
+		return nil // lost, silently
+	}
 	if !f.active || f.sendGated || (f.keyframeRequired && !key) {
 		return nil // dropped, silently
 	}
@@ -531,6 +548,17 @@ func TestLegRefused(t *testing.T) {
 		}
 		if got := l.Refused(); got != want {
 			t.Errorf("end %q: Refused() = %v, want %v", reason, got, want)
+		}
+	}
+}
+
+// PauseMedia is the call's; what the leg plays stays connected.
+func TestLegPauseMedia(t *testing.T) {
+	f := &fakeCall{}
+	var leg bridge.Pausable = newLeg(f, DefaultRing, zerolog.Nop())
+	for _, paused := range []bool{true, false} {
+		if leg.PauseMedia(paused); f.paused != paused {
+			t.Errorf("PauseMedia(%v): the call's media is paused %v", paused, f.paused)
 		}
 	}
 }
