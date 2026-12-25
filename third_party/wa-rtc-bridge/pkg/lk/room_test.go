@@ -2,7 +2,10 @@ package lk
 
 import (
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -280,5 +283,35 @@ func TestReaderReplacedAndUnsubscribed(t *testing.T) {
 	r.closed = true
 	if late, _ := newReader(RemoteTrack{TrackSID: "TR_C"}, newFakeSource(nil), nil); r.add(late) {
 		t.Fatal("a closed room took a reader")
+	}
+}
+
+// A server that refuses the token because the room is gone is ErrNoRoom, told from every
+// other refusal. This pins the SDK's error for a 404, which it does not export.
+func TestJoinNoRoom(t *testing.T) {
+	SetSDKLogger(zerolog.Nop())
+	for name, tt := range map[string]struct {
+		join, validate int
+		noRoom         bool
+	}{
+		"the room is gone":                    {http.StatusNotFound, http.StatusNotFound, true},
+		"created again before the validation": {http.StatusNotFound, http.StatusOK, true},
+		"the token is refused":                {http.StatusUnauthorized, http.StatusUnauthorized, false},
+		"the server is not available":         {http.StatusServiceUnavailable, http.StatusServiceUnavailable, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				status := tt.join
+				if strings.HasSuffix(r.URL.Path, "/validate") {
+					status = tt.validate
+				}
+				w.WriteHeader(status)
+			}))
+			defer srv.Close()
+			_, err := Join(t.Context(), Options{URL: "ws" + strings.TrimPrefix(srv.URL, "http"), Token: "token", Log: zerolog.Nop()})
+			if err == nil || errors.Is(err, ErrNoRoom) != tt.noRoom {
+				t.Errorf("Join = %v, want ErrNoRoom %v", err, tt.noRoom)
+			}
+		})
 	}
 }
