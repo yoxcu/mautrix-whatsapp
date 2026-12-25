@@ -585,8 +585,8 @@ type fakeCall struct {
 	room   id.RoomID
 	key    string
 	out    media.Source
-	hangup func()       // runs at the start of Hangup, if set (may block)
-	lost   *atomic.Bool // env.lost
+	hangup func() // runs at the start of Hangup, if set (may block)
+	env    *env   // its lost, silent and changed
 
 	done     chan struct{}
 	once     sync.Once
@@ -608,8 +608,9 @@ func (c *fakeCall) ConnectMedia(context.Context, media.VideoCodec) error {
 }
 func (c *fakeCall) Bound() <-chan struct{}    { return nil }
 func (c *fakeCall) Heard() <-chan struct{}    { return nil }
-func (c *fakeCall) HungUp(string) bool        { return !c.lost.Load() }
-func (c *fakeCall) Hangups() <-chan struct{}  { return nil }
+func (c *fakeCall) HungUp(string) bool        { return !c.env.lost.Load() }
+func (c *fakeCall) Lost(string) bool          { return c.env.silent.Load() }
+func (c *fakeCall) Changes() <-chan struct{}  { return c.env.changed }
 func (c *fakeCall) Stats() bridge.MatrixStats { return bridge.MatrixStats{} }
 func (c *fakeCall) Ring(ctx context.Context, lifetime time.Duration) (id.EventID, error) {
 	ring, err := rtc.Ring(ctx, c.cli, c.room, "$ghostmember", []id.UserID{owner}, lifetime, rtc.IntentAudio)
@@ -664,6 +665,9 @@ type env struct {
 	hangup     func() // becomes every ghost call's hangup hook
 	// lost: whoever leaves a call lost the connection; false: they hang up.
 	lost atomic.Bool
+	// silent: whoever is in a call was sending and sends no more; changed tells the call.
+	silent  atomic.Bool
+	changed chan struct{}
 }
 
 type syncBuffer struct {
@@ -706,7 +710,7 @@ func (s *syncBuffer) line(msg string) map[string]any {
 // newEnv makes a hub with cfg (Enabled is set) on the fakes; set e.h.t before attach.
 func newEnv(t *testing.T, cfg Config) *env {
 	cfg.Enabled = true
-	e := &env{t: t, hs: newFakeHS(t), kv: &fakeKV{m: map[string]string{}}, sess: newFakeSession(),
+	e := &env{t: t, hs: newFakeHS(t), kv: &fakeKV{m: map[string]string{}}, sess: newFakeSession(), changed: make(chan struct{}, 1),
 		logs: &syncBuffer{}, calls: make(chan *fakeCall, 8), botModes: make(chan bridge.VideoMode, 8),
 		res: &fakeResolver{rooms: map[id.RoomID]Room{
 			roomA: {ID: roomA, Ghost: ghostA, Owner: owner, Peer: peerA},
@@ -796,7 +800,7 @@ func (e *env) ghostJoin(ctx context.Context, cli *mautrix.Client, room id.RoomID
 		rtc.MemberContent(cli.UserID, cli.DeviceID, "https://lk.hs", room, rtc.IntentAudio)); err != nil {
 		return nil, err
 	}
-	c := &fakeCall{joinOptions: o, cli: cli, room: room, key: key, out: media.NewMixer(), hangup: e.hangup, lost: &e.lost,
+	c := &fakeCall{joinOptions: o, cli: cli, room: room, key: key, out: media.NewMixer(), hangup: e.hangup, env: e,
 		done: make(chan struct{})}
 	e.calls <- c
 	return c, nil

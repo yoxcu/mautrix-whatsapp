@@ -59,9 +59,11 @@ type MatrixCall interface {
 	Bound() <-chan struct{}                                         // our track bound: media can flow
 	Heard() <-chan struct{}                                         // our track goes to a first listener
 	// HungUp reports whether the participant left the media on purpose, and did not come
-	// back (rtc.CallMember.Identity, D75); Hangups wakes when that may have changed.
+	// back (rtc.CallMember.Identity, D75), Lost whether they were sending media and nothing
+	// comes any more (pkg/lk); Changes wakes when either may have changed.
 	HungUp(identity string) bool
-	Hangups() <-chan struct{}
+	Lost(identity string) bool
+	Changes() <-chan struct{}
 	Stats() MatrixStats // since the previous call; only the state machine calls it
 }
 
@@ -336,7 +338,8 @@ type lkRoom interface {
 	Bound() <-chan struct{}
 	Heard() <-chan struct{}
 	HungUp(identity string) bool
-	Hangups() <-chan struct{}
+	Lost(identity string) bool
+	Changes() <-chan struct{}
 	Done() <-chan struct{}
 	Reason() string
 	Superseded() bool
@@ -530,12 +533,15 @@ func (c *matrixCall) Heard() <-chan struct{} {
 // HungUp is false before ConnectMedia joined LiveKit.
 func (c *matrixCall) HungUp(identity string) bool { return c.lk != nil && c.lk.HungUp(identity) }
 
-// Hangups is nil (never ready) before ConnectMedia joined LiveKit.
-func (c *matrixCall) Hangups() <-chan struct{} {
+// Lost is false before ConnectMedia joined LiveKit.
+func (c *matrixCall) Lost(identity string) bool { return c.lk != nil && c.lk.Lost(identity) }
+
+// Changes is nil (never ready) before ConnectMedia joined LiveKit.
+func (c *matrixCall) Changes() <-chan struct{} {
 	if c.lk == nil {
 		return nil
 	}
-	return c.lk.Hangups()
+	return c.lk.Changes()
 }
 
 // EndReason is "livekit: …" when LiveKit disconnected first, else the reason given

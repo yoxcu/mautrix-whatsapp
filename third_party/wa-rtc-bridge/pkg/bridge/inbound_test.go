@@ -198,7 +198,7 @@ type fakeCall struct {
 	stats      MatrixStats               // what Stats returns
 	bound      chan struct{}
 	heard      chan struct{}
-	hangup     chan struct{}
+	changed    chan struct{}
 	rang       chan time.Duration // gets the lifetime of every Ring
 	out        media.Source       // AudioOut, the same every call
 
@@ -210,11 +210,12 @@ type fakeCall struct {
 	done    chan struct{}
 	reason  string
 	lost    map[string]bool // who is not HungUp: everyone else left on purpose
+	silent  map[string]bool // who is Lost
 }
 
 func newFakeCall() *fakeCall {
 	return &fakeCall{bound: make(chan struct{}), heard: make(chan struct{}), rang: make(chan time.Duration, 1), done: make(chan struct{}),
-		hangup: make(chan struct{}, 1), lost: map[string]bool{}, out: media.NewMixer(), stats: MatrixStats{Membership: rtc.MembershipStats{Restarts: 1}}}
+		changed: make(chan struct{}, 1), lost: map[string]bool{}, silent: map[string]bool{}, out: media.NewMixer(), stats: MatrixStats{Membership: rtc.MembershipStats{Restarts: 1}}}
 }
 
 func (c *fakeCall) Play(src media.Source) {
@@ -279,7 +280,12 @@ func (c *fakeCall) HungUp(identity string) bool {
 	defer c.mu.Unlock()
 	return !c.lost[identity]
 }
-func (c *fakeCall) Hangups() <-chan struct{} { return c.hangup }
+func (c *fakeCall) Lost(identity string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.silent[identity]
+}
+func (c *fakeCall) Changes() <-chan struct{} { return c.changed }
 
 // session is identity's new LiveKit session, or a lost one: it did not hang up.
 func (c *fakeCall) session(identity string) {
@@ -293,7 +299,15 @@ func (c *fakeCall) goodbye(identity string) {
 	c.mu.Lock()
 	delete(c.lost, identity)
 	c.mu.Unlock()
-	c.hangup <- struct{}{}
+	c.changed <- struct{}{}
+}
+
+// media is identity's media stopping, or coming again.
+func (c *fakeCall) media(identity string, comes bool) {
+	c.mu.Lock()
+	c.silent[identity] = !comes
+	c.mu.Unlock()
+	c.changed <- struct{}{}
 }
 
 func (c *fakeCall) step(s string) {

@@ -19,9 +19,9 @@ type Config struct {
 	// RingRecipientPulse is how long the bot stays in the call, from Synapse's answer to
 	// its join; 0 = DefaultRingRecipientPulse.
 	RingRecipientPulse time.Duration `yaml:"ring_recipient_pulse"`
-	// HoldPauseMedia pauses what the contact gets while an answered call is held for you
-	// after a connection loss (D75), so that their phone shows a lost connection; false =
-	// they hear silence. The call is held either way.
+	// HoldPauseMedia pauses what the contact gets while your connection is lost in an
+	// answered call (D75), so that their phone shows a lost connection; false = they hear
+	// silence. The call goes on, and is held for you, either way.
 	HoldPauseMedia bool `yaml:"hold_pause_media"`
 	// GroupCalls switches on group calls in group portals (m8-plan D65).
 	GroupCalls GroupCalls `yaml:"group_calls"`
@@ -59,9 +59,9 @@ calls:
     # How long the bot stays in the call, as a duration (1.5s, 2s). Measured from Synapse's answer to its join, so its
     # join and leave never reach Element X in the same sync (EC would then never see the bot and hang up at 90 s again).
     ring_recipient_pulse: 1.5s
-    # When your connection is lost during a call, the call is held for 30 s until you are back. true = the contact
-    # gets no audio and video meanwhile, which their phone should show as "Reconnecting"; false = they hear silence.
-    # Set it to false if phones hang up during such a pause.
+    # When your connection is lost during a call, the call is held until you are back, at most until 30 s after Matrix
+    # noticed (about 45 s after the loss). true = from 2 s after the loss the contact gets no audio and video, their
+    # phone shows "Reconnecting" and hangs up by itself about 33 s after the loss; false = they hear silence.
     hold_pause_media: true
     # WhatsApp group calls from group portals: "!wa call" in a group portal rings you, and your answer calls the
     # group on WhatsApp as a voice call. Not in group portals shared with another Matrix user's login or with a relay.

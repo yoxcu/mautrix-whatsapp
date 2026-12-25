@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/interceptor"
@@ -42,6 +43,7 @@ type reader struct {
 	reorder *media.Reorder
 	stream  stream
 	now     func() time.Time
+	heard   atomic.Int64 // when the publisher's newest packet came (fromPublisher), in Unix ns; 0: never (lost.go)
 
 	mu      sync.Mutex // orders the reader's deadline updates against stop
 	stopped bool
@@ -97,6 +99,9 @@ func (rd *reader) run() error {
 		}
 		if rd.stream == nil || p.Unmarshal(buf[:n]) != nil {
 			continue
+		}
+		if fromPublisher(p.Payload) {
+			rd.heard.Store(rd.now().UnixNano())
 		}
 		// The payload aliases buf, and the Reorder may hold it past the next Read.
 		pkt := media.RTPPacket{Seq: p.SequenceNumber, TS: p.Timestamp, Marker: p.Marker, Payload: bytes.Clone(p.Payload)}

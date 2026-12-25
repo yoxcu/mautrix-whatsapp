@@ -41,6 +41,7 @@ type fakeRemotePub struct {
 	identity string
 
 	mu       sync.Mutex
+	muted    bool
 	disabled bool
 	log      []string // every setter in order: "subscribe", "unsubscribe", "quality MEDIUM", "enable", "disable"
 }
@@ -48,6 +49,18 @@ type fakeRemotePub struct {
 func (p *fakeRemotePub) SID() string           { return p.sid }
 func (p *fakeRemotePub) Kind() lksdk.TrackKind { return p.kind }
 func (p *fakeRemotePub) Identity() string      { return p.identity }
+
+func (p *fakeRemotePub) IsMuted() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.muted
+}
+
+func (p *fakeRemotePub) mute(muted bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.muted = muted
+}
 
 func (p *fakeRemotePub) SetSubscribed(s bool) error {
 	if s {
@@ -92,14 +105,33 @@ func (p *fakeRemotePub) calls() []string {
 	return slices.Clone(p.log)
 }
 
-// fakeRemote lists pubs and reports conn as the SDK room's state.
+// fakeRemote lists pubs and here, and reports conn as the SDK room's state.
 type fakeRemote struct {
+	mu   sync.Mutex // guards what list changes
 	pubs []remotePublication
+	here []string
 	conn bool
 }
 
-func (f *fakeRemote) publications() []remotePublication { return f.pubs }
-func (f *fakeRemote) connected() bool                   { return f.conn }
+func (f *fakeRemote) publications() []remotePublication {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.pubs
+}
+
+func (f *fakeRemote) identities() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.here
+}
+
+func (f *fakeRemote) list(here []string, pubs ...remotePublication) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.here, f.pubs = here, pubs
+}
+
+func (f *fakeRemote) connected() bool { return f.conn }
 
 // OnReconnected subscribes every audio track the SDK lists again (D35), except those we
 // do not read, and nothing once the room is closed.

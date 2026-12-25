@@ -62,8 +62,11 @@ const (
 	LateAnswerWindow = 10 * time.Second
 	// LateRejoinWindow is the same after a call that ended while your connection was lost
 	// (bridge.Outcome.Lost, D75): your client rejoins by itself when it is back, and nothing
-	// in that membership tells it from a new call. It would ring the contact.
-	LateRejoinWindow = 30 * time.Second
+	// in that membership tells it from a new call. It would ring the contact. The call may end
+	// as early as the loss is seen (bridge.MatrixCall.Lost), with the membership still active
+	// until its delayed leave up to 18 s later: the minute leaves a client that is back a
+	// little after that enough time.
+	LateRejoinWindow = time.Minute
 
 	// StickyMemberType is Element Call's Matrix 2.0 membership (a sticky event), which
 	// no Element X sends yet (m5-plan §4.5).
@@ -88,7 +91,7 @@ var (
 	noticeBusy         = notice{"busy", "Another WhatsApp call is active"}
 	noticeNotConnected = notice{"not_connected", "WhatsApp is not connected"}
 	noticeSweeping     = notice{"sweeping", "WhatsApp calls are cleaning up after a restart: try again in a few seconds"}
-	noticeCallEnded    = notice{"call_ended", "The WhatsApp call has already ended. To call back, start a new call in half a minute"}
+	noticeCallEnded    = notice{"call_ended", "The WhatsApp call has already ended. To call back, start a new call in a minute"}
 	// noticeSettingUnreadable: the owner's call setting could not be read (the bridge DB),
 	// so the call is not dialled; the log has the error.
 	noticeSettingUnreadable = notice{"setting_unreadable", "Reading your WhatsApp call setting failed: try again in a few seconds"}

@@ -103,7 +103,8 @@ type Room struct {
 	reason         string
 	superseded     bool
 	hangups        hangups
-	hangup         chan struct{} // wakes on hangups; holds one
+	lives          map[string]*life // by identity (lost.go)
+	changed        chan struct{}    // wakes on hangups and lives; holds one
 }
 
 // SetSDKLogger sends the LiveKit SDK's and pion's logs to z, tagged mod=lksdk. They
@@ -118,7 +119,7 @@ func SetSDKLogger(z zerolog.Logger) {
 // camera only from SubscribeCamera on, at the quality it sets first (subscribe.go).
 func Join(ctx context.Context, o Options) (*Room, error) {
 	r := &Room{o: o, bound: make(chan struct{}), heard: make(chan struct{}), done: make(chan struct{}),
-		hangup: make(chan struct{}, 1)}
+		lives: map[string]*life{}, changed: make(chan struct{}, 1)}
 	r.lk = lksdk.NewRoom(r.callbacks())
 	r.remote = sdkRemote{r.lk}
 	if err := r.lk.JoinWithContextAndToken(ctx, o.URL, o.Token,
@@ -126,7 +127,8 @@ func Join(ctx context.Context, o Options) (*Room, error) {
 		r.Close()
 		return nil, fmt.Errorf("join livekit room at %s: %w", o.URL, err)
 	}
-	return r, nil
+	// Until Close: ctx is only the join's.
+	return r, r.spawn("join", context.WithoutCancel(ctx), nil, r.watchLives)
 }
 
 // callbacks run on the SDK's goroutines: the signal ones all share one, and some hold
