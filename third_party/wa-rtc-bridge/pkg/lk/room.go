@@ -8,6 +8,7 @@ package lk
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -26,6 +27,21 @@ import (
 // connectTimeout covers the websocket join and ICE/DTLS up to "connected"; the SDK's
 // 5 s default is tight once TURN is involved.
 const connectTimeout = 15 * time.Second
+
+// ErrNoRoom is Join's error when the server refused the token because its room does not
+// exist (any more): a new token from rtc.GetSFU creates it again.
+var ErrNoRoom = errors.New("the LiveKit room does not exist")
+
+// joinError makes ErrNoRoom of the SDK's errors for a refused join. The SDK drops the
+// server's answer: after a failed websocket it asks /rtc/validate and reports a 404 there
+// as a bare "not found", and ErrCannotConnectSignal when validate passed after all, which
+// is the same race seen one request later (someone else's token created the room).
+func joinError(err error) error {
+	if err.Error() == "not found" || errors.Is(err, lksdk.ErrCannotConnectSignal) {
+		return fmt.Errorf("%w (%w)", ErrNoRoom, err)
+	}
+	return err
+}
 
 // Options configure Join.
 type Options struct {
@@ -124,7 +140,7 @@ func Join(ctx context.Context, o Options) (*Room, error) {
 	if err := r.lk.JoinWithContextAndToken(ctx, o.URL, o.Token,
 		lksdk.WithAutoSubscribe(false), lksdk.WithConnectTimeout(connectTimeout)); err != nil {
 		r.Close()
-		return nil, fmt.Errorf("join livekit room at %s: %w", o.URL, err)
+		return nil, fmt.Errorf("join livekit room at %s: %w", o.URL, joinError(err))
 	}
 	return r, nil
 }
