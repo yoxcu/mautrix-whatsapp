@@ -5,6 +5,7 @@ package portal
 import (
 	"os"
 	"slices"
+	"syscall"
 	"testing"
 	"time"
 
@@ -74,4 +75,47 @@ func TestE2EHold(t *testing.T) {
 	if n := x.sess.dials.Load(); n != 2 {
 		t.Errorf("dialled %d times, want 2", n)
 	}
+	e.testLostRejoin(t, x)
+}
+
+// testLostRejoin: the contact hangs up 10 s after your client was cut off, before your
+// membership ended. The client is back after its leave and rejoins by itself: no call.
+func (e *e2eEnv) testLostRejoin(t *testing.T, x *e2eHub) {
+	room, key := e.rooms["A"], rtc.StateKey(e.human.UserID, "LKHUMAN", "10")
+	l := e.lkTest(t, e.dir(t, "lost"), 5*time.Minute)
+	leg := x.sess.dialled(t, 20*time.Second)
+	leg.accept()
+	e2eWaitFor(t, "bob's audio at WhatsApp", 20*time.Second, func() bool { return len(leg.recorded()) > 5*16000 })
+	dials := x.sess.dials.Load()
+	lost := time.Now()
+	if err := l.cmd.Process.Signal(syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	defer l.cmd.Process.Signal(syscall.SIGCONT)
+	time.Sleep(10 * time.Second)
+	member := func() bool { return len(e.stateContent(t, room.ID, rtc.CallMemberType, key)) > 0 }
+	if !member() {
+		t.Error("the membership ended within 10 s: this tests nothing")
+	}
+	leg.end("hangup by peer")
+	x.idle(t, room.ID, 15*time.Second)
+	over := time.Now()
+	e2eWaitFor(t, "the leave after the end", 20*time.Second, func() bool { return !member() })
+	t.Logf("MEASURED the leave came %.1f s after the loss, %.1f s after the end", time.Since(lost).Seconds(), time.Since(over).Seconds())
+	time.Sleep(10 * time.Second)
+	if err := l.cmd.Process.Signal(syscall.SIGCONT); err != nil {
+		t.Fatal(err)
+	}
+	back := time.Now()
+	e2eWaitFor(t, "the client's own rejoin", 20*time.Second, member)
+	t.Logf("MEASURED rejoined %.1f s after the network was back, %.1f s after the end", time.Since(back).Seconds(), time.Since(over).Seconds())
+	e2eWaitFor(t, "the bot's notice", 10*time.Second, func() bool {
+		return slices.Contains(e.notices(t, room.ID, e.botID, over), noticeCallEnded.text)
+	})
+	time.Sleep(3 * time.Second)
+	if n := x.sess.dials.Load(); n != dials {
+		t.Errorf("the rejoin dialled: %d dials, want %d", n, dials)
+	}
+	l.cmd.Process.Signal(os.Interrupt)
+	l.wait(t)
 }

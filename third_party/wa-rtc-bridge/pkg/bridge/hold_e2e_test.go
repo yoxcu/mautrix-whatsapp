@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	lksdk "github.com/livekit/server-sdk-go/v2"
 	"maunium.net/go/mautrix/id"
 
 	"wa-rtc-bridge/pkg/lk"
@@ -33,6 +34,7 @@ func TestE2EHold(t *testing.T) {
 	t.Run("hangup: lk-test", e.testHoldHangup)
 	t.Run("hangup: LiveKit 20 ms before the leave", func(t *testing.T) { e.testHoldHangupOrder(t, 20*time.Millisecond, true) })
 	t.Run("hangup: LiveKit 40 ms after the leave", func(t *testing.T) { e.testHoldHangupOrder(t, -40*time.Millisecond, true) })
+	t.Run("hangup: LiveKit 4 s before the leave", func(t *testing.T) { e.testHoldHangupOrder(t, 4*time.Second, true) })
 	t.Run("hangup: without a microphone", func(t *testing.T) { e.testHoldHangupOrder(t, 20*time.Millisecond, false) })
 	t.Run("a short outage: no leave, no hold", func(t *testing.T) { e.testHoldOutage(t, 10*time.Second, 0) })
 	t.Run("a 25 s outage", func(t *testing.T) { e.testHoldOutage(t, 25*time.Second, 0) })
@@ -41,6 +43,9 @@ func TestE2EHold(t *testing.T) {
 	t.Run("nobody back, after a clean rejoin", e.testHoldNobodyBack)
 	t.Run("the contact hangs up", e.testHoldFarEnds)
 	t.Run("back on another device", e.testHoldNewDevice)
+	t.Run("the contact hangs up 10 s after the loss", e.testLostFarEnds)
+	t.Run("muted, and stalls", e.testLostMuteAndStall)
+	t.Run("our own connection restarts", e.testLostOwnRestart)
 }
 
 // holdHuman is lk-test as the human on device, in the call for up to 5 minutes.
@@ -105,8 +110,27 @@ func (c *e2eRun) waitHold(t *testing.T, lost time.Time) time.Time {
 	t.Helper()
 	e2eWaitFor(t, "the hold", 40*time.Second, func() bool { return c.at(logHold).After(lost) })
 	at := c.at(logHold)
+	c.pausedAfter(t, lost)
 	t.Logf("lost: held %.1f s after the loss", at.Sub(lost).Seconds())
 	return at
+}
+
+// pausedAfter checks that WhatsApp's media paused once since lost, about lk.LostAfter later.
+func (c *e2eRun) pausedAfter(t *testing.T, lost time.Time) {
+	t.Helper()
+	since := c.pausesSince(lost)
+	if len(since) != 1 {
+		t.Fatalf("%d pauses and resumes since the loss, want one pause", len(since))
+	}
+	d := since[0].Sub(lost)
+	t.Logf("MEASURED paused %v after the loss", d.Round(time.Millisecond))
+	if d < lk.LostAfter-200*time.Millisecond || d > lk.LostAfter+500*time.Millisecond {
+		t.Errorf("paused %v after the loss", d)
+	}
+}
+
+func (c *e2eRun) pausesSince(at time.Time) []time.Time {
+	return slices.DeleteFunc(c.wa.pauses(), func(p time.Time) bool { return p.Before(at) })
 }
 
 // testHoldHangup: lk-test ends its membership and leaves LiveKit; which of the two comes
@@ -153,6 +177,12 @@ func (e *e2eEnv) testHoldHangupOrder(t *testing.T, lead time.Duration, microphon
 	if !microphone {
 		limit = 4 * time.Second
 	}
+	if lead > 0 {
+		limit += lead
+		if n := len(c.wa.pauses()); microphone && n != 0 {
+			t.Errorf("%d pauses for someone who hung up in LiveKit first", n)
+		}
+	}
 	if d := out.Ended.Sub(at); d > limit {
 		t.Errorf("ended %v after the hangup", d)
 	}
@@ -189,20 +219,19 @@ func (e *e2eEnv) testHoldOutage(t *testing.T, outage, afterLeave time.Duration) 
 		time.Sleep(outage)
 	}
 	held := c.at(logHold).After(lost)
+	c.pausedAfter(t, lost)
 	back := c.signal(t, l, syscall.SIGCONT)
 	if want := outage != 10*time.Second; held != want {
 		t.Errorf("held %v after %v, want %v", held, back.Sub(lost), want)
 	}
-	if held {
-		e2eWaitFor(t, "the resume", 25*time.Second, func() bool { return c.at(logResume).After(back) })
-		t.Logf("MEASURED outage %.1f s: resumed %v after the network was back, held for %v", back.Sub(lost).Seconds(),
-			c.at(logResume).Sub(back).Round(time.Millisecond), c.at(logResume).Sub(c.at(logHold)).Round(time.Millisecond))
-		if n := len(c.wa.pauses()); n != 2 {
-			t.Errorf("%d pauses and resumes, want one of each", n)
-		}
-	}
+	e2eWaitFor(t, "the resume", 25*time.Second, func() bool { return c.at(logResume).After(back) })
+	t.Logf("MEASURED outage %.1f s: resumed %v after the network was back", back.Sub(lost).Seconds(),
+		c.at(logResume).Sub(back).Round(time.Millisecond))
 	time.Sleep(time.Second) // no old second of the tone
 	c.hears(t, 40*time.Second)
+	if n := len(c.wa.pauses()); n != 2 {
+		t.Errorf("%d pauses and resumes, want one of each", n)
+	}
 	t.Logf("MEASURED WhatsApp hears the human again within %v of the network's return", time.Since(back).Round(100*time.Millisecond))
 	c.signal(t, l, os.Interrupt)
 	out := c.wait(t, 40*time.Second)
@@ -295,4 +324,79 @@ func (e *e2eEnv) testHoldNewDevice(t *testing.T) {
 	out := c.wait(t, 20*time.Second)
 	l.wait(t)
 	e2eCheck(t, out, Answered, reasonEveryoneLeft)
+}
+
+// testLostFarEnds: the contact hangs up before the human's membership ended.
+func (e *e2eEnv) testLostFarEnds(t *testing.T) {
+	c, l := e.holdCall(t, "LKHUMAN")
+	lost := c.signal(t, l, syscall.SIGSTOP)
+	time.Sleep(10 * time.Second)
+	c.pausedAfter(t, lost)
+	c.wa.end("hangup by peer")
+	out := c.wait(t, 15*time.Second)
+	e2eCheck(t, out, Answered, "whatsapp: hangup by peer")
+	if !c.at(logLeft).IsZero() || out.Lost.IsZero() {
+		t.Errorf("membership left at %v, lost at %v; want an active one, and lost", c.at(logLeft), out.Lost)
+	}
+	c.signal(t, l, syscall.SIGCONT)
+	c.signal(t, l, os.Interrupt)
+	l.wait(t)
+}
+
+// testLostMuteAndStall: someone muted is not lost, nor are they after a stall of 1.5 s; of
+// 4 s they are, and WhatsApp gets media again with their first packets.
+func (e *e2eEnv) testLostMuteAndStall(t *testing.T) {
+	c := e.start(t, time.Minute)
+	e.waitRing(t, c.start)
+	key := e.rawJoin(t)
+	room := e.holdJoin(t, "E2ERAW", true)
+	c.hears(t, 20*time.Second)
+
+	room.Mute(true)
+	time.Sleep(10 * time.Second)
+	room.Mute(false)
+	time.Sleep(3 * time.Second)
+	c.hears(t, 5*time.Second)
+	if n := len(c.wa.pauses()); n != 0 {
+		t.Errorf("%d pauses while muted", n)
+	}
+	room.Stall(1500 * time.Millisecond)
+	time.Sleep(4 * time.Second)
+	if n := len(c.wa.pauses()); n != 0 {
+		t.Errorf("%d pauses for a stall of 1.5 s", n)
+	}
+	at := time.Now()
+	room.Stall(4 * time.Second)
+	time.Sleep(3 * time.Second)
+	c.pausedAfter(t, at)
+	time.Sleep(3 * time.Second)
+	if p := c.pausesSince(at); len(p) != 2 {
+		t.Errorf("%d pauses and resumes for a stall of 4 s, want one of each", len(p))
+	} else {
+		t.Logf("MEASURED resumed %v after the media came again", p[1].Sub(at.Add(4*time.Second)).Round(time.Millisecond))
+	}
+	c.hears(t, 5*time.Second)
+	room.Close()
+	e.rawLost(t, key)
+	e2eCheck(t, c.wait(t, 20*time.Second), Answered, reasonEveryoneLeft)
+}
+
+// testLostOwnRestart: our own LiveKit connection restarts. Whatever pause that makes ends with
+// the human's first packets, and the call goes on.
+func (e *e2eEnv) testLostOwnRestart(t *testing.T) {
+	c, l := e.holdCall(t, "LKHUMAN")
+	at := time.Now()
+	c.matrixCall().lk.(*lk.Room).Simulate(lksdk.SimulateNodeFailure)
+	time.Sleep(10 * time.Second)
+	c.hears(t, 10*time.Second)
+	p := c.pausesSince(at)
+	for _, p := range p {
+		t.Logf("MEASURED a pause or resume %v after our connection broke", p.Sub(at).Round(time.Millisecond))
+	}
+	if len(p)%2 != 0 {
+		t.Error("still paused")
+	}
+	c.signal(t, l, os.Interrupt)
+	e2eCheck(t, c.wait(t, 20*time.Second), Answered, reasonEveryoneLeft)
+	l.wait(t)
 }
