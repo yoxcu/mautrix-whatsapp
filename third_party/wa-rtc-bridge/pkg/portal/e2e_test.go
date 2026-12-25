@@ -23,7 +23,8 @@ package portal
 //
 // TestE2EGroup (group_e2e_test.go, tests/m8/e2e.sh) also needs the second Matrix user,
 // alice: WA_RTC_E2E_SECOND_TOKEN and WA_RTC_E2E_SECOND_PASSWORD. TestE2ETiles
-// (tiles_e2e_test.go, tests/m8b/e2e.sh) needs her and the SFU's key.
+// (tiles_e2e_test.go, tests/m8b/e2e.sh) needs her and the SFU's key, and so does TestE2EOffer
+// (offer_e2e_test.go, tests/m8i/e2e.sh).
 
 import (
 	"bytes"
@@ -348,10 +349,15 @@ func (x *e2eHub) idle(t *testing.T, room id.RoomID, timeout time.Duration) {
 // leg.
 func (x *e2eHub) offer(t *testing.T, callID string, peer types.JID, video bool) *e2eLeg {
 	leg := newE2ELeg(x.sess.clip)
-	t.Cleanup(leg.close)
-	x.h.offer(x.l, offer{callID: callID, chat: peer, video: video, at: time.Now(),
-		newLeg: func(zerolog.Logger) inboundLeg { return leg }})
+	x.offerLeg(t, callID, peer, video, leg)
 	return leg
+}
+
+// offerLeg is offer with the call's leg; chat is the caller or a group.
+func (x *e2eHub) offerLeg(t *testing.T, callID string, chat types.JID, video bool, leg *e2eLeg) {
+	t.Cleanup(leg.close)
+	x.h.offer(x.l, offer{callID: callID, chat: chat, video: video, at: time.Now(),
+		newLeg: func(zerolog.Logger) inboundLeg { return leg }})
 }
 
 func (e *e2eEnv) testInboundAudio(t *testing.T, x *e2eHub) {
@@ -1176,13 +1182,19 @@ func (s *e2eSession) DialGroup(_ context.Context, group types.JID, targets []typ
 	if voice == nil {
 		voice = func(i int) []float32 { return e2eSine(e2eGroupHz[i]) }
 	}
+	return s.dial(d, newE2EGroupLeg(s.clip, targets, voice)), nil
+}
+
+// newE2EGroupLeg is the leg of a group call with members, none of them in it yet; the i-th
+// says voice(i).
+func newE2EGroupLeg(clip [][]byte, members []types.JID, voice func(i int) []float32) *e2eLeg {
 	people := newE2EPeople()
-	for i, t := range targets {
-		people.all = append(people.all, people.person(t.String(), voice(i)))
+	for i, m := range members {
+		people.all = append(people.all, people.person(m.String(), voice(i)))
 	}
-	leg := newE2ELegSaying(s.clip, people.out)
+	leg := newE2ELegSaying(clip, people.out)
 	leg.people = people
-	return s.dial(d, leg), nil
+	return leg
 }
 
 func (s *e2eSession) Label(context.Context, types.JID) string { return e2eContact }
