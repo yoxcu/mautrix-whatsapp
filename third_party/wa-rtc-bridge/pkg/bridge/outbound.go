@@ -72,7 +72,7 @@ func (c *outbound) firstJoin(now time.Time) {
 	}
 	c.out.Dialed = time.Now()
 	c.attach(leg, leg.Accepted())
-	c.waitC = time.After(c.o.DialTimeout)
+	c.waitC = time.After(c.o.Network.DialTimeout)
 	c.log.Info().Float64("after_join_s", c.out.Dialed.Sub(now).Seconds()).Msg("dialled " + c.o.Network.Name + ": ringing")
 }
 
@@ -87,7 +87,7 @@ func (c *outbound) timedOut() {
 		c.end(CallerGone, fmt.Sprintf("nobody joined within %s", c.o.RingTimeout), nil)
 		return
 	}
-	c.end(Missed, fmt.Sprintf("no answer on %s within %s", c.o.Network.Name, c.o.DialTimeout), nil)
+	c.end(Missed, fmt.Sprintf("no answer on %s within %s", c.o.Network.Name, c.o.Network.DialTimeout), nil)
 }
 
 // CalleeRejected is an outgoing leg's EndReason when the callee rejected the call

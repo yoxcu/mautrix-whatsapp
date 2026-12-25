@@ -1,6 +1,8 @@
 package sig
 
 import (
+	"cmp"
+	"context"
 	"errors"
 	"slices"
 	"sync"
@@ -8,6 +10,8 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"wa-rtc-bridge/pkg/guard"
+	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/media"
 )
 
@@ -46,6 +50,7 @@ type received struct {
 	env  Envelope
 	msgs []Message
 	at   time.Time
+	done chan struct{} // Flush's marker: no message, closed when its turn comes
 }
 
 // pending is what arrived for a call id before its offer (rr/core/call_manager.rs:261-320).
@@ -90,7 +95,8 @@ func NewEndpoint(cfg Config) (*Endpoint, error) {
 }
 
 // OnIncoming sets the function told of every new offer; call it before the first
-// Receive. f runs on the endpoint's goroutine and must not block.
+// Receive. f runs on the endpoint's goroutine: while it decides, the endpoint handles no
+// other message, offer or Dial, so it must bound what it waits for.
 func (e *Endpoint) OnIncoming(f func(*Call)) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -104,6 +110,79 @@ func (e *Endpoint) SetICEServers(servers []ICEServer) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.servers = servers
+}
+
+// HasICEServers reports whether a call offered now would have ICE servers. With RelayOnly
+// a call cannot connect without them.
+func (e *Endpoint) HasICEServers() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.servers) > 0
+}
+
+// RelayRefresh is how often a long-lived endpoint fetches its TURN relays again
+// (RefreshServers): half their credentials' 12 h TTL (sg3-plan SD55, SR34).
+const RelayRefresh = 6 * time.Hour
+
+// relayRetry is how soon RefreshServers tries again after a failed fetch; it doubles
+// with each failure in a row, up to the refresh interval.
+const relayRetry = time.Minute
+
+// RefreshServers fetches the ICE servers and sets them (SetICEServers), then fetches them
+// again every interval on a goroutine until ctx ends (SD55). A failed fetch keeps the
+// servers from before, warns, and is retried after relayRetry, doubling up to every, so a
+// run whose first fetch failed does not go without relays for a whole interval. It returns
+// the first fetch's error (the retries go on, so the relays may still come) and a channel
+// that closes once the goroutine has returned; nothing is set after that. A fetch that
+// returns after ctx ended sets nothing.
+func (e *Endpoint) RefreshServers(ctx context.Context, every time.Duration,
+	fetch func(context.Context) ([]ICEServer, error)) (done <-chan struct{}, err error) {
+	update := func() (err error) {
+		defer guard.Recover(e.log, func() { err = guard.ErrPanic })
+		servers, err := fetch(ctx)
+		if err = cmp.Or(err, ctx.Err()); err == nil {
+			e.SetICEServers(servers)
+		}
+		return err
+	}
+	var retry time.Duration // the wait after the last failure; 0 after a success
+	next := func(failed bool) time.Duration {
+		switch {
+		case !failed:
+			retry = 0
+			return every
+		case retry == 0:
+			retry = min(relayRetry, every)
+		default:
+			retry = min(2*retry, every)
+		}
+		return retry
+	}
+	err = update()
+	ch := make(chan struct{})
+	timer := time.NewTimer(next(err != nil))
+	go func() {
+		defer close(ch)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+			}
+			err := update()
+			if ctx.Err() != nil {
+				return
+			}
+			wait := next(err != nil)
+			if err != nil {
+				e.log.Warn().Str("error", logid.Mask(err.Error())).Stringer("retry_in", wait).
+					Msg("TURN relay refresh failed: keeping the relays from before")
+			}
+			timer.Reset(wait)
+		}
+	}()
+	return ch, err
 }
 
 // cloneICEServers copies servers down to each URLs slice, so a caller changing its
@@ -131,6 +210,28 @@ func (e *Endpoint) Receive(env Envelope, msgs ...Message) {
 	}
 }
 
+// Flush waits until everything received before it has been handled, OnIncoming included. Its
+// error is ctx's, or that the endpoint is closed; what was received may be handled later
+// then, or never.
+func (e *Endpoint) Flush(ctx context.Context) error {
+	done := make(chan struct{})
+	select {
+	case e.in <- received{done: done}: // waits for room in a full queue
+	case <-e.quit:
+		return errEndpointClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-done:
+		return nil
+	case <-e.done:
+		return errEndpointClosed
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Close drops every call ("shutdown"), waits until each is done, and stops the endpoint.
 // An outgoing call's Drop sends NORMAL (SD61).
 func (e *Endpoint) Close() {
@@ -154,7 +255,10 @@ func (e *Endpoint) run() {
 		select {
 		case r := <-e.in:
 			for _, m := range r.msgs {
-				e.handle(r, m)
+				e.handleGuarded(r, m)
+			}
+			if r.done != nil {
+				close(r.done)
 			}
 		case f := <-e.reqs:
 			f()
@@ -182,6 +286,17 @@ func (e *Endpoint) callEnded(c *Call) {
 	case e.ended <- c:
 	case <-e.quit:
 	}
+}
+
+// handleGuarded is handle, whose panic ends only the message's call: the endpoint may share
+// its process with a text bridge, to which the message would come again after a restart.
+func (e *Endpoint) handleGuarded(r received, m Message) {
+	defer guard.Recover(e.log.With().Stringer("call", m.CallID).Logger(), func() {
+		if c := e.calls[m.CallID]; c != nil {
+			c.exec(c.fail)
+		}
+	})
+	e.handle(r, m)
 }
 
 func (e *Endpoint) handle(r received, m Message) {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"wa-rtc-bridge/pkg/guard"
 	"wa-rtc-bridge/pkg/media"
 )
 
@@ -285,23 +286,24 @@ func (c *Call) Hangup(reason string) {
 // callee stops ringing (SD61). It returns as Hangup does.
 func (c *Call) Drop(reason string) {
 	_ = c.call(func() error {
-		c.finish(End{Kind: EndDropped, Reason: reason}, c.state == stAccepted || c.outgoing && c.offerQueued)
+		c.drop(reason)
 		return nil
 	})
 }
 
 func (c *Call) run() {
+	defer guard.Recover(c.log, nil) // cleanup's: the rest is guarded
 	defer c.ringTimer.Stop()
 	for {
 		select {
 		case f := <-c.in:
-			f()
+			c.guarded(f)
 		case <-c.ringTimer.C:
 			if c.state < stAccepted {
 				// A callee's is silent, unlike RingRTC's callee (call_manager.rs:2671-2680):
 				// the caller's own 60 s timer ends the ring on every device anyway. A
 				// caller's sends NORMAL (call_manager.rs:2671-2696, SD63).
-				c.finish(End{Kind: EndTimeout}, c.outgoing && c.offerQueued)
+				c.guarded(func() { c.finish(End{Kind: EndTimeout}, c.outgoing && c.offerQueued) })
 			}
 		}
 		if c.state == stEnded {
@@ -310,6 +312,21 @@ func (c *Call) run() {
 		}
 	}
 }
+
+// guarded runs f, whose panic ends only this call (Endpoint.handleGuarded). A waiting
+// caller of f (call) then gets ErrEnded.
+func (c *Call) guarded(f func()) {
+	defer guard.Recover(c.log, c.fail)
+	f()
+}
+
+// drop is Drop on the call's goroutine.
+func (c *Call) drop(reason string) {
+	c.finish(End{Kind: EndDropped, Reason: reason}, c.state == stAccepted || c.outgoing && c.offerQueued)
+}
+
+// fail ends the call after a panic.
+func (c *Call) fail() { c.drop(guard.ErrPanic.Error()) }
 
 func (c *Call) proceed() error {
 	switch c.state {
@@ -459,8 +476,14 @@ func (c *Call) onConnEvent(l *leg, ev connEvent) {
 		case <-c.ready:
 		default:
 			close(c.ready)
-			c.log.Info().Msg("signal media flowing (first inbound packet decoded)")
+			c.log.Info().Int64("after_accept_ms", c.sinceAccept()).Msg("signal media flowing (first inbound packet decoded)")
 		}
+	case evSound:
+		if !c.outgoing || l == c.active {
+			c.log.Info().Int64("after_accept_ms", c.sinceAccept()).Msg("signal first sound decoded")
+		}
+	case evPanic:
+		c.fail()
 	case evDiagnosis:
 		l.diag = ev.text
 		if !c.outgoing || l == c.infoLeg {
@@ -470,6 +493,13 @@ func (c *Call) onConnEvent(l *leg, ev connEvent) {
 		}
 		c.legLog(l, c.log.Warn()).Str("diagnosis", ev.text).Msg("signal SRTP: inbound packets fail authentication")
 	}
+}
+
+// sinceAccept is for the log, in ms.
+func (c *Call) sinceAccept() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return time.Since(c.info.Accepted).Milliseconds()
 }
 
 // legLog adds a caller's leg device to a line; a callee's log has its one device already.
@@ -509,6 +539,7 @@ func (c *Call) remoteICE(from DeviceID, updates [][]byte) {
 	if c.state == stEnded {
 		return
 	}
+	c.log.Info().Uint32("from_device", uint32(from)).Int("n", len(updates)).Strs("types", ICEKinds(updates)).Msg("signal ICE candidates received")
 	if c.outgoing {
 		c.dialICE(from, updates)
 		return
@@ -703,6 +734,12 @@ func (c *Call) finishWith(end End, sendHangup bool, t HangupType, device DeviceI
 	if c.state == stEnded {
 		return
 	}
+	// Decided before anything is sent: a panic in a send leaves an ended call.
+	end.SentHangup = sendHangup
+	c.state = stEnded
+	c.mu.Lock()
+	c.end = end
+	c.mu.Unlock()
 	if sendHangup {
 		for _, l := range c.legs {
 			if l.up && (t == HangupNormal || l.device != device) {
@@ -710,17 +747,18 @@ func (c *Call) finishWith(end End, sendHangup bool, t HangupType, device DeviceI
 			}
 		}
 		c.sig.push(Message{Kind: KindHangup, CallID: c.id, Hangup: t, HangupDevice: device})
-		end.SentHangup = true
 	}
-	c.state = stEnded
-	c.mu.Lock()
-	c.end = end
-	c.mu.Unlock()
 }
 
 // cleanup runs once on the goroutine after finish: it stops taking input, closes the
 // connections and waits for the last signalling message.
 func (c *Call) cleanup() {
+	defer close(c.done)
+	defer func() {
+		if c.onEnd != nil {
+			c.onEnd(c)
+		}
+	}()
 	close(c.stopped)
 	c.sig.close()
 	for _, l := range c.legs {
@@ -733,8 +771,4 @@ func (c *Call) cleanup() {
 	<-c.sig.done
 	end := c.End()
 	c.log.Info().Stringer("end", end).Bool("sent_hangup", end.SentHangup).Msg("signal call ended")
-	if c.onEnd != nil {
-		c.onEnd(c)
-	}
-	close(c.done)
 }

@@ -15,7 +15,7 @@ import (
 
 // The people of a far leg (m8b-plan §1.3): optional plumbing next to Leg, as video is,
 // and the Element tile each of them gets (D66): a MatrixCall joined as their ghost, for
-// nobody, that publishes their voice.
+// nobody, that publishes their voice and, if the call shows cameras, theirs (cameras.go).
 
 // PeopleSource is a far leg that knows its participants one by one.
 type PeopleSource interface {
@@ -29,8 +29,9 @@ type People interface {
 }
 
 // Person is one of a call's people. Their voice is in exactly one place (D67): in the
-// leg's AudioOut, or with whoever took it.
+// leg's AudioOut, or with whoever took it. Their camera is only for their own tile.
 type Person interface {
+	VideoSource
 	// ID is stable for the call; the room maps it to a ghost. It may carry a phone
 	// number: never log it.
 	ID() string
@@ -64,10 +65,11 @@ func connectPeople(from, to Leg) {
 	}
 }
 
-// PersonJoin joins the room's call as the ghost of person (Person.ID), for nobody. unmark
+// PersonJoin joins the room's call as the ghost of person (Person.ID), for nobody, with
+// WithPeople's video mode. unmark
 // is called once the call it returned is hung up. ErrNoGhost (wrapped or not) says that
 // they cannot have a tile; any other error is tried again.
-type PersonJoin func(ctx context.Context, person string) (call MatrixCall, unmark func(), err error)
+type PersonJoin func(ctx context.Context, person string, video VideoMode) (call MatrixCall, unmark func(), err error)
 
 // ErrNoGhost is PersonJoin's result for a person without a ghost in the room (m8b-plan,
 // the user's answer to question 6): no failure, they are heard on the bot's track until
@@ -112,15 +114,19 @@ type TileStats struct {
 	Failed  int // opens that failed
 	Lost    int // tiles whose LiveKit connection ended by itself
 	NoGhost int // people the room has no ghost for
+	Cameras int // cameras shown at the same time
+	Waited  int // cameras that had to wait for a place (maxCameras)
 }
 
-// Add sums o into s, Most as the maximum.
+// Add sums o into s, Most and Cameras as the maximum.
 func (s *TileStats) Add(o TileStats) {
 	s.Opened += o.Opened
 	s.Most = max(s.Most, o.Most)
 	s.Failed += o.Failed
 	s.Lost += o.Lost
 	s.NoGhost += o.NoGhost
+	s.Cameras = max(s.Cameras, o.Cameras)
+	s.Waited += o.Waited
 }
 
 // tiles gives every connected person a tile (m8b-plan §1.4). loop owns the state; joins
@@ -130,6 +136,7 @@ func (s *TileStats) Add(o TileStats) {
 type tiles struct {
 	people People
 	join   PersonJoin
+	video  VideoMode // the tiles'; VideoNone shows no cameras
 	own    *ownTile
 	codec  media.VideoCodec
 	log    zerolog.Logger
@@ -146,6 +153,8 @@ type tiles struct {
 
 	moving  bool      // loop only: own hides or comes back
 	ownNext time.Time // loop only: own does not come back before
+
+	cameras cameras
 
 	mu    sync.Mutex
 	up    int
@@ -176,6 +185,7 @@ type tile struct {
 	cancel context.CancelFunc
 	call   MatrixCall
 	unmark func()
+	camera *cameraPlace // nil under VideoNone
 }
 
 // gone reports whether they have left the call at now: missing for longer than a roster
@@ -184,9 +194,10 @@ func (x *tile) gone(now time.Time) bool {
 	return !x.missing.IsZero() && now.Sub(x.missing) >= tileGrace
 }
 
-// showPeople starts the tiles of people; own and codec (ConnectMedia's) are the call's.
-func showPeople(people People, join PersonJoin, own *ownTile, codec media.VideoCodec, log zerolog.Logger) *tiles {
-	t := &tiles{people: people, join: join, own: own, codec: codec, log: log, stopping: make(chan struct{}),
+// showPeople starts the tiles of people, joined by join with video; own and codec
+// (ConnectMedia's) are the call's.
+func showPeople(people People, join PersonJoin, video VideoMode, own *ownTile, codec media.VideoCodec, log zerolog.Logger) *tiles {
+	t := &tiles{people: people, join: join, video: video, own: own, codec: codec, log: log, stopping: make(chan struct{}),
 		over: make(chan struct{}), ops: make(chan func()), all: map[Person]*tile{}, away: map[id.UserID]bool{}}
 	go t.loop()
 	return t
@@ -351,7 +362,7 @@ func (t *tiles) open(x *tile) {
 	x.ctx, x.cancel = context.WithCancel(context.Background())
 	ctx, id := x.ctx, x.who.ID()
 	go func() {
-		call, unmark, err := t.join(ctx, id)
+		call, unmark, err := t.join(ctx, id, t.video)
 		if err == nil {
 			if err = call.ConnectMedia(ctx, t.codec); err == nil {
 				err = waitHeard(ctx, call)
@@ -398,7 +409,7 @@ func waitHeard(ctx context.Context, call MatrixCall) error {
 	return nil
 }
 
-// opened hands x's voice from the bot's track to the tile.
+// opened hands x's voice from the bot's track to the tile, and their camera to it.
 func (t *tiles) opened(x *tile, call MatrixCall, unmark func()) {
 	x.call, x.unmark = call, unmark
 	if x.ctx.Err() != nil { // given up meanwhile; whoever is back gets a new one
@@ -407,6 +418,10 @@ func (t *tiles) opened(x *tile, call MatrixCall, unmark func()) {
 	}
 	x.state, x.since = tileUp, time.Now()
 	call.Play(x.who.Take())
+	if t.video != VideoNone {
+		x.camera = t.cameras.place(x.who, x.log)
+		connectVideo(x.camera, call)
+	}
 	t.count(func(s *TileStats) {
 		t.up++
 		s.Opened++
@@ -451,11 +466,15 @@ func (t *tiles) lost(x *tile, call MatrixCall, reason string) {
 }
 
 // close takes x's voice back, if the tile has it, and hangs the tile up. The tile stops
-// pulling first: a voice has one puller.
+// pulling first: a voice has one puller. Their camera has nowhere else to go.
 func (t *tiles) close(x *tile, reason string) {
 	if x.state == tileUp {
 		x.call.Play(nil)
 		x.who.Return()
+		if x.camera != nil {
+			x.camera.SendVideoTo(nil)
+			x.camera = nil
+		}
 		x.since = time.Now()
 		t.count(func(*TileStats) { t.up-- })
 	}
@@ -482,5 +501,6 @@ func (t *tiles) take() TileStats {
 	defer t.mu.Unlock()
 	s := t.stats
 	t.stats = TileStats{Most: t.up}
+	s.Cameras, s.Waited = t.cameras.take(time.Now())
 	return s
 }

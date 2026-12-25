@@ -293,7 +293,7 @@ func (e *e2eEnv) testCommandRefused(t *testing.T, x *e2eHub) {
 	}{
 		{a, nil, replyInCall.text},
 		{b, nil, noticeBusy.text},
-		{a, []string{"+10000000002"}, replyUsage("!wa").text},
+		{a, []string{"+10000000002"}, waNet.replyUsage("!wa").text},
 	} {
 		if got := x.h.CallCommand(t.Context(), c.room.ID, e.human.UserID, c.args); got != c.want {
 			t.Errorf("CallCommand %v in %s = %q, want %q", c.args, c.room.ID, got, c.want)

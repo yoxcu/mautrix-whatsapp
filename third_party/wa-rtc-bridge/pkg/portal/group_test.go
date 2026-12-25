@@ -11,14 +11,14 @@ import (
 	"testing"
 	"time"
 
-	"go.mau.fi/whatsmeow/types"
+	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
 	"wa-rtc-bridge/pkg/bridge"
+	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/matrix/rtc"
-	"wa-rtc-bridge/pkg/wa"
 )
 
 // groupName is roomG's name (bridgev2's Portal.Name): its calls' label, never logged.
@@ -33,7 +33,7 @@ func groupCalls(multi bool) Config {
 // announce), whose members are membersG; loginA is attached.
 func newGroupEnv(t *testing.T, cfg Config, announce bool) *env {
 	e := newEnv(t, cfg)
-	e.res.rooms[roomG] = Room{ID: roomG, Owner: owner, Peer: groupG, Name: groupName}
+	e.res.rooms[roomG] = Room{ID: roomG, Owner: owner, Peer: groupG, Group: true, Name: groupName}
 	e.hs.groupPortal(roomG, announce)
 	e.sess.targets = membersG
 	e.attach()
@@ -49,12 +49,12 @@ func (e *env) joins(room id.RoomID, user id.UserID, device id.DeviceID) {
 	e.h.OnEvent(e.t.Context(), evt)
 }
 
-// groupLogClean fails t if the log names the group otherwise than by LogJID, its old-style
+// groupLogClean fails t if the log names the group otherwise than by LogPeer, its old-style
 // ID's number, or the group's name (m8-plan D55, D56); then noNumbers.
 func (e *env) groupLogClean(t *testing.T) {
 	t.Helper()
 	log := e.logs.String()
-	for _, s := range []string{groupG.User, "4917300000009", groupName} {
+	for _, s := range []string{groupID, "4917300000009", groupName} {
 		if strings.Contains(log, s) {
 			t.Errorf("the log holds %q", s)
 		}
@@ -64,21 +64,16 @@ func (e *env) groupLogClean(t *testing.T) {
 
 func TestRoomGroup(t *testing.T) {
 	dm := Room{ID: roomA, Ghost: ghostA, Owner: owner, Peer: peerA}
-	g := Room{ID: roomG, Owner: owner, Peer: groupG, Name: groupName}
-	sess := newFakeSession()
-	if dm.group() || !g.group() {
-		t.Error("group()")
+	g := Room{ID: roomG, Owner: owner, Peer: groupG, Group: true, Name: groupName}
+	sess, h := newFakeSession(), New(waNet, Config{Enabled: true}, Deps{Bot: bot}, zerolog.Nop())
+	if dm.Group || !g.Group {
+		t.Error("Group")
 	}
-	if u, d := dm.identity(bot); u != ghostA || d != GhostDevice {
+	if u, d := h.identity(dm); u != ghostA || d != GhostDevice {
 		t.Errorf("a DM portal's identity %s %s", u, d)
 	}
-	if u, d := g.identity(bot); u != bot || d != BotDevice {
+	if u, d := h.identity(g); u != bot || d != BotDevice {
 		t.Errorf("a group portal's identity %s %s", u, d)
-	}
-	for _, m := range []bridge.VideoMode{bridge.VideoBridged, bridge.VideoCall, bridge.VideoNone} {
-		if dm.videoLimit(m) != m || g.videoLimit(m) != bridge.VideoNone {
-			t.Errorf("videoLimit(%v): DM %v, group %v", m, dm.videoLimit(m), g.videoLimit(m))
-		}
 	}
 	if dm.callers() != nil {
 		t.Error("a DM portal names callers")
@@ -101,7 +96,7 @@ func TestRoomGroup(t *testing.T) {
 	if got := g.label(t.Context(), sess); got != groupName {
 		t.Errorf("a group portal's label %q", got)
 	}
-	if got := (Room{Peer: groupG}).label(t.Context(), sess); got != "the group" {
+	if got := (Room{Peer: groupG, Group: true}).label(t.Context(), sess); got != "the group" {
 		t.Errorf("an unnamed group portal's label %q", got)
 	}
 }
@@ -181,7 +176,7 @@ func TestGroupCallCommand(t *testing.T) {
 		}
 	}
 	line := e.logs.line("call command: ringing you, then calling the group on WhatsApp")
-	if line["peer_jid"] != wa.MaskJID(groupG, types.EmptyJID) || line["members"] != float64(len(membersG)) {
+	if line["peer_jid"] != logid.Mask(groupG) || line["members"] != float64(len(membersG)) {
 		t.Errorf("command line %v", line)
 	}
 	if ms := e.kv.markers(t); len(ms) != 0 {
@@ -209,6 +204,87 @@ func TestGroupCallCommandOneMember(t *testing.T) {
 	e.groupLogClean(t)
 }
 
+// A DM call has the mode it was given and no tiles; a group call is a video call or has no
+// video of yours, and its tiles have the mode it was given if group video is on.
+func TestVideoModes(t *testing.T) {
+	dm, g := Room{Ghost: ghostA, Peer: peerA}, Room{Peer: groupG, Group: true}
+	for _, on := range []bool{false, true} {
+		h := &Hub{cfg: Config{GroupCalls: GroupCalls{Video: on}}}
+		for _, m := range []bridge.VideoMode{bridge.VideoBridged, bridge.VideoCall, bridge.VideoNone} {
+			if yours, people := h.videoModes(dm, m); yours != m || people != bridge.VideoNone {
+				t.Errorf("DM, %v: %v, people %v", m, yours, people)
+			}
+			wantYours, wantPeople := bridge.VideoNone, bridge.VideoNone
+			if m == bridge.VideoCall {
+				wantYours = m
+			}
+			if on {
+				wantPeople = m
+			}
+			if yours, people := h.videoModes(g, m); yours != wantYours || people != wantPeople {
+				t.Errorf("group, video %v, %v: %v, people %v", on, m, yours, people)
+			}
+		}
+	}
+}
+
+// `!wa call video` in a group portal (m8b-plan 4.1): the bot joins and dials as a video call,
+// also to a group's one other member; with the "calls voice" setting it is a voice call and
+// the reply says why. The members' tiles show their cameras also in a plain `!wa call`, but
+// not with that setting, nor while group video is off.
+func TestGroupCallCommandVideo(t *testing.T) {
+	for _, tc := range []struct {
+		name, setting string
+		args          []string
+		members       int
+		reply         string
+		mode, people  bridge.VideoMode
+	}{
+		{"video", "", []string{"video"}, len(membersG), "Answer the ring here to call this group on WhatsApp as a " +
+			"video call. Every member's phone rings.", bridge.VideoCall, bridge.VideoCall},
+		{"any case, one member", "video", []string{"Video"}, 1, replyGroupVideoRing, bridge.VideoCall, bridge.VideoCall},
+		{"the voice setting", "voice", []string{"video"}, len(membersG), "Answer the ring here to call this group on " +
+			"WhatsApp. Every member's phone rings. It is a voice call and nobody sees your camera: video is off for you " +
+			"(`!wa calls voice`).", bridge.VideoNone, bridge.VideoNone},
+		{"no argument", "video", nil, len(membersG), replyGroupRing, bridge.VideoNone, bridge.VideoBridged},
+		{"group video off", "video", nil, len(membersG), replyGroupRing, bridge.VideoNone, bridge.VideoNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := groupCalls(true)
+			cfg.GroupCalls.Video = tc.name != "group video off"
+			e := newGroupEnv(t, cfg, false)
+			e.sess.targets = membersG[:tc.members]
+			if tc.setting != "" {
+				e.kv.set(waNet.settingKey(owner), tc.setting)
+			}
+			if reply := e.call(roomG, owner, tc.args...); reply != tc.reply {
+				t.Fatalf("reply %q, want %q", reply, tc.reply)
+			}
+			c := e.ghostJoined(t)
+			if c.mode != tc.mode || c.For(carol) || !c.For(owner) {
+				t.Errorf("joined with %v, want %v, for the owner alone", c.mode, tc.mode)
+			}
+			if c.peopleVideo != tc.people {
+				t.Errorf("the members' tiles join with %v, want %v", c.peopleVideo, tc.people)
+			}
+			rung(t, c)
+			e.ownerJoins(roomG)
+			leg := e.dialled(t)
+			if leg.group != groupG || !slices.Equal(leg.targets, membersG[:tc.members]) ||
+				leg.video != (tc.mode == bridge.VideoCall) {
+				t.Errorf("dialled %v %v video %v", leg.group, leg.targets, leg.video)
+			}
+			leg.end("hung up by the peer")
+			e.waitCallOver(roomG)
+			line := e.logs.line("call command: ringing you, then calling the group on WhatsApp")
+			if line["video_mode"] != tc.mode.String() || line["people_video_mode"] != tc.people.String() {
+				t.Errorf("command line %v", line)
+			}
+			e.groupLogClean(t)
+		})
+	}
+}
+
 // Every group refusal is the command's reply before any ring: nothing joined or dialled,
 // the room idle, the refusal logged by kind; the roster is read only when the checks
 // before it passed: D65's list first (also for a shared portal or one without your
@@ -220,15 +296,16 @@ func TestGroupCallCommandRefused(t *testing.T) {
 		e.hs.setState(roomG, rtc.CallMemberType, *evt.StateKey, owner, evt.Content.Raw)
 		e.hs.mu.Unlock()
 	}
-	many := make([]types.JID, 32)
+	many := make([]string, 32)
 	for i := range many {
-		many[i] = types.NewJID(fmt.Sprint(100000000000000+i), types.HiddenUserServer)
+		many[i] = fmt.Sprint(100000000000000+i, "@lid")
 	}
 	shared := func(e *env) { e.res.groupErr = ErrSharedPortal }
 	noLogin := func(e *env) { e.res.groupErr = fmt.Errorf("glue: %w", ErrNoLogin) }
 	for _, tc := range []struct {
 		name, kind, reply string
 		cfg               *Config // nil: groupCalls(true)
+		args              []string
 		reads             int32
 		setup             func(e *env)
 	}{
@@ -245,11 +322,11 @@ func TestGroupCallCommandRefused(t *testing.T) {
 		{name: "not connected", kind: "not_connected", reply: noticeNotConnected.text,
 			setup: func(e *env) { e.sess.disconnected.Store(true) }},
 		{name: "calls off, not connected", kind: "calls_off", reply: noticeCallsOff("!wa").text, setup: func(e *env) {
-			e.kv.set(settingPrefix+string(owner), "off")
+			e.kv.set(waNet.settingKey(owner), "off")
 			e.sess.disconnected.Store(true)
 		}},
 		{name: "setting unreadable", kind: "setting_unreadable", reply: noticeSettingUnreadable.text,
-			setup: func(e *env) { e.kv.set(settingPrefix+string(owner), "loud") }},
+			setup: func(e *env) { e.kv.set(waNet.settingKey(owner), "loud") }},
 		{name: "roster unreadable", kind: "roster_unreadable", reply: replyRoster.text, reads: 1,
 			setup: func(e *env) { e.sess.targetsErr = errors.New("iq timed out") }},
 		{name: "no members", kind: "no_members", reply: replyNoMembers.text, reads: 1,
@@ -269,13 +346,22 @@ func TestGroupCallCommandRefused(t *testing.T) {
 					return cli
 				}
 			}},
+		{name: "video off", kind: "group_video_off", args: []string{"video"}, reply: "Group video calls are not switched " +
+			"on yet on this bridge, so nobody was called. For a voice call, send `!wa call`."},
+		{name: "video, one member, multi and video off", kind: "group_video_off", args: []string{"video"},
+			reply: replyGroupVideoOff("!wa").text, cfg: new(groupCalls(false)),
+			setup: func(e *env) { e.sess.targets = membersG[:1] }},
+		{name: "video, not listed", kind: "group_calls_off", args: []string{"video"}, reply: replyGroupsOff.text,
+			cfg: &Config{GroupCalls: GroupCalls{Multi: true, Video: true}}},
+		{name: "video, multi off", kind: "multi_off", args: []string{"video"}, reply: replyMultiOff.text, reads: 1,
+			cfg: &Config{GroupCalls: GroupCalls{Users: []id.UserID{owner}, Video: true}}},
 		{name: "late answer", kind: "call_ended", reply: noticeCallEnded.text, setup: func(e *env) {
 			e.h.mu.Lock()
 			e.h.late[roomG] = lateJoin{until: time.Now().Add(time.Minute)}
 			e.h.mu.Unlock()
 		}},
 		{name: "calls off", kind: "calls_off", reply: noticeCallsOff("!wa").text,
-			setup: func(e *env) { e.kv.set(settingPrefix+string(owner), "off") }},
+			setup: func(e *env) { e.kv.set(waNet.settingKey(owner), "off") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := groupCalls(true)
@@ -286,7 +372,7 @@ func TestGroupCallCommandRefused(t *testing.T) {
 			if tc.setup != nil {
 				tc.setup(e)
 			}
-			if reply := e.call(roomG, owner); reply != tc.reply {
+			if reply := e.call(roomG, owner, tc.args...); reply != tc.reply {
 				t.Errorf("reply %q, want %q", reply, tc.reply)
 			}
 			e.noDial(t)
@@ -429,7 +515,7 @@ func TestGroupCallMember(t *testing.T) {
 		{"not listed", Config{}, nil},
 		{"shared", groupCalls(true), func(e *env) { e.res.groupErr = ErrSharedPortal }},
 		{"no login", groupCalls(true), func(e *env) { e.res.groupErr = ErrNoLogin }},
-		{"setting unreadable", groupCalls(true), func(e *env) { e.kv.set(settingPrefix+string(owner), "loud") }},
+		{"setting unreadable", groupCalls(true), func(e *env) { e.kv.set(waNet.settingKey(owner), "loud") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newGroupEnv(t, tc.cfg, false)
@@ -444,14 +530,14 @@ func TestGroupCallMember(t *testing.T) {
 			if e.logs.line("looking up the portal failed: not calling") != nil {
 				t.Error("a refusal logged as a failed lookup")
 			}
-			if tc.name == "setting unreadable" && e.logs.line("reading the call setting failed: no hint") == nil {
+			if tc.name == "setting unreadable" && e.logs.line("reading the call setting failed: not calling") == nil {
 				t.Error("no Warn for the failed setting read")
 			}
 		})
 	}
 	t.Run("calls off", func(t *testing.T) {
 		e := newGroupEnv(t, groupCalls(true), false)
-		e.kv.set(settingPrefix+string(owner), "off")
+		e.kv.set(waNet.settingKey(owner), "off")
 		e.ownerJoins(roomG)
 		waitFor(t, "the bot's notice", func() bool { return len(e.hs.notices(roomG, bot)) == 1 })
 		if got := e.hs.notices(roomG, bot); got[0] != noticeCallsOff("!wa").text {

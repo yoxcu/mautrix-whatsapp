@@ -62,10 +62,8 @@ type Leg struct {
 	onDone      func() // Session.NewLeg's: forget the call once the leg is done
 
 	// Video (video.go).
-	video   media.VideoSwitch // the peer's frames, to SendVideoTo's sink; sealed in a group call (D59)
-	stanzas queue             // our video stanzas, sent in order (D18)
-	vmu     sync.Mutex
-	vrx     media.VideoRxStats // since the previous VideoStats; VideoCall is IsVideo when wired
+	cam     *camera // the peer's: a 1:1 call's; a group call's members have their own (people.go)
+	stanzas queue   // our video stanzas, sent in order (D18)
 
 	// Our video (send.go).
 	clk     media.Clock // the send half's time; tests run it in virtual time
@@ -95,6 +93,7 @@ type control interface {
 	StopVideo() error
 	StartVideo() error
 	RequestPeerKeyframe() error
+	RequestParticipantKeyframe(ssrc uint32) error
 	SendVideoWithDuration(accessUnit []byte, duration time.Duration) error
 	Receive(sink meowcaller.AudioSink)
 	OnParticipantAudio(fn func(meowcaller.ParticipantAudioFrame))
@@ -154,11 +153,11 @@ func newLeg(call control, rx RingConfig, log zerolog.Logger) *Leg {
 		ready:    make(chan struct{}),
 		accepted: make(chan struct{}),
 		done:     make(chan struct{}),
-		vrx: media.VideoRxStats{VideoCall: video, RTPOrientation: -1, StanzaOrientation: -1, LastRaw: -1,
-			Orientation: -1},
-		clk: media.RealClock{},
-		snd: sender{idle: sendIdle, video: video},
+		cam:      newCamera(func(uint32) error { return call.RequestPeerKeyframe() }, log),
+		clk:      media.RealClock{},
+		snd:      sender{idle: sendIdle, video: video},
 	}
+	l.cam.rx.VideoCall = video
 	l.src = &sourceAdapter{src: &l.tx}
 	l.stanzas.done = l.done
 	l.out.done = l.done
@@ -182,9 +181,9 @@ func (l *Leg) mediaReady(now time.Time) {
 	l.once.Do(func() {
 		l.log.Info().Msg("whatsapp media flowing (first inbound packet decoded)")
 		close(l.ready)
-		l.vmu.Lock()
-		video := l.vrx.VideoCall
-		l.vmu.Unlock()
+		l.cam.mu.Lock()
+		video := l.cam.rx.VideoCall
+		l.cam.mu.Unlock()
 		if video {
 			l.markVideoOn(now)
 		}
@@ -309,10 +308,11 @@ func (l *Leg) EndReason() string {
 // meowcaller ends such a call with "server:<code>" (an error ack with a call ID).
 func (l *Leg) Refused() bool { return strings.HasPrefix(l.EndReason(), "server:") }
 
-// Hangup ends the call (before an outgoing call is accepted: cancels it). Done is
-// closed when it returns, even if meowcaller does not report the end (it doesn't for
-// calls whose media already died). Once the call ended it does nothing: meowcaller would
-// send a stray terminate for a call it already dropped.
+// Hangup ends the call (before an outgoing call is accepted: cancels it) and tells WhatsApp;
+// a group call that others started goes on for them (D76). Done is closed when it returns,
+// even if meowcaller does not report the end (it doesn't for calls whose media already
+// died). Once the call ended it does nothing: meowcaller would send a stray terminate for a
+// call it already dropped.
 func (l *Leg) Hangup(reason string) {
 	if err := l.end(reason, l.call.Hangup); err != nil {
 		l.log.Debug().Err(err).Msg("hangup")

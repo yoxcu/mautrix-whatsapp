@@ -105,11 +105,12 @@ type sender struct {
 
 	ready, answered bool // meowcaller's OnReady; our answer or the callee's accept: open = both
 	refused         bool // RefuseVideo: the call never becomes video for us
-	// grouped: the call turned into a group call (m8-plan D59): it never becomes video
-	// for us and never gets our 0, which would turn the members' call to voice [I], also
-	// when refused. videoCall: the call was video at its media start and no 0 of ours
-	// made it voice, so the call announces our camera on at open, which grouped answers
-	// with our 6.
+	// grouped: a group voice call, or a 1:1 call that turned into a group call (m8-plan
+	// D59): it never becomes video for us and never gets our 0, which would turn the
+	// members' call to voice [I], also when refused. A group call we dialled as video is
+	// not grouped: it sends our camera as a 1:1 video call does (m8b-plan 4.1).
+	// videoCall: the call was video at its media start and no 0 of ours made it voice, so
+	// the call announces our camera on at open, which grouped answers with our 6.
 	grouped, videoCall bool
 	// video: the call is video for us (the offer had video, we dialled video, we accepted
 	// the phone's switch, the phone's 4 or 1 answered our 11); cleared by the phone's 0.
@@ -160,8 +161,8 @@ func (s *sender) refuse() { s.refused, s.video = true, false }
 
 // escalated is the call turning into a group call (m8-plan D59): it takes no video for
 // us from now on, and a camera we announced on is announced off (6, as any off), now or,
-// before open, at open; the idle timer stops. An 11 of ours still out is forgotten: the
-// phone's late 4 or 1 no longer makes the call video. No 0 follows from here on (grouped).
+// before open, at open; the idle timer stops. An 11 of ours still out is forgotten.
+// No 0 follows from here on (grouped).
 func (s *sender) escalated() step {
 	s.grouped, s.video, s.asked = true, false, false
 	st := s.off("group_call")
@@ -419,13 +420,13 @@ func (s *sender) acceptFailed() step {
 	return step{}
 }
 
-// peerState is one of the phone's video states at now. On its 4 meowcaller has just sent
-// our 1 and enabled our sender (and fired the keyframe callback before this, so the IDR
-// wait starts here): a live camera in a video call takes it, a call that takes no video
-// gets our 0 (as accepted), anything else our 6 again, also a group call. Its 4 or 1 to
-// our 11 makes the call video for us (meowcaller opened our sender as above, D31), also
-// after our 6. Its 5 or 8 declines our 11 (meowcaller closed our sender) and cancels its
-// own switch. Its 3 or 11 is its own switch, which waits for our AcceptVideo. Its 0 [U,
+// peerState is one of the phone's video states at now, in a 1:1 call only (Leg.videoState).
+// On its 4 meowcaller has just sent our 1 and enabled our sender (and fired the keyframe
+// callback before this, so the IDR wait starts here): a live camera in a video call takes
+// it, a call that takes no video gets our 0 (as accepted), anything else our 6 again. Its 4
+// or 1 to our 11 makes the call video for us (meowcaller opened our sender as above, D31),
+// also after our 6. Its 5 or 8 declines our 11 (meowcaller closed our sender) and cancels
+// its own switch. Its 3 or 11 is its own switch, which waits for our AcceptVideo. Its 0 [U,
 // block 1e] makes the call voice for us: frames are dropped from now on, no stanza.
 func (s *sender) peerState(now time.Time, raw int) step {
 	switch raw {
@@ -455,7 +456,7 @@ func (s *sender) peerState(now time.Time, raw int) step {
 			}
 			return step{arm: true}
 		}
-		if s.refused && !s.grouped {
+		if s.refused {
 			return step{stanza: stanzaMute, why: "refused"}
 		}
 		s.announced = announcedOn // meowcaller's 1

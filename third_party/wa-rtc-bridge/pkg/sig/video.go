@@ -310,6 +310,14 @@ func newConnVideo(p *pionConn, hooks *videoHooks) *connVideo {
 	return v
 }
 
+// locked runs f under mu, which a panic in it leaves unlocked: the call's end waits for the
+// goroutines that take it.
+func (v *connVideo) locked(f func()) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	f()
+}
+
 // owns reports whether ssrc is the peer's video or its retransmissions.
 func (v *connVideo) owns(ssrc uint32) bool { return ssrc == v.remoteSSRC || ssrc == v.remoteRTX }
 
@@ -319,9 +327,7 @@ func (v *connVideo) read(rp rtp.Packet, now time.Time) {
 	if ext := rp.GetExtension(extTransportCC); len(ext) == 2 {
 		// One counter over the stream and its retransmissions. libwebrtc's sender takes
 		// packets without this feedback as still on their way and throttles (SR5).
-		v.mu.Lock()
-		v.twcc.Record(rp.SSRC, binary.BigEndian.Uint16(ext), now.Sub(v.began).Microseconds())
-		v.mu.Unlock()
+		v.locked(func() { v.twcc.Record(rp.SSRC, binary.BigEndian.Uint16(ext), now.Sub(v.began).Microseconds()) })
 	}
 	if !v.p.media.Load() {
 		return
@@ -381,9 +387,8 @@ func (v *connVideo) read(rp rtp.Packet, now time.Time) {
 			v.cvo[rp.Timestamp] = int(ext[0] & 3)
 		}
 	}
-	v.mu.Lock()
-	lost := v.nack.received(seq, now)
-	v.mu.Unlock()
+	var lost []uint16
+	v.locked(func() { lost = v.nack.received(seq, now) })
 	v.sendNACK(lost)
 	v.write(v.reorder.Push(media.RTPPacket{Seq: seq, TS: rp.Timestamp, Marker: rp.Marker, Payload: slices.Clone(pl)}, now), now)
 }
@@ -407,9 +412,7 @@ func (v *connVideo) write(out []media.Ordered, now time.Time) {
 		if !ok || !v.asm.Continues(head.Payload) {
 			return
 		}
-		v.mu.Lock()
-		v.nack.skip(head.Seq)
-		v.mu.Unlock()
+		v.locked(func() { v.nack.skip(head.Seq) })
 		out = v.reorder.Release(head.Seq, now)
 	}
 }
@@ -433,10 +436,9 @@ func (v *connVideo) feedback() {
 			return
 		case <-t.C():
 		}
-		v.mu.Lock()
-		fb := v.twcc.BuildFeedbackPacket()
-		lost := v.nack.again(time.Now())
-		v.mu.Unlock()
+		var fb []rtcp.Packet
+		var lost []uint16
+		v.locked(func() { fb, lost = v.twcc.BuildFeedbackPacket(), v.nack.again(time.Now()) })
 		if len(fb) > 0 {
 			if err := v.p.sendRTCP(fb); err != nil {
 				v.p.log.Debug().Err(err).Msg("signal transport feedback not sent")

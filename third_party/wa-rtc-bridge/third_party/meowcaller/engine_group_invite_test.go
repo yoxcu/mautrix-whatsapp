@@ -422,6 +422,42 @@ func TestGroupInviteRepeatedOffer(t *testing.T) {
 	})
 }
 
+// An offer that lists us as only invited rings nobody and leaves nothing behind: it comes
+// when we connect during a call, and after a ring that ended. The offer after it that calls
+// us rings, without a relay of its own too [seen live]. A call that rings here goes on.
+func TestGroupInviteOnlyInvited(t *testing.T) {
+	inviteCall(t, func(it *inviteTest) {
+		invited := func(tx string) waBinary.Node {
+			n := it.rosterNode(tx, false, false)
+			n.Content.([]waBinary.Node)[0].Attrs["state"] = "invited"
+			return n
+		}
+		ignored := func(when string, calls int) {
+			t.Helper()
+			it.offer(nil, invited("5"))
+			it.sends(when, "")
+			if len(it.offers) != calls || it.entry() != nil {
+				t.Fatalf("%s: %d calls, entry %v", when, len(it.offers), it.entry())
+			}
+		}
+		ignored("while connecting", 0)
+		it.ring()
+		it.offer(nil, invited("5"))
+		it.sends("while it rings", "")
+		if len(it.offers) != 1 || it.entry() == nil {
+			t.Fatal("the ring was not kept")
+		}
+		it.eng.onTerminate("CID", "")
+		it.endReason()
+		ignored("after the ring", 1)
+		it.ring()
+		if len(it.offers) != 2 {
+			t.Fatal("rung again, it did not ring")
+		}
+		it.call.EndLocally("done")
+	})
+}
+
 // An accept that cannot be sent is an error, and the call is over.
 func TestGroupInviteAcceptNotSent(t *testing.T) {
 	inviteCall(t, func(it *inviteTest) {
@@ -495,7 +531,7 @@ func TestGroupInviteWithoutMedia(t *testing.T) {
 				if r := it.endReason(); r != tc.want || it.entry() != nil {
 					t.Fatalf("end %q after %s, want %q", r, time.Since(start), tc.want)
 				}
-				it.sends("the end", "accept")
+				it.sends("the end", "accept terminate")
 			})
 		})
 	}
@@ -533,16 +569,18 @@ func TestGroupInviteWithoutMedia(t *testing.T) {
 	})
 }
 
-// How a group call that others started is left: silently by default, with one stanza once
-// switched on. The media's end counts as leaving too.
+// How a group call that others started ends here: leaving it, also by the media's end, is
+// always told with one terminate; before our accept only a decline is told, with one reject.
 func TestGroupInviteExit(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		leave func(it *inviteTest)
-		want  string // the stanza once switched on
+		want  string // the stanza; none if empty
 	}{
 		{"hangup", func(it *inviteTest) { it.answer(); _ = it.call.Hangup() }, "terminate"},
+		{"hangup while it rings", func(it *inviteTest) { _ = it.call.Hangup() }, ""},
 		{"reject", func(it *inviteTest) { _ = it.call.Reject() }, "reject"},
+		{"only here", func(it *inviteTest) { it.call.EndLocally("answered elsewhere") }, ""},
 		{"no media", func(it *inviteTest) { it.answer(); time.Sleep(groupMediaLimit) }, "terminate"},
 		{"lost relay", func(it *inviteTest) {
 			it.memberKey(1)
@@ -553,42 +591,39 @@ func TestGroupInviteExit(t *testing.T) {
 			ch.Close()
 		}, "terminate"},
 	} {
-		for _, on := range []bool{false, true} {
-			inviteCall(t, func(it *inviteTest) {
-				it.eng.c.SetGroupExitStanzas(on)
-				it.ring()
-				tc.leave(it)
-				synctest.Wait()
-				var exits []waBinary.Node
-				it.eng.mu.Lock()
-				for _, n := range it.sent {
-					if n.GetChildren()[0].Tag != "accept" {
-						exits = append(exits, n)
-					}
+		inviteCall(t, func(it *inviteTest) {
+			it.ring()
+			tc.leave(it)
+			synctest.Wait()
+			var exits []waBinary.Node
+			it.eng.mu.Lock()
+			for _, n := range it.sent {
+				if n.GetChildren()[0].Tag != "accept" {
+					exits = append(exits, n)
 				}
-				it.sent = nil
-				it.eng.mu.Unlock()
-				if it.endReason() == "" {
-					t.Fatalf("%s: the call goes on", tc.name)
+			}
+			it.sent = nil
+			it.eng.mu.Unlock()
+			if it.endReason() == "" {
+				t.Fatalf("%s: the call goes on", tc.name)
+			}
+			if tc.want == "" {
+				if len(exits) != 0 {
+					t.Fatalf("%s: sent %v", tc.name, exits)
 				}
-				if !on {
-					if len(exits) != 0 {
-						t.Fatalf("%s: sent %v", tc.name, exits)
-					}
-				} else if len(exits) != 1 || exits[0].GetChildren()[0].Tag != tc.want || exits[0].Attrs["to"] != types.NewJID("CID", "call") ||
-					tc.want == "reject" && exits[0].GetChildren()[0].Attrs["count"] != "0" {
-					t.Fatalf("%s: sent %v, want one %s to the call", tc.name, exits, tc.want)
-				}
-				// The call is over: nothing more, whoever asks.
-				_ = it.call.Hangup()
-				_ = it.call.Reject()
-				it.sends(tc.name+" twice", "")
-			})
-		}
+			} else if len(exits) != 1 || exits[0].GetChildren()[0].Tag != tc.want || exits[0].Attrs["to"] != types.NewJID("CID", "call") ||
+				tc.want == "reject" && exits[0].GetChildren()[0].Attrs["count"] != "0" {
+				t.Fatalf("%s: sent %v, want one %s to the call", tc.name, exits, tc.want)
+			}
+			// The call is over: nothing more, whoever asks.
+			_ = it.call.Hangup()
+			_ = it.call.Reject()
+			it.sends(tc.name+" twice", "")
+		})
 	}
 }
 
-// Every other call tells WhatsApp as before, whatever the switch says: a 1:1 call, a group
+// Every other call tells WhatsApp as before: a 1:1 call, a group
 // call we started, a 1:1 call that became a group call.
 func TestOtherCallsTellWhatsAppTheirEnd(t *testing.T) {
 	for _, tc := range []struct {

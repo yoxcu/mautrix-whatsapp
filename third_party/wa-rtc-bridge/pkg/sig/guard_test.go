@@ -53,7 +53,7 @@ var whatsAppCode = []string{
 	"github.com/purpshell/meowcaller",
 	"go.mau.fi/libsignal",
 	"wa-rtc-bridge/pkg/wa",
-	"wa-rtc-bridge/pkg/portal",
+	"wa-rtc-bridge/pkg/waportal",
 }
 
 // pkgPath strips the " [root.test]" suffix go list -test prints for a test variant.
@@ -72,11 +72,11 @@ func isWhatsAppCode(p string) bool {
 }
 
 // TestCoreHasNoWhatsApp keeps WhatsApp code out of what a Signal fork imports. The
-// roots cover their dependencies; pkg/sigleg is the Signal leg (sg3-plan SD46), and
-// internal/mxbot is one because sig-test -bridge imports it (SD44). SG5 adds the
-// neutral hub. A pkg/bridge import of pkg/wa or pkg/portal is already an import cycle,
-// so this guard catches pkg/sig reaching them and any core package importing whatsmeow,
-// meowcaller or libsignal. The core is the roots and the wrb packages they depend on,
+// roots cover their dependencies; pkg/sigleg is the Signal leg (sg3-plan SD46),
+// pkg/portal the call hub every fork uses (sg5: WhatsApp's half is pkg/waportal), and
+// internal/mxbot is one because sig-test -bridge imports it (SD44). A pkg/bridge import
+// of pkg/wa is already an import cycle, so this guard catches the other roots reaching
+// it and any core package importing whatsmeow, meowcaller or libsignal. The core is the roots and the wrb packages they depend on,
 // none of them WhatsApp code, so every WhatsApp package in their dependencies is
 // reached through an edge from a package that is not; the guard names those edges.
 // -test adds the test imports of every core package, not only the roots': sync-fork.sh
@@ -86,13 +86,13 @@ func isWhatsAppCode(p string) bool {
 func TestCoreHasNoWhatsApp(t *testing.T) {
 	var core []string
 	for _, p := range goListDeps(t, "wa-rtc-bridge/pkg/bridge", "wa-rtc-bridge/pkg/sig", "wa-rtc-bridge/pkg/sigleg",
-		"wa-rtc-bridge/internal/mxbot") {
+		"wa-rtc-bridge/pkg/portal", "wa-rtc-bridge/internal/mxbot") {
 		if strings.HasPrefix(p, "wa-rtc-bridge/") && !isWhatsAppCode(p) {
 			core = append(core, p)
 		}
 	}
-	if len(core) < 4 {
-		t.Fatalf("go list found %d core packages, want the four roots and more", len(core))
+	if len(core) < 5 {
+		t.Fatalf("go list found %d core packages, want the five roots and more", len(core))
 	}
 	lines := goListDeps(t, append([]string{"-test", "-f",
 		"{{.ImportPath}}{{range .Imports}}\t{{.}}{{end}}"}, core...)...)

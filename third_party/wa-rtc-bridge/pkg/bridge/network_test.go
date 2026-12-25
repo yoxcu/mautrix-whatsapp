@@ -98,7 +98,7 @@ func networkCases() []networkCase {
 		{"outbound declined", endWhileRinging(CalleeRejected),
 			texts{[]string{outStart, "Alice (+491) declined the Signal call"}, "signal: rejected", ""}},
 		{"outbound missed", func(t *testing.T, o CallOptions) *run {
-			o.DialTimeout = 50 * time.Millisecond
+			o.Network.DialTimeout = 50 * time.Millisecond
 			return ringing(t, o)
 		}, texts{[]string{outStart, "Alice (+491) did not answer on Signal"}, "no answer on Signal within 50ms", ""}},
 		{"outbound missed by the far side", endWhileRinging("timeout"),

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,7 +17,6 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
-	"go.mau.fi/whatsmeow/types"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
@@ -25,7 +25,6 @@ import (
 	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/matrix/rtc"
 	"wa-rtc-bridge/pkg/media"
-	"wa-rtc-bridge/pkg/wa"
 )
 
 const (
@@ -40,17 +39,52 @@ const (
 	roomG  = id.RoomID("!g:hs") // a group portal (newGroupEnv)
 	loginA = LoginKey("4900000001")
 	label  = "Alice (+491)"
+	// groupID is groupG without its server.
+	groupID = "4917300000009-1600000000"
 )
 
 var (
-	peerA = types.NewJID("111", types.HiddenUserServer)
-	peerB = types.NewJID("222", types.HiddenUserServer)
+	peerA = "111@lid"
+	peerB = "222@lid"
 	// groupG is roomG's group, old-style: its ID carries a (fake) creator's number, which
 	// must reach no log line (m8-plan D56).
-	groupG = types.NewJID("4917300000009-1600000000", types.GroupServer)
+	groupG = groupID + "@g.us"
 	// membersG are groupG's other members as GroupCallTargets reads them: LIDs.
-	membersG = []types.JID{types.NewJID("333", types.HiddenUserServer), types.NewJID("444", types.HiddenUserServer),
-		types.NewJID("555", types.HiddenUserServer)}
+	membersG = []string{"333@lid", "444@lid", "555@lid"}
+)
+
+// waNet is WhatsApp (waportal.Network, which this package may not import; that package's
+// test pins the values), sigNet a network
+// without group calls.
+var (
+	waNet = Network{Network: bridge.Network{Name: "WhatsApp", Codec: media.H264}, GhostDevice: "WAVOICE", BotDevice: "WABOT",
+		KVPrefix: "wa_rtc_calls", Groups: true}
+	sigNet = Network{Network: bridge.Network{Name: "Signal", Codec: media.VP8}, GhostDevice: "SIGVOICE", BotDevice: "SIGBOT",
+		KVPrefix: "signal_rtc_calls"}
+)
+
+// waNet's devices and texts, as most tests expect them; TestTexts has the texts' wording.
+const (
+	GhostDevice id.DeviceID = "WAVOICE"
+	BotDevice   id.DeviceID = "WABOT"
+)
+
+var (
+	noticeBusy              = waNet.noticeBusy()
+	noticeNotConnected      = waNet.noticeNotConnected()
+	noticeSweeping          = waNet.noticeSweeping()
+	noticeCallEnded         = waNet.noticeCallEnded()
+	noticeSettingUnreadable = waNet.noticeSettingUnreadable()
+	noticeCallsOff          = waNet.noticeCallsOff
+	noticeGroupHint         = waNet.noticeGroupHint
+	noticeGroupCallEnded    = waNet.noticeGroupCallEnded
+	replyNotOwner           = waNet.replyNotOwner()
+	replyInCall             = waNet.replyInCall()
+	replyNoMembers          = waNet.replyNoMembers()
+	replyRoster             = waNet.replyRoster()
+	replyGroupRing          = waNet.replyGroupRing()
+	replyGroupVideoRing     = waNet.replyGroupVideoRing()
+	replyInElementCall      = waNet.replyInElementCall
 )
 
 // hsReq is one request the fake homeserver answered.
@@ -73,8 +107,7 @@ type stateEvt struct {
 // for appservice users (user_id / device_id query parameters). A request as a device
 // that does not exist gets M_UNKNOWN_DEVICE, as on Synapse.
 type fakeHS struct {
-	t   *testing.T
-	srv *httptest.Server
+	t *testing.T
 
 	mu      sync.Mutex
 	reqs    []hsReq
@@ -89,9 +122,47 @@ type fakeHS struct {
 func newFakeHS(t *testing.T) *fakeHS {
 	f := &fakeHS{t: t, state: map[id.RoomID]map[string]map[string]stateEvt{},
 		devices: map[id.UserID]map[id.DeviceID]bool{}, delayed: map[string][4]string{}}
-	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
-	t.Cleanup(f.srv.Close)
 	return f
+}
+
+// fakeHSURL is where every fakeHS answers, through its RoundTrip.
+const fakeHSURL = "http://hs.test"
+
+// RoundTrip answers without a socket, so a test may run in a synctest bubble. A request to
+// any other host is refused, and a hold that panics with http.ErrAbortHandler breaks the
+// connection, as in net/http.
+func (f *fakeHS) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Scheme+"://"+r.URL.Host != fakeHSURL {
+		return nil, errors.New("connection refused")
+	}
+	if r.Body == nil {
+		r.Body = http.NoBody
+	}
+	defer r.Body.Close()
+	answered := make(chan *http.Response, 1)
+	aborted := make(chan struct{})
+	go func() {
+		defer func() {
+			switch p := recover(); p {
+			case nil:
+			case http.ErrAbortHandler:
+				close(aborted)
+			default:
+				panic(p)
+			}
+		}()
+		w := httptest.NewRecorder()
+		f.serve(w, r)
+		answered <- w.Result()
+	}()
+	select {
+	case resp := <-answered:
+		return resp, nil
+	case <-aborted:
+		return nil, io.ErrUnexpectedEOF
+	case <-r.Context().Done():
+		return nil, r.Context().Err()
+	}
 }
 
 // portal sets up a DM portal: v10, the bot at 9001 and the only service member, owner
@@ -304,18 +375,19 @@ func (f *fakeHS) groupPortal(room id.RoomID, announce bool) {
 	}
 }
 
-// fakeResolver knows the portals of loginA.
+// fakeResolver knows the portals of login.
 type fakeResolver struct {
 	mu         sync.Mutex
+	login      LoginKey
 	rooms      map[id.RoomID]Room
 	err        error
-	groupErr   error                   // Outbound's error for a group portal, if set (ErrSharedPortal, ErrNoLogin)
-	inbound    func()                  // runs at the start of Inbound, if set
-	inboundErr error                   // Inbound's error, if set
-	members    map[types.JID]id.UserID // Member's: who has a ghost in every group portal
+	groupErr   error                // Outbound's error for a group portal, if set (ErrSharedPortal, ErrNoLogin)
+	inbound    func()               // runs at the start of Inbound, if set
+	inboundErr error                // Inbound's error, if set
+	members    map[string]id.UserID // Member's: who has a ghost in every group portal
 }
 
-func (r *fakeResolver) Inbound(_ context.Context, login LoginKey, peer types.JID) (*Room, error) {
+func (r *fakeResolver) Inbound(_ context.Context, login LoginKey, peer string) (*Room, error) {
 	if r.inbound != nil {
 		r.inbound()
 	}
@@ -328,7 +400,7 @@ func (r *fakeResolver) Inbound(_ context.Context, login LoginKey, peer types.JID
 		return nil, r.inboundErr
 	}
 	for _, room := range r.rooms {
-		if room.Peer == peer && login == loginA {
+		if room.Peer == peer && login == r.login {
 			return &room, nil
 		}
 	}
@@ -345,13 +417,13 @@ func (r *fakeResolver) Outbound(_ context.Context, roomID id.RoomID, _ id.UserID
 	if !ok {
 		return nil, "", nil
 	}
-	if room.group() && r.groupErr != nil {
+	if room.Group && r.groupErr != nil {
 		return nil, "", r.groupErr
 	}
-	return &room, loginA, nil
+	return &room, r.login, nil
 }
 
-func (r *fakeResolver) Member(ctx context.Context, login LoginKey, _ id.RoomID, person types.JID) (id.UserID, error) {
+func (r *fakeResolver) Member(ctx context.Context, login LoginKey, _ id.RoomID, person string) (id.UserID, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	ghost := r.members[person]
@@ -360,7 +432,7 @@ func (r *fakeResolver) Member(ctx context.Context, login LoginKey, _ id.RoomID, 
 		return "", ctx.Err()
 	case r.err != nil:
 		return "", r.err
-	case ghost == "" || login != loginA:
+	case ghost == "" || login != r.login:
 		return "", bridge.ErrNoGhost
 	}
 	return ghost, nil
@@ -370,24 +442,29 @@ func (r *fakeResolver) Member(ctx context.Context, login LoginKey, _ id.RoomID, 
 func (r *fakeResolver) isGroup(room id.RoomID) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.rooms[room].group()
+	return r.rooms[room].Group
 }
 
 // fakeKV is an in-memory kv_store. Like bridgev2's KVQuery it fails on a done context, so
 // a read on a cancelled one fails here too; err, if set, fails every request.
 type fakeKV struct {
-	mu  sync.Mutex
-	m   map[string]string
-	err error
+	mu     sync.Mutex
+	m      map[string]string
+	err    error
+	onRead func(key string) // runs in Get once it has its answer, if set (may block: the answer is late)
 }
 
 func (k *fakeKV) Get(ctx context.Context, key string) (string, error) {
 	k.mu.Lock()
-	defer k.mu.Unlock()
-	if err := k.fail(ctx); err != nil {
+	onRead, v, err := k.onRead, k.m[key], k.fail(ctx)
+	k.mu.Unlock()
+	if onRead != nil {
+		onRead(key)
+	}
+	if err != nil {
 		return "", err
 	}
-	return k.m[key], nil
+	return v, nil
 }
 
 func (k *fakeKV) Set(ctx context.Context, key, value string) error {
@@ -418,6 +495,13 @@ func (k *fakeKV) fail(ctx context.Context) error {
 	return k.err
 }
 
+// change sets the fake's own fields while something may be reading.
+func (k *fakeKV) change(f func()) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	f()
+}
+
 // set stores key directly (a test's setup).
 func (k *fakeKV) set(key, value string) {
 	k.mu.Lock()
@@ -428,7 +512,7 @@ func (k *fakeKV) set(key, value string) {
 func (k *fakeKV) markers(t *testing.T) []marker {
 	t.Helper()
 	k.mu.Lock()
-	raw := k.m[kvPrefix+string(loginA)]
+	raw := k.m[waNet.markersKey(loginA)]
 	k.mu.Unlock()
 	if raw == "" {
 		return nil
@@ -448,7 +532,7 @@ func (k *fakeKV) setMarkers(t *testing.T, ms ...marker) {
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	k.m[kvPrefix+string(loginA)] = string(raw)
+	k.m[waNet.markersKey(loginA)] = string(raw)
 }
 
 // fakeSession is a connected WhatsApp session whose Dial and DialGroup hand out fakeLegs;
@@ -458,17 +542,22 @@ type fakeSession struct {
 	dials        atomic.Int32 // Dial's and DialGroup's
 	dialErr      error
 	legs         chan *fakeLeg // every dialled leg
-	targets      []types.JID
+	targets      []string
 	targetsErr   error
 	rosterReads  atomic.Int32
+	offering     func(offering func(callID string)) // runs in Dial, if set
 }
 
 func newFakeSession() *fakeSession { return &fakeSession{legs: make(chan *fakeLeg, 8)} }
 
 func (s *fakeSession) Connected() bool { return !s.disconnected.Load() }
 
-func (s *fakeSession) Dial(_ context.Context, _ types.JID, video bool, _ zerolog.Logger) (bridge.OutboundLeg, error) {
+func (s *fakeSession) Dial(_ context.Context, _ string, video bool, offering func(string), _ zerolog.Logger) (
+	bridge.OutboundLeg, error) {
 	s.dials.Add(1)
+	if s.offering != nil {
+		s.offering(offering)
+	}
 	if s.dialErr != nil {
 		return nil, s.dialErr
 	}
@@ -478,39 +567,42 @@ func (s *fakeSession) Dial(_ context.Context, _ types.JID, video bool, _ zerolog
 	return leg, nil
 }
 
-func (s *fakeSession) GroupCallTargets(context.Context, types.JID) ([]types.JID, error) {
+func (s *fakeSession) GroupCallTargets(context.Context, string) ([]string, error) {
 	s.rosterReads.Add(1)
 	return slices.Clone(s.targets), s.targetsErr
 }
 
-func (s *fakeSession) DialGroup(_ context.Context, group types.JID, targets []types.JID,
+func (s *fakeSession) DialGroup(_ context.Context, group string, targets []string, video bool,
 	_ zerolog.Logger) (bridge.OutboundLeg, error) {
 	s.dials.Add(1)
 	if s.dialErr != nil {
 		return nil, s.dialErr
 	}
 	leg := newFakeLeg()
-	leg.group, leg.targets = group, targets
+	leg.group, leg.targets, leg.video = group, targets, video
 	s.legs <- leg
 	return leg, nil
 }
 
-func (s *fakeSession) Label(context.Context, types.JID) string { return label }
+func (s *fakeSession) IsGroupCall(targets []string) bool { return len(targets) != 1 }
 
-// LogJID is wa.Session.LogJID's rule (wa.MaskJID) for a store that knows no LID: the
-// tests check the hub against the rule itself, and tell that a group reaches the log
-// only through LogJID.
-func (s *fakeSession) LogJID(_ context.Context, peer types.JID) string {
-	return wa.MaskJID(peer, types.EmptyJID)
+func (s *fakeSession) MaxGroupTargets() int { return 31 }
+
+func (s *fakeSession) Label(context.Context, string) string { return label }
+
+// LogPeer masks peer, so the tests tell that a peer reaches the log only through it
+// (pkg/waportal tests WhatsApp's own rule).
+func (s *fakeSession) LogPeer(_ context.Context, peer string) string {
+	return logid.Mask(peer)
 }
 
 // fakeLeg is a WhatsApp leg in both directions that records what is done to it.
 type fakeLeg struct {
 	ready, accepted, done chan struct{}
 	out                   media.Source
-	video                 bool        // outbound: dialled as a WhatsApp video call
-	group                 types.JID   // DialGroup's group (empty: Dial's leg)
-	targets               []types.JID // DialGroup's targets
+	video                 bool     // outbound: dialled as a WhatsApp video call
+	group                 string   // DialGroup's group (empty: Dial's leg)
+	targets               []string // DialGroup's targets
 
 	mu       sync.Mutex
 	log      []string // "answer", "reject", "drop", "hangup <reason>"
@@ -719,17 +811,20 @@ func (s *syncBuffer) line(msg string) map[string]any {
 	return nil
 }
 
-// newEnv makes a hub with cfg (Enabled is set) on the fakes; set e.h.t before attach.
-func newEnv(t *testing.T, cfg Config) *env {
+// newEnv makes a WhatsApp hub with cfg (Enabled is set) on the fakes; set e.h.t before attach.
+func newEnv(t *testing.T, cfg Config) *env { return newEnvOn(t, waNet, cfg) }
+
+// newEnvOn is newEnv with a hub of net.
+func newEnvOn(t *testing.T, net Network, cfg Config) *env {
 	cfg.Enabled = true
 	e := &env{t: t, hs: newFakeHS(t), kv: &fakeKV{m: map[string]string{}}, sess: newFakeSession(), changed: make(chan struct{}, 1),
 		logs: &syncBuffer{}, calls: make(chan *fakeCall, 8), botModes: make(chan bridge.VideoMode, 8),
-		res: &fakeResolver{rooms: map[id.RoomID]Room{
+		res: &fakeResolver{login: loginA, rooms: map[id.RoomID]Room{
 			roomA: {ID: roomA, Ghost: ghostA, Owner: owner, Peer: peerA},
 			roomB: {ID: roomB, Ghost: ghostB, Owner: owner, Peer: peerB}}}}
 	e.hs.portal(roomA, ghostA, true)
 	e.hs.portal(roomB, ghostB, true)
-	e.h = New(cfg, Deps{NewClient: e.client, Bot: bot, Resolver: e.res, KV: e.kv, CommandPrefix: "!wa"},
+	e.h = New(net, cfg, Deps{NewClient: e.client, Bot: bot, Resolver: e.res, KV: e.kv, CommandPrefix: "!wa"},
 		zerolog.New(e.logs).With().Str("component", "calls").Logger())
 	real := e.h.join
 	e.h.join = func(ctx context.Context, cli *mautrix.Client, room id.RoomID, o joinOptions, log zerolog.Logger) (
@@ -792,10 +887,11 @@ func (e *env) noNumbers(t *testing.T) {
 }
 
 func (e *env) client(user id.UserID) *mautrix.Client {
-	cli, err := mautrix.NewClient(e.hs.srv.URL, user, "as-token")
+	cli, err := mautrix.NewClient(fakeHSURL, user, "as-token")
 	if err != nil {
 		e.t.Fatal(err)
 	}
+	cli.Client = &http.Client{Transport: e.hs}
 	cli.SetAppServiceUserID = true
 	cli.DefaultHTTPRetries = 0
 	cli.Log = zerolog.New(e.logs).With().Str("mod", "mautrix").Logger() // logs request bodies at debug
@@ -821,7 +917,7 @@ func (e *env) ghostJoin(ctx context.Context, cli *mautrix.Client, room id.RoomID
 // attach attaches loginA and waits for its sweep.
 func (e *env) attach() *login {
 	e.t.Helper()
-	e.l = e.h.attach("gen1", loginA, e.sess)
+	e.l = e.h.Attach("gen1", loginA, owner, e.sess)
 	e.waitSwept(e.l)
 	return e.l
 }
@@ -883,10 +979,10 @@ func (e *env) ghostState(room id.RoomID, ghost id.UserID) map[string]any {
 }
 
 // incoming offers an incoming call from peer (or in it, a group) on l and returns its leg.
-func (e *env) incoming(l *login, callID string, peer types.JID, video bool) *fakeLeg {
+func (e *env) incoming(l *login, callID string, peer string, video bool) *fakeLeg {
 	leg := newFakeLeg()
-	e.h.offer(l, offer{callID: callID, chat: peer, video: video, at: time.Now(),
-		newLeg: func(zerolog.Logger) inboundLeg { return leg }})
+	e.h.Offer(context.Background(), l, Offer{CallID: callID, Peer: peer, Video: video, At: time.Now(),
+		NewLeg: func(zerolog.Logger) bridge.InboundLeg { return leg }})
 	return leg
 }
 

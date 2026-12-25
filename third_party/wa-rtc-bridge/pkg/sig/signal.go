@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+
+	"wa-rtc-bridge/pkg/guard"
 )
 
 // signaller is a call's way out (SD18): one goroutine sends its messages through
@@ -168,9 +170,7 @@ func (s *signaller) run() {
 		m := q.m
 
 		start := time.Now()
-		ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
-		err := s.send(ctx, m)
-		cancel()
+		err := s.sendOne(m)
 		if err != nil {
 			s.log.Warn().Err(err).Stringer("kind", m.Kind).Msg("signal send failed")
 			if q.res != nil {
@@ -197,4 +197,12 @@ func (s *signaller) run() {
 			q.res <- nil
 		}
 	}
+}
+
+// sendOne sends m, waiting at most timeout; a panic is a failed send.
+func (s *signaller) sendOne(m Message) (err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
+	defer cancel()
+	defer guard.Recover(s.log, func() { err = guard.ErrPanic })
+	return s.send(ctx, m)
 }

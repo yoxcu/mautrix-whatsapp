@@ -52,6 +52,8 @@ func (f *fixture) update(t *testing.T, roster waBinary.Node) {
 func TestGroupOffer(t *testing.T) {
 	nameless := groupRoster(newGroup)
 	delete(nameless.Attrs, "group-jid")
+	invited := groupRoster(newGroup)
+	invited.Content.([]waBinary.Node)[1].Attrs["state"] = "invited" // us
 	for _, c := range []struct {
 		name  string
 		attrs waBinary.Attrs
@@ -65,6 +67,7 @@ func TestGroupOffer(t *testing.T) {
 		{name: "a voice chat", attrs: waBinary.Attrs{"lightweight": "1"}, extra: []waBinary.Node{groupRoster(newGroup)}, none: true},
 		{name: "our phone's own call", attrs: waBinary.Attrs{"call-creator": types.JID{User: ownLID.User, Server: ownLID.Server}},
 			extra: []waBinary.Node{groupRoster(newGroup)}, none: true},
+		{name: "running, not ringing us", extra: []waBinary.Node{invited}, none: true},
 		{name: "1:1, naming a group", attrs: waBinary.Attrs{"group-jid": newGroup}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -158,8 +161,8 @@ func TestGroupOfferNotBridged(t *testing.T) {
 }
 
 // The leg of a group call is a group's from the start; its members being connected, or its
-// media, accepts nothing: the call is incoming. The accept that Answer sends is the only
-// stanza, and leaving sends none.
+// media, accepts nothing: the call is incoming. Answer sends the accept, leaving one
+// terminate, and nothing else is sent (D76).
 func TestGroupInviteLeg(t *testing.T) {
 	f := newFixture(t, nil)
 	sent := f.recordSends(t)
@@ -172,7 +175,7 @@ func TestGroupInviteLeg(t *testing.T) {
 	if warn, _ := l.SilenceLimits(); warn != GroupSilenceWarn {
 		t.Errorf("silence limit %s", warn)
 	}
-	if r := l.Roster(); r.Connected != 2 || r.Self != "invited" || r.Transaction != 3 {
+	if r := l.Roster(); r.Connected != 2 || r.Self != "outgoing" || r.Transaction != 3 {
 		t.Errorf("the offer's roster: %+v", r)
 	}
 	l.mediaReady(time.Now())
@@ -188,7 +191,7 @@ func TestGroupInviteLeg(t *testing.T) {
 		t.Errorf("the answer sent %q", got)
 	}
 	l.Hangup("max duration reached")
-	if got := sent.take(); len(got) != 0 || !isDone(l) || l.EndReason() != "max duration reached" {
+	if got := sent.take(); len(got) != 1 || !strings.Contains(got[0], `to="C1@call"><terminate `) || !isDone(l) || l.EndReason() != "max duration reached" {
 		t.Errorf("leaving sent %q, reason %q", got, l.EndReason())
 	}
 	noLeak(t, f.logs.Bytes())

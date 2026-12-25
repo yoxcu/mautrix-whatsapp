@@ -241,7 +241,7 @@ func TestOutboundWhatsAppEnds(t *testing.T) {
 
 func TestOutboundDialTimeout(t *testing.T) {
 	o := options()
-	o.DialTimeout = 50 * time.Millisecond
+	o.Network.DialTimeout = 50 * time.Millisecond
 	r := ringing(t, o)
 	out := r.wait(t)
 
@@ -258,7 +258,7 @@ func TestOutboundDialTimeout(t *testing.T) {
 func TestOutboundRingingNoWatchdog(t *testing.T) {
 	o := options()
 	o.StatsEvery, o.SilenceWarn, o.NoMediaTimeout = 5*time.Millisecond, 20*time.Millisecond, 60*time.Millisecond
-	o.MaxDuration, o.DialTimeout = 60*time.Millisecond, 300*time.Millisecond
+	o.MaxDuration, o.Network.DialTimeout = 60*time.Millisecond, 300*time.Millisecond
 	r := ringing(t, o)
 	out := r.wait(t)
 

@@ -1,6 +1,8 @@
 package sigleg
 
 import (
+	"github.com/rs/zerolog"
+
 	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/media"
 	"wa-rtc-bridge/pkg/sig"
@@ -21,8 +23,9 @@ var (
 // init takes the call and sets its video handler, once: SetVideo waits for a running
 // handler call, so it must not run under a lock that one may want. What changes later is
 // the switch's sink.
-func (m *callMedia) init(c OutCall) {
+func (m *callMedia) init(c OutCall, log zerolog.Logger) {
 	m.c = c
+	m.audio.log = log
 	m.rx = media.VideoRxStats{Orientation: -1, RTPOrientation: -1, StanzaOrientation: -1, LastRaw: -1}
 	c.SetVideo(sig.VideoHandler{Frame: m.peerFrame, KeyRequest: m.peerKeyRequest,
 		Camera: m.video.SetVideoActive, Bitrate: m.peerLimit})

@@ -38,10 +38,7 @@ func newAudioSender(p *pionConn) (*audioSender, error) {
 	_, _ = rand.Read(r[:])
 	s := &audioSender{p: p, enc: enc, out: make([]byte, media.MaxOpusBytes), first: true,
 		seq: binary.BigEndian.Uint16(r[:2]), ts: binary.BigEndian.Uint32(r[2:]),
-		ssrc: calleeAudioSSRC, src: countingSource{src: p.cc.play, p: p}}
-	if p.cc.role == roleCaller {
-		s.ssrc = callerAudioSSRC
-	}
+		ssrc: p.localAudioSSRC(), src: countingSource{src: p.cc.play, p: p}}
 	return s, nil
 }
 

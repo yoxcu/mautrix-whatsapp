@@ -53,6 +53,7 @@ type timers struct {
 	dataResend      time.Duration // the RTP data state is re-sent this often (rr/core/connection.rs:65-72)
 	iceDisconnected time.Duration // pion: no traffic this long is "disconnected"…
 	iceFailed       time.Duration // …and this much longer "failed"; also the checking limit
+	icePairs        time.Duration // not connected this long after the start: the pairs are logged once
 	pending         time.Duration // messages before their offer are kept this long
 	send            time.Duration // one signalling send's deadline (Desktop's)
 	rtcpInterval    time.Duration // receiver report interval (libwebrtc's audio interval)
@@ -66,6 +67,7 @@ var defaultTimers = timers{
 	dataResend:      time.Second,
 	iceDisconnected: 5 * time.Second,
 	iceFailed:       25 * time.Second, // 30 s in all, libwebrtc's ice_inactive
+	icePairs:        5 * time.Second,
 	pending:         60 * time.Second,
 	send:            15 * time.Second,
 	rtcpInterval:    5 * time.Second,

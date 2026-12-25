@@ -13,7 +13,7 @@ import (
 // RingRTC disables host TCP for 1:1 calls; relays may be reached over UDP, TCP or TLS.
 // pion's 5 s disconnected plus 25 s failed timeouts are libwebrtc's 30 s ice_inactive,
 // and they bound the checking phase too (ice/agent.go:685-700).
-func newAgent(cc connConfig) (*ice.Agent, error) {
+func newAgent(cc connConfig, sends *sendErrors) (*ice.Agent, error) {
 	urls, err := iceURLs(cc.servers)
 	if err != nil {
 		return nil, err
@@ -24,7 +24,7 @@ func newAgent(cc connConfig) (*ice.Agent, error) {
 		ice.WithMulticastDNSMode(ice.MulticastDNSModeQueryOnly),
 		ice.WithDisconnectedTimeout(cc.timers.iceDisconnected),
 		ice.WithFailedTimeout(cc.timers.iceFailed),
-		ice.WithLoggerFactory(pionLogs{z: cc.log, caller: cc.role == roleCaller}),
+		ice.WithLoggerFactory(pionLogs{z: cc.log, caller: cc.role == roleCaller, sends: sends}),
 	}
 	if cc.local != nil && cc.local.key != nil {
 		// A later connection of an outgoing call: the offer's credentials (SD58). Each

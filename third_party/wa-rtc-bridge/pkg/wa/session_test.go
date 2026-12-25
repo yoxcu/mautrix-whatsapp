@@ -810,7 +810,7 @@ func groupRoster(group types.JID) waBinary.Node {
 		"connected-limit": "32", "joinable": "1", "group-jid": group}, Content: []waBinary.Node{
 		{Tag: "user", Attrs: waBinary.Attrs{"jid": peerLID, "state": "connected"},
 			Content: []waBinary.Node{dev(peerDev, "1"), dev(types.JID{User: peerLID.User, Device: 4, Server: peerLID.Server}, "2")}},
-		{Tag: "user", Attrs: waBinary.Attrs{"jid": ownLID.ToNonAD(), "state": "invited"}},
+		{Tag: "user", Attrs: waBinary.Attrs{"jid": ownLID.ToNonAD(), "state": "outgoing"}},
 		{Tag: "user", Attrs: waBinary.Attrs{"jid": memberPN, "user_pn": memberPN, "state": "invited"},
 			Content: []waBinary.Node{dev(types.NewADJID(memberPN.User, 0, 2), "")}},
 	}}
@@ -902,7 +902,7 @@ func TestGroupCallLines(t *testing.T) {
 	for id, want := range map[string]map[string]any{
 		"C2": {"level": "debug", "from": peerDev.String(), "creator": peerLID.String(), "group": masked(newGroup),
 			"group_info": true, "enc": true, "relay": false, "video": false, "media": "audio", "users": 3.0,
-			"devices": 3.0, "states": "connected:1,invited:2", "joinable": true, "lightweight": "1"},
+			"devices": 3.0, "states": "connected:1,invited:1,outgoing:1", "joinable": true, "lightweight": "1"},
 		"C3": {"level": "debug", "group_info": false, "lightweight": "", "enc": true, "video": true},
 	} {
 		for k, v := range want {
@@ -944,7 +944,7 @@ func TestObserve(t *testing.T) {
 	}{
 		{"whatsapp call notice", map[string]string{"from": "pn-" + logid.Hash(memberPN.User) + "@s.whatsapp.net", "group": group, "media": "audio"}},
 		{"whatsapp call stanza", map[string]string{"kind": "preaccept", "from": peerDev.String()}},
-		{"whatsapp call stanza", map[string]string{"kind": "group_update", "from": "C1@call", "group": group, "media": "audio", "states": "connected:1,invited:2"}},
+		{"whatsapp call stanza", map[string]string{"kind": "group_update", "from": "C1@call", "group": group, "media": "audio", "states": "connected:1,invited:1,outgoing:1"}},
 		{"whatsapp call stanza", map[string]string{"kind": "enc_rekey", "creator": peerLID.String()}},
 		{"whatsapp call terminated by a peer device", map[string]string{"group": group, "reason": "group_call_ended"}},
 	} {

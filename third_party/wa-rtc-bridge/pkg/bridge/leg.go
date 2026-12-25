@@ -55,7 +55,7 @@ func Connect(a, b Leg) {
 }
 
 // connectVideo sends from's video to to, if from is a VideoSource and to a VideoTarget.
-func connectVideo(from, to Leg) {
+func connectVideo(from, to any) {
 	src, ok := from.(VideoSource)
 	if !ok {
 		return

@@ -17,6 +17,7 @@ import (
 	"github.com/pion/srtp/v3"
 	"github.com/rs/zerolog"
 
+	"wa-rtc-bridge/pkg/guard"
 	"wa-rtc-bridge/pkg/media"
 )
 
@@ -76,6 +77,8 @@ type pionConn struct {
 	data      dataMessage
 	dataCount uint32
 
+	watch *iceWatch
+
 	started  atomic.Bool // start ran
 	media    atomic.Bool // the accept: audio flows both ways
 	closed   atomic.Bool
@@ -93,6 +96,8 @@ type pionConn struct {
 	reorder    *media.Reorder
 	stream     *media.OpusStream
 	rr         rrState
+	arrived    arrivals
+	sound      bool       // the stream has just decoded its first sound
 	video      *connVideo // nil = no video
 
 	mu sync.Mutex // guards st
@@ -110,16 +115,18 @@ func newPionConn(cc connConfig) (connection, error) {
 			return nil, err
 		}
 	}
-	agent, err := newAgent(cc)
+	watch := newICEWatch()
+	agent, err := newAgent(cc, &watch.sends)
 	if err != nil {
 		return nil, err
 	}
-	p := &pionConn{cc: cc, log: cc.log, agent: agent, key: key, reorder: media.NewReorder(audioLatency, audioWindow)}
+	p := &pionConn{cc: cc, log: cc.log, agent: agent, key: key, watch: watch, reorder: media.NewReorder(audioLatency, audioWindow)}
 	p.ctx, p.cancel = context.WithCancel(context.Background())
 	if p.stream, err = media.NewOpusStream(cc.audioOut); err != nil {
 		_ = agent.Close()
 		return nil, err
 	}
+	p.stream.OnSound = func() { p.sound = true }
 	if cc.video != nil {
 		p.video = newConnVideo(p, cc.video)
 	}
@@ -140,17 +147,22 @@ func newPionConn(cc connConfig) (connection, error) {
 
 	err = errors.Join(
 		agent.OnCandidate(func(c ice.Candidate) {
+			defer guard.Recover(p.log, p.panicked)
 			if c != nil && !p.closed.Load() {
+				p.watch.local(c)
 				p.log.Debug().Str("type", candidateKind(c)).Msg("signal local candidate")
 				cc.events(connEvent{kind: evCandidate, opaque: marshalCandidate(c)})
 			}
 		}),
 		agent.OnConnectionStateChange(func(s ice.ConnectionState) {
+			defer guard.Recover(p.log, p.panicked)
 			if st := mapICEState(s); st != 0 && st != iceClosed && !p.closed.Load() {
+				p.iceChanged(st)
 				cc.events(connEvent{kind: evICE, state: st})
 			}
 		}),
 		agent.OnSelectedCandidatePairChange(func(l, r ice.Candidate) {
+			defer guard.Recover(p.log, p.panicked)
 			if !p.closed.Load() {
 				cc.events(connEvent{kind: evPair, local: candidateKind(l), remote: candidateKind(r)})
 			}
@@ -211,16 +223,29 @@ func (p *pionConn) start(remote ConnParams, peer IdentityKey) error {
 	}
 	p.wire = p.conn
 	p.started.Store(true)
-	p.wg.Go(p.readLoop)
-	p.wg.Go(p.resendData)
+	p.spawn(p.readLoop)
+	p.spawn(p.resendData)
+	p.spawn(p.watchPairs)
 	return nil
 }
+
+// spawn runs f on a goroutine that close waits for. Its panic ends the call.
+func (p *pionConn) spawn(f func()) {
+	p.wg.Go(func() {
+		defer guard.Recover(p.log, p.panicked)
+		f()
+	})
+}
+
+// panicked tells the call of a panic on one of the connection's goroutines or pion's.
+func (p *pionConn) panicked() { p.cc.events(connEvent{kind: evPanic}) }
 
 func (p *pionConn) addRemote(c Candidate) error {
 	pc, err := ice.UnmarshalCandidate(c.Line)
 	if err != nil {
 		return err
 	}
+	p.watch.remote(pc)
 	return p.agent.AddRemoteCandidate(pc)
 }
 
@@ -255,12 +280,12 @@ func (p *pionConn) startMedia() {
 		p.log.Error().Err(err).Msg("signal audio sender")
 		return
 	}
-	p.wg.Go(func() { snd.run(p.ctx) })
+	p.spawn(func() { snd.run(p.ctx) })
 	if p.video != nil {
-		p.wg.Go(p.video.feedback)
+		p.spawn(p.video.feedback)
 	}
 	if p.cc.rtcp == RTCPReceiverReports || p.video != nil {
-		p.wg.Go(p.sendReports)
+		p.spawn(p.sendReports)
 	}
 }
 
@@ -269,6 +294,7 @@ func (p *pionConn) close() {
 		return
 	}
 	p.cancel()
+	p.watch.stop()
 	// Graceful: it waits for pion's callback goroutines, which never block on a call
 	// that takes no more input.
 	if err := p.agent.GracefulClose(); err != nil {
@@ -281,6 +307,7 @@ func (p *pionConn) close() {
 
 func (p *pionConn) stats() Stats {
 	s := p.takeStats()
+	s.Jitter = p.rr.now()
 	s.Reorder = p.reorder.Take()
 	s.Stream = p.stream.Take()
 	if p.video != nil {
@@ -301,8 +328,8 @@ func (p *pionConn) takeStats() Stats {
 
 func (p *pionConn) count(f func(s *Stats)) {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	f(&p.st)
-	p.mu.Unlock()
 }
 
 // sendRTP protects and sends one RTP packet; errors before ICE has a pair are normal.
@@ -381,6 +408,13 @@ func (p *pionConn) readLoop() {
 	}
 }
 
+func (p *pionConn) localAudioSSRC() uint32 {
+	if p.cc.role == roleCaller {
+		return callerAudioSSRC
+	}
+	return calleeAudioSSRC
+}
+
 func (p *pionConn) remoteAudioSSRC() uint32 {
 	if p.cc.role == roleCaller {
 		return calleeAudioSSRC
@@ -437,7 +471,8 @@ func (p *pionConn) collectForDiagnosis(h rtp.Header, pkt []byte) {
 }
 
 func (p *pionConn) readAudio(rp rtp.Packet) {
-	p.rr.update(rp.Header, time.Now())
+	now := time.Now()
+	p.rr.update(rp.Header, now)
 	if !p.media.Load() {
 		// RingRTC's callee plays nothing before its accept (rr/core/connection.rs:931).
 		p.count(func(s *Stats) { s.EarlyAudio++ })
@@ -449,6 +484,7 @@ func (p *pionConn) readAudio(rp rtp.Packet) {
 			s.OpusMin = len(pl)
 		}
 		s.OpusMax = max(s.OpusMax, len(pl))
+		p.arrived.take(s, rp.Timestamp, media.OpusPacketTicks48(pl), now)
 		if media.OpusHasLBRR(pl) {
 			s.LBRR++
 		}
@@ -459,7 +495,7 @@ func (p *pionConn) readAudio(rp rtp.Packet) {
 	})
 	// The payload aliases the read buffer, and the Reorder may hold it.
 	pkt := media.RTPPacket{Seq: rp.SequenceNumber, TS: rp.Timestamp, Payload: append([]byte(nil), pl...)}
-	p.writeAudio(p.reorder.Push(pkt, time.Now()))
+	p.writeAudio(p.reorder.Push(pkt, now))
 }
 
 func (p *pionConn) writeAudio(out []media.Ordered) {
@@ -467,6 +503,10 @@ func (p *pionConn) writeAudio(out []media.Ordered) {
 		p.stream.Write(o)
 		if len(o.Payload) > 0 && !p.ready.Swap(true) {
 			p.cc.events(connEvent{kind: evReady})
+		}
+		if p.sound {
+			p.sound = false
+			p.cc.events(connEvent{kind: evSound})
 		}
 	}
 }
@@ -511,6 +551,12 @@ func (p *pionConn) readRTCP(pkt []byte) {
 		}
 		for _, r := range pkts {
 			s.RTCPIn[rtcpType(r)]++
+			switch r := r.(type) {
+			case *rtcp.SenderReport:
+				s.peerReport(p.localAudioSSRC(), r.Reports)
+			case *rtcp.ReceiverReport:
+				s.peerReport(p.localAudioSSRC(), r.Reports)
+			}
 		}
 	})
 	for _, r := range pkts {
@@ -526,12 +572,21 @@ func (p *pionConn) readRTCP(pkt []byte) {
 // updateData merges a change into the accumulated RTP data state, bumps its seqnum and
 // sends it (rr/core/connection.rs:1537-1555).
 func (p *pionConn) updateData(f func(m *dataMessage)) {
+	p.sendData(p.dataState(func(m *dataMessage) {
+		f(m)
+		m.seqnum = ptr(valueOr(m.seqnum) + 1)
+	}))
+}
+
+// dataState is the accumulated state on the wire after f changed it; nil while it is empty.
+func (p *pionConn) dataState(f func(m *dataMessage)) []byte {
 	p.dataMu.Lock()
+	defer p.dataMu.Unlock()
 	f(&p.data)
-	p.data.seqnum = ptr(valueOr(p.data.seqnum) + 1)
-	payload := p.data.encode()
-	p.dataMu.Unlock()
-	p.sendData(payload)
+	if p.data == (dataMessage{}) {
+		return nil
+	}
+	return p.data.encode()
 }
 
 func valueOr(v *uint64) uint64 {
@@ -570,13 +625,7 @@ func (p *pionConn) resendData() {
 		case <-p.ctx.Done():
 			return
 		case <-t.C():
-			p.dataMu.Lock()
-			var payload []byte
-			if p.data != (dataMessage{}) {
-				payload = p.data.encode()
-			}
-			p.dataMu.Unlock()
-			if payload != nil {
+			if payload := p.dataState(func(*dataMessage) {}); payload != nil {
 				p.sendData(payload)
 			}
 		}

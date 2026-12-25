@@ -274,11 +274,6 @@ func remoteGroupCallTargets(
 	return targets
 }
 
-// SetGroupExitStanzas decides whether Hangup and Reject of a group call that others started
-// tell WhatsApp (a terminate, a reject). Off by default: whether either leaves the call
-// running for the others is not proven, so such a call only ends on this device.
-func (c *Client) SetGroupExitStanzas(on bool) { c.eng.groupExitStanzas.Store(on) }
-
 // OnIncomingCall registers the listener fired for each inbound call offer. The handler
 // receives a Call that has not been answered yet; call Answer or Reject on it. Only the
 // most recently registered listener is used.

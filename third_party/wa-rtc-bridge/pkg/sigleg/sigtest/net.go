@@ -165,7 +165,7 @@ func (n *Net) Callee() sig.Peer { return sig.Peer{ACI: CalleeACI} }
 
 // Dial dials the callee from our Endpoint.
 func (n *Net) Dial(ctx context.Context, video bool) (*sig.Call, error) {
-	return n.ours.Dial(ctx, n.Callee(), video)
+	return n.ours.Dial(ctx, n.Callee(), video, nil)
 }
 
 // Device is the callee device id, nil if it has no script.

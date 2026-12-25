@@ -710,6 +710,52 @@ func testCloseBlockedWrite(t *testing.T, codec media.VideoCodec) {
 	waitFor(t, "the goroutines' end", func() bool { return runtime.NumGoroutine() <= before })
 }
 
+// StopVideo ends the process at once. What comes then is dropped and asked about until a key
+// frame, which starts a new process at its own size, or passes through if it is upright now.
+func TestStopVideo(t *testing.T) { eachCodec(t, testStopVideo) }
+
+func testStopVideo(t *testing.T, codec media.VideoCodec) {
+	h := newHarness(t, "echo", codec)
+	h.StopVideo() // before anything ran: only the key frame rule
+	h.send(false, 0)
+	if h.asked() != 1 || len(h.out.got()) != 0 {
+		t.Fatalf("a new stage: asked %d times, wrote %v", h.asked(), h.out.seqs())
+	}
+	want := []int{h.send(true, 1), h.send(false, 1)}
+	h.waitOut(t, 2)
+	h.StopVideo()
+	waitFor(t, "the process's end", func() bool { kids, _ := fakeffmpeg.Children(); return len(kids) == 0 })
+	asked := h.asked()
+	if asked != 1 {
+		t.Errorf("asked %d times while nothing came", asked-1)
+	}
+	for range 10 { // 2/3 s
+		h.send(false, 1)
+	}
+	if h.asked() != asked+2 {
+		t.Errorf("asked %d times in 0.7 s of P frames, want at once and after 0.5 s", h.asked()-asked)
+	}
+	want = append(want, h.sendKey(480, 320, 1), h.send(false, 1))
+	h.waitOut(t, 4)
+	h.StopVideo()
+	h.send(false, 0)
+	want = append(want, h.send(true, 0), h.send(false, 0))
+	if got := h.out.seqs(); !slices.Equal(got, want) {
+		t.Errorf("wrote %v, want %v", got, want)
+	}
+	if s := h.ff.starts(); len(s) != 2 {
+		t.Errorf("starts %q, want one per showing that needed a turn", s)
+	}
+	if l := h.logs.lines("rotating video"); len(l) != 2 || l[1]["input_size"] != "480x320" {
+		t.Errorf("rotating video lines %v", l)
+	}
+	if h.Take().Failed {
+		t.Error("a stop counted as a failure")
+	}
+	h.Close()
+	h.StopVideo() // nothing left to stop
+}
+
 // SetVideoActive goes straight to next; Take resets the counters.
 func TestActiveAndTake(t *testing.T) {
 	h := newHarness(t, "echo", media.H264)

@@ -29,6 +29,7 @@ var loopbackTimers = timers{
 	dataResend:      200 * time.Millisecond,
 	iceDisconnected: time.Second,
 	iceFailed:       time.Second,
+	icePairs:        5 * time.Second,
 	pending:         5 * time.Second,
 	send:            2 * time.Second,
 	rtcpInterval:    200 * time.Millisecond,
@@ -77,8 +78,11 @@ func meter(ctx context.Context, wg *sync.WaitGroup, src media.Source) *loudMeter
 
 type loopOpts struct {
 	callerICE      []ice.AgentOption
-	callerSwapIDs  bool // the caller derives with the identity keys swapped
-	relayOnly      bool // our side
+	callerSwapIDs  bool          // the caller derives with the identity keys swapped
+	relayOnly      bool          // our side
+	relays         []ICEServer   // our side's
+	log            io.Writer     // our side's log, instead of the test's
+	callerDelay    time.Duration // the caller's checks start this long after our answer
 	rtcp           RTCPMode
 	iceBeforeOffer bool
 	mediaAtConnect bool // the caller sends audio from the connect, not from our accept
@@ -118,8 +122,12 @@ func newLoop(t *testing.T, o loopOpts) *loop {
 		gotAccept: make(chan struct{}), call: make(chan *Call, 1),
 		callerRx: media.NewRing(media.Samples(media.RingPrefill), media.Samples(media.RingMax))}
 	log := zerolog.New(zerolog.NewTestWriter(t)).Level(zerolog.InfoLevel)
+	ours := log
+	if o.log != nil {
+		ours = zerolog.New(o.log)
+	}
 	ep, err := NewEndpoint(Config{
-		Device: ourDev, Identity: ident(100), RelayOnly: o.relayOnly, RTCP: o.rtcp, Video: o.video != nil, Log: log.With().Str("side", "callee").Logger(),
+		Device: ourDev, Identity: ident(100), RelayOnly: o.relayOnly, ICEServers: o.relays, RTCP: o.rtcp, Video: o.video != nil, Log: ours.With().Str("side", "callee").Logger(),
 		Send: func(ctx context.Context, to Peer, m Message) error {
 			l.mu.Lock()
 			l.toCaller = append(l.toCaller, m)
@@ -178,10 +186,16 @@ func newLoop(t *testing.T, o loopOpts) *loop {
 func (l *loop) run(o loopOpts) {
 	defer close(l.loopDone)
 	started := false
+	var late <-chan time.Time // the caller's start, with the answer
+	var answer ConnParams
 	for {
 		select {
 		case <-l.stop:
 			return
+		case <-late:
+			if err := l.caller.start(answer, l.calleeID); err != nil {
+				l.t.Errorf("caller start: %v", err)
+			}
 		case m := <-l.callerIn:
 			switch m.Kind {
 			case KindAnswer:
@@ -190,10 +204,8 @@ func (l *loop) run(o loopOpts) {
 					l.t.Errorf("answer: %v", err)
 					continue
 				}
-				if err := l.caller.start(p, l.calleeID); err != nil {
-					l.t.Errorf("caller start: %v", err)
-				}
 				started = true
+				late, answer = time.After(o.callerDelay), p
 			case KindICE:
 				for _, b := range m.ICE {
 					c, err := ParseICE(b)
@@ -671,7 +683,7 @@ func (n *dialLoop) close() {
 
 func (n *dialLoop) dial() *Call {
 	n.t.Helper()
-	c, err := n.caller.Dial(context.Background(), Peer{ACI: aliceACI}, false)
+	c, err := n.caller.Dial(context.Background(), Peer{ACI: aliceACI}, false, nil)
 	if err != nil {
 		n.t.Fatal(err)
 	}

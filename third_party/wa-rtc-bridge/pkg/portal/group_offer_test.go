@@ -9,12 +9,11 @@ import (
 	"testing"
 	"time"
 
-	"go.mau.fi/whatsmeow/types"
 	"maunium.net/go/mautrix/id"
 
 	"wa-rtc-bridge/pkg/bridge"
+	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/matrix/rtc"
-	"wa-rtc-bridge/pkg/wa"
 )
 
 // Group calls that someone else starts (D76).
@@ -86,13 +85,45 @@ func TestGroupOffer(t *testing.T) {
 		}
 	}
 	line := e.logs.line("incoming call: bridging it into the portal")
-	if line["peer_jid"] != wa.MaskJID(groupG, types.EmptyJID) || line["room_id"] != string(roomG) {
+	if line["peer_jid"] != logid.Mask(groupG) || line["room_id"] != string(roomG) {
 		t.Errorf("offer line %v", line)
 	}
 	if ms := e.kv.markers(t); len(ms) != 0 {
 		t.Errorf("markers left %+v", ms)
 	}
 	e.groupLogClean(t)
+}
+
+// The members' tiles show their cameras in a voice call that others start, as in a plain
+// `!wa call` (D73): not with the "calls voice" setting, nor while group video is off. Your
+// camera is never part of it.
+func TestGroupOfferCameras(t *testing.T) {
+	for _, tc := range []struct {
+		name, setting string
+		video         bool
+		people        bridge.VideoMode
+	}{
+		{"on", "video", true, bridge.VideoBridged},
+		{"the voice setting", "voice", true, bridge.VideoNone},
+		{"group video off", "video", false, bridge.VideoNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := groupCalls(true)
+			cfg.GroupCalls.Video = tc.video
+			e := newGroupEnv(t, cfg, false)
+			e.kv.set(waNet.settingKey(owner), tc.setting)
+			leg := e.incoming(e.l, "CALL1", groupG, false)
+			if c := e.ghostJoined(t); c.mode != bridge.VideoNone || c.peopleVideo != tc.people {
+				t.Errorf("joined with %v, the tiles with %v, want %v", c.mode, c.peopleVideo, tc.people)
+			}
+			leg.end("hung up by the peer")
+			e.waitCallOver(roomG)
+			if line := e.logs.line("incoming call: bridging it into the portal"); line["people_video_mode"] != tc.people.String() {
+				t.Errorf("offer line %v", line)
+			}
+			e.groupLogClean(t)
+		})
+	}
 }
 
 // An offer that is not bridged leaves the room alone and one Info line; mautrix-whatsapp
@@ -110,7 +141,7 @@ func TestGroupOfferRefused(t *testing.T) {
 			"group calls are not switched on for this account"},
 		{"multi off", groupCalls(false), false, nil, "calls to groups with more than one other member are not switched on"},
 		{"video", groupCalls(true), true, nil, "a group video call"},
-		{"calls off", groupCalls(true), false, func(e *env) { e.kv.set(settingPrefix+string(owner), "off") },
+		{"calls off", groupCalls(true), false, func(e *env) { e.kv.set(waNet.settingKey(owner), "off") },
 			"calls are off for this account"},
 		{"shared", groupCalls(true), false, func(e *env) { e.res.inboundErr = ErrSharedPortal }, ErrSharedPortal.Error()},
 		{"no login", groupCalls(true), false, func(e *env) { e.res.inboundErr = fmt.Errorf("glue: %w", ErrNoLogin) },
@@ -282,7 +313,7 @@ func TestGroupOfferAgain(t *testing.T) {
 		if got := e.incoming(e.l, "CALL1", groupG, false).calls(); len(got) != 0 || !e.h.Bridged(loginA, "CALL1") {
 			t.Errorf("a repeat while it rings: the leg got %q, bridged %v", got, e.h.Bridged(loginA, "CALL1"))
 		}
-		other := e.h.attach("gen2", "other", e.sess)
+		other := e.h.Attach("gen2", "other", owner, e.sess)
 		e.waitSwept(other)
 		e.incoming(other, "CALL1", groupG, false)
 		if e.h.Bridged("other", "CALL1") || !e.h.Bridged(loginA, "CALL1") {
@@ -334,7 +365,7 @@ func TestGroupOfferAfterYouLeft(t *testing.T) {
 func TestGroupOfferAgainDuringTheTeardown(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
-		peer     types.JID
+		peer     string
 		answered bool
 	}{{"unanswered", groupG, false}, {"answered", groupG, true}, {"a contact's", peerA, false}} {
 		t.Run(tc.name, func(t *testing.T) {

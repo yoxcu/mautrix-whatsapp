@@ -28,7 +28,7 @@ type Outbound struct {
 // NewOutbound makes the call from Dial the core's leg; log is the call's.
 func NewOutbound(c OutCall, log zerolog.Logger) *Outbound {
 	o := &Outbound{log: log}
-	o.init(c)
+	o.init(c, log)
 	return o
 }
 

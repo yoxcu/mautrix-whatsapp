@@ -51,13 +51,13 @@ type E2EDialer func(log zerolog.Logger) Dialer
 
 // StartOutbound runs RunOutbound with dial's Dialer, without waiting for an empty call
 // (WaitEmpty); the run counts the Dialer's calls (Dials, WaitDial). o's Peer, Network,
-// RingTimeout, DialTimeout and Video are used; the harness sets Log and OnStats.
+// RingTimeout and Video are used; the harness sets Log and OnStats.
 func (x *E2E) StartOutbound(t *testing.T, o CallOptions, dial E2EDialer) *E2ERun {
 	t.Helper()
 	return &E2ERun{x.e.launch(t, nil, func(ctx context.Context, c *e2eRun, events <-chan *event.Event) Outcome {
 		c.video = o.Video
 		full := x.e.options(c, o.Peer, o.RingTimeout)
-		full.Network, full.Video, full.DialTimeout = o.Network, o.Video, o.DialTimeout
+		full.Network, full.Video = o.Network, o.Video
 		d := dial(c.log)
 		return RunOutbound(ctx, func(ctx context.Context, video bool) (OutboundLeg, error) {
 			c.dials.Add(1)

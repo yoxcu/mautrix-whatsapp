@@ -20,6 +20,7 @@ import (
 	"github.com/pion/webrtc/v4"
 	"github.com/rs/zerolog"
 
+	"wa-rtc-bridge/pkg/guard"
 	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/media"
 )
@@ -223,15 +224,22 @@ func (r *Room) callbacks() *lksdk.RoomCallback {
 			// The SDK released its lock before this callback, and the raw reason tells
 			// apart what DisconnectionReason folds into "other reasons".
 			s := fmt.Sprintf("%s (%s)", reason, r.lk.DisconnectReason())
-			r.mu.Lock()
-			r.reason = s
-			r.superseded = reason == lksdk.DuplicateIdentity
-			r.mu.Unlock()
 			r.o.Log.Warn().Str("reason", s).Msg("livekit room disconnected")
-			r.doneOnce.Do(func() { close(r.done) })
+			r.end(s, reason == lksdk.DuplicateIdentity)
 		},
 	}
 }
+
+// end closes Done for reason.
+func (r *Room) end(reason string, superseded bool) {
+	r.mu.Lock()
+	r.reason, r.superseded = reason, superseded
+	r.mu.Unlock()
+	r.doneOnce.Do(func() { close(r.done) })
+}
+
+// panicked is the end of a room whose own goroutine panicked: the call cannot go on.
+func (r *Room) panicked() { r.end(guard.ErrPanic.Error(), false) }
 
 // onTrackSubscribed runs on a goroutine of pion's; the reader gets its own so its
 // lifetime is ours (Close waits for it).
@@ -251,6 +259,7 @@ func (r *Room) async(f func()) {
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
+		defer guard.Recover(r.o.Log, r.panicked)
 		f()
 	}()
 }

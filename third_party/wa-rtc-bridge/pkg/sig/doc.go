@@ -4,8 +4,8 @@
 // audio, as callee (an offer reported by OnIncoming) and as caller (Endpoint.Dial).
 //
 // It knows nothing of the Signal service: the application turns signalmeow's
-// CallMessage into Messages and an Envelope (cmd/sig-test/internal/adapt, in the Signal
-// fork from SG5, sg2-plan SD37) and gives the Endpoint a Send function for the way
+// CallMessage into Messages and an Envelope (the Signal fork's
+// pkg/connector/signalcalls, which cmd/sig-test uses too) and gives the Endpoint a Send function for the way
 // back. wrb's root module never imports signalmeow or libsignalgo (TestNoSignalmeow).
 //
 // Shape: an Endpoint routes a device's call messages by call id to Calls; a Call is one

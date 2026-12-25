@@ -22,7 +22,7 @@ func TestSettingNames(t *testing.T) {
 		}
 	}
 	if defaultSetting != settingVideo {
-		t.Errorf("default %v, want video (m6-plan D21)", defaultSetting)
+		t.Errorf("default %v, want video (m6-plan D21, SD73)", defaultSetting)
 	}
 }
 
@@ -60,13 +60,13 @@ func TestHubSetting(t *testing.T) {
 			t.Errorf("stored %v: read %v, %v", s, got, err)
 		}
 	}
-	if got := e.kv.m[settingPrefix+string(owner)]; got != "video" {
+	if got := e.kv.m[waNet.settingKey(owner)]; got != "video" {
 		t.Errorf("stored %q for video, want it stored explicitly", got)
 	}
 	if s, err := e.h.setting(ctx, carol); s != defaultSetting || err != nil {
 		t.Errorf("another user: %v, %v (per Matrix account)", s, err)
 	}
-	e.kv.set(settingPrefix+string(owner), "loud")
+	e.kv.set(waNet.settingKey(owner), "loud")
 	if _, err := e.h.setting(ctx, owner); !errors.Is(err, errUnknownSetting) {
 		t.Errorf("unknown value: %v", err)
 	}
@@ -124,7 +124,7 @@ func TestCommand(t *testing.T) {
 		t.Errorf("failed write: %q", got)
 	}
 	e.kv.err = nil
-	e.kv.set(settingPrefix+string(owner), "loud") // a broken value is shown as an error and can be overwritten
+	e.kv.set(waNet.settingKey(owner), "loud") // a broken value is shown as an error and can be overwritten
 	if got := e.h.Command(ctx, owner, nil); !strings.HasPrefix(got, "Failed to read your call setting: ") {
 		t.Errorf("unknown value: %q", got)
 	}
@@ -142,7 +142,7 @@ func TestCommand(t *testing.T) {
 	if _, ok := changes[3]["was"]; ok {
 		t.Errorf("a change over an unknown value logged was: %v", changes[3])
 	}
-	if logs := e.logs.String(); strings.Contains(logs, "Calls ring") || strings.Contains(logs, settingPrefix) {
+	if logs := e.logs.String(); strings.Contains(logs, "Calls ring") || strings.Contains(logs, waNet.settingKey("")) {
 		t.Error("a log line holds a reply or the key (m5-plan §10)")
 	}
 	if (*Hub)(nil).Command(ctx, owner, nil) != "" {
@@ -156,8 +156,8 @@ func TestSettingTexts(t *testing.T) {
 	if CommandArgs != "[off/voice/video]" {
 		t.Errorf("CommandArgs %q", CommandArgs)
 	}
-	if CommandHelp != "Show or change how your WhatsApp calls are bridged: off, voice or video (the default)." {
-		t.Errorf("CommandHelp %q", CommandHelp)
+	if help := waNet.CommandHelp(); help != "Show or change how your WhatsApp calls are bridged: off, voice or video (the default)." {
+		t.Errorf("CommandHelp %q", help)
 	}
 	if want := "the stored call setting is none of off, voice or video"; errUnknownSetting.Error() != want {
 		t.Errorf("errUnknownSetting %q", errUnknownSetting)
@@ -185,7 +185,7 @@ func TestInboundSetting(t *testing.T) {
 		e := newEnv(t, Config{})
 		e.attach()
 		if tc.setting != "" {
-			e.kv.set(settingPrefix+string(owner), tc.setting)
+			e.kv.set(waNet.settingKey(owner), tc.setting)
 		}
 		leg := e.incoming(e.l, "CALL1", peerA, tc.video)
 		if c := e.ghostJoined(t); c.mode != tc.want {
@@ -207,7 +207,7 @@ func TestInboundSetting(t *testing.T) {
 		setup func(e *env)
 		log   string
 	}{
-		{"off", func(e *env) { e.kv.set(settingPrefix+string(owner), "off") }, "not bridged; it keeps ringing on the phones"},
+		{"off", func(e *env) { e.kv.set(waNet.settingKey(owner), "off") }, "not bridged; it keeps ringing on the phones"},
 		{"unreadable", func(e *env) { e.kv.err = errors.New("db down") }, "reading the call setting failed: not bridged"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -236,7 +236,7 @@ func TestOutboundSetting(t *testing.T) {
 		e := newEnv(t, Config{})
 		e.attach()
 		if setting != "" {
-			e.kv.set(settingPrefix+string(owner), setting)
+			e.kv.set(waNet.settingKey(owner), setting)
 		}
 		e.ownerJoins(roomA)
 		if c := e.ghostJoined(t); c.mode != want {

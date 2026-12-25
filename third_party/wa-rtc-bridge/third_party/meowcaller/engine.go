@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -45,8 +44,6 @@ type engine struct {
 	// encryptCallKey encrypts a call key for one device (encryptCallKeyForDevice); tests
 	// have no Signal sessions.
 	encryptCallKey func(ctx context.Context, device types.JID, key []byte) (ciphertext []byte, encType string, needIdentity bool, err error)
-	// groupExitStanzas is Client.SetGroupExitStanzas.
-	groupExitStanzas atomic.Bool
 }
 
 // engineCall is the engine's per-call state: the public Call handle plus the inputs
@@ -73,7 +70,7 @@ type engineCall struct {
 	appDataTx         *appDataSender
 	rekeyPeer         func(string) error
 	group             bool
-	peerOnly          bool // group only by rosters that named nobody but the peer: still a 1:1 call to onReject
+	peerOnly          bool // group only by rosters that named nobody but the peer: still a 1:1 call (multiParty)
 	groupUpdate       *groupCallUpdate
 	groupReceivers    *participantReceiveRegistry
 	groupRawEpoch     []byte
@@ -95,6 +92,18 @@ type engineCall struct {
 	// arrives; until Answer it stays inert (no media, no key epoch of ours), so an
 	// integrator that never answers leaves it ringing instead of half joined.
 	answered bool
+}
+
+// multiParty reports whether m is a call of more than the peer and us: placed, joined or
+// offered as a group call, or a 1:1 call that got a second member. The caller holds e.mu.
+func (m *engineCall) multiParty() bool { return m.group && !m.peerOnly }
+
+// multiParty is engineCall.multiParty of the call, false once it is over. It takes e.mu.
+func (e *engine) multiParty(callID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	m := e.calls[callID]
+	return m != nil && m.multiParty()
 }
 
 // unansweredGroupInvite reports whether m is an incoming group call that Answer has
@@ -725,7 +734,7 @@ func (e *engine) reject(c *Call) error {
 	rej := signaling.BuildReject(c.id, to, creator)
 	rej.Attrs["id"] = e.nextCallNodeID()
 	if ended := e.finishCall(c.id, "rejected"); c.groupInvite {
-		if !e.tellsGroupExit(c, ended) {
+		if !e.tellsGroupExit(c, ended, true) {
 			return nil
 		}
 		rej.GetChildren()[0].Attrs["count"] = "0"
@@ -739,17 +748,20 @@ func (e *engine) reject(c *Call) error {
 // hangup ends a call (either direction) and tears down its media.
 func (e *engine) hangup(c *Call) error { return e.terminate(c, "hangup") }
 
-// terminate ends a call from here, with reason for its OnEnd, and tells the peer (for a
-// group call that others started: tellsGroupExit).
+// terminate ends a call from here, with reason for its OnEnd, and tells the peer. In a group
+// call that others started it says that this device leaves: the call goes on for them, and
+// this device may join again. One that still rings here only ends here: we are not in it.
 func (e *engine) terminate(c *Call, reason string) error {
 	m := e.lookup(c.id)
-	to, creator := c.peer, c.peer
+	to, creator, accepted := c.peer, c.peer, false
 	if m != nil {
-		to, creator = m.from, m.creator
+		e.mu.Lock()
+		to, creator, accepted = m.from, m.creator, m.accepted
+		e.mu.Unlock()
 	}
 	term := signaling.BuildTerminate(&signaling.TerminateParams{CallID: c.id, To: to, CallCreator: creator})
 	term.Attrs["id"] = e.nextCallNodeID()
-	if ended := e.finishCall(c.id, reason); c.groupInvite && !e.tellsGroupExit(c, ended) {
+	if ended := e.finishCall(c.id, reason); c.groupInvite && !e.tellsGroupExit(c, ended, accepted) {
 		return nil
 	}
 	if err := e.transmitCallNode(context.Background(), term); err != nil {
@@ -983,7 +995,7 @@ func (e *engine) onReject(ev *events.CallReject) {
 	// A member's decline leaves a group call running, one that still rings here too: that
 	// ends only when our own account declined on another device. A 1:1 call whose rosters
 	// named only the peer ends as one.
-	member := m.group && !m.peerOnly && !(m.unansweredGroupInvite() && e.c.ownOtherDevice(ev.From))
+	member := m.multiParty() && !(m.unansweredGroupInvite() && e.c.ownOtherDevice(ev.From))
 	e.mu.Unlock()
 	if member {
 		e.c.log.Info().
@@ -1243,9 +1255,11 @@ func (e *engine) onVideoStanza(v *waBinary.Node) {
 	case signaling.VideoStateDisabled, signaling.VideoStateStopped:
 		m.remoteVideo = false
 	case signaling.VideoStateUpgradeAccept:
-		m.localVideo = true
-		m.videoGate = false
-		announceEnabled = true
+		if !m.multiParty() { // no one member of a group call turns our camera on for all
+			m.localVideo = true
+			m.videoGate = false
+			announceEnabled = true
+		}
 	case signaling.VideoStateUpgradeReject, signaling.VideoStateUpgradeCancel:
 		m.peerVideoUpgrade = false
 		if m.videoGate {

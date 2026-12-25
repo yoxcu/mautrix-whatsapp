@@ -17,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"go.mau.fi/whatsmeow/types"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/id"
 
@@ -75,11 +74,11 @@ func TestE2EOffer(t *testing.T) {
 
 // offerLeg is the leg of a call in G that people of members' first in are in already.
 func (e *e2eEnv) offerLeg(members, in int) *e2eLeg {
-	var who []types.JID
+	var who []string
 	for i := range members {
 		who = append(who, tilesPerson(i))
 	}
-	leg := newE2EGroupLeg(e.clip, who, tilesVoice)
+	leg := newE2EGroupLeg(e.clip, who, tilesVoice, nil)
 	leg.people.enter(leg.people.all[:in]...)
 	return leg
 }

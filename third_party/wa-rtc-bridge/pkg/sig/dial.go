@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"slices"
 	"time"
+
+	"wa-rtc-bridge/pkg/guard"
 )
 
 // The caller's limits (SD58, SD60).
@@ -39,8 +41,9 @@ func randomCallID() (CallID, error) {
 // offer's send fails later and the NORMAL with it) and Dial returns ctx's error. to.Identity
 // is not used: each answer's Envelope carries its device's identity key. video makes
 // it a video offer, which rings as a video call and changes nothing else; it needs
-// Config.Video (ErrNoVideo).
-func (e *Endpoint) Dial(ctx context.Context, to Peer, video bool) (*Call, error) {
+// Config.Video (ErrNoVideo). offering, if not nil, is told the call's id before its offer
+// can go out: the callee's messages may come before Dial returns, also when Dial fails.
+func (e *Endpoint) Dial(ctx context.Context, to Peer, video bool, offering func(CallID)) (*Call, error) {
 	if video && !e.cfg.Video {
 		return nil, ErrNoVideo
 	}
@@ -69,6 +72,9 @@ func (e *Endpoint) Dial(ctx context.Context, to Peer, video bool) (*Call, error)
 	if err != nil {
 		c.Drop("not registered") // silent: nothing was queued
 		return nil, err
+	}
+	if offering != nil {
+		offering(id)
 	}
 
 	var res <-chan error
@@ -225,7 +231,10 @@ func (c *Call) dropLeg(l *leg) {
 	if l == c.infoLeg {
 		c.infoLeg = nil
 	}
-	c.closing.Go(l.conn.close)
+	c.closing.Go(func() {
+		defer guard.Recover(c.log, nil)
+		l.conn.close()
+	})
 }
 
 // deviceFailed ends the call before the accept once no answering device has a connection

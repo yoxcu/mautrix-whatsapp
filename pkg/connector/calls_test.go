@@ -56,6 +56,7 @@ import (
 	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/portal"
+	"wa-rtc-bridge/pkg/waportal"
 
 	"go.mau.fi/mautrix-whatsapp/pkg/connector/wadb"
 	"go.mau.fi/mautrix-whatsapp/pkg/waid"
@@ -63,7 +64,7 @@ import (
 
 // upstreamExampleConfig is mautrix-whatsapp's own example config, as a config written
 // before the fork has it.
-var upstreamExampleConfig = strings.TrimSuffix(ExampleConfig, portal.ExampleConfig)
+var upstreamExampleConfig = strings.TrimSuffix(ExampleConfig, waportal.ExampleConfig)
 
 // TestCallsConfigUpgrade runs the network section through the fork's upgrader the way
 // mxmain does (proxied under "network", with the example config as the base).
@@ -97,9 +98,9 @@ func TestCallsConfigUpgrade(t *testing.T) {
 		{"workaround off", mine + "calls:\n    enabled: true\n    ring_recipient_workaround: false\n",
 			portal.Config{Enabled: true, RingRecipientPulse: portal.DefaultRingRecipientPulse, HoldPauseMedia: true, GroupCalls: noGroups}},
 		{"group calls", mine + "calls:\n    enabled: true\n    group_calls:\n        users: ['@bob:example.com']\n" +
-			"        multi: true\n",
+			"        multi: true\n        video: true\n",
 			portal.Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: portal.DefaultRingRecipientPulse, HoldPauseMedia: true,
-				GroupCalls: portal.GroupCalls{Users: []id.UserID{"@bob:example.com"}, Multi: true}}},
+				GroupCalls: portal.GroupCalls{Users: []id.UserID{"@bob:example.com"}, Multi: true, Video: true}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := up.DoBytes([]byte(indent(tc.old)), full)
@@ -287,9 +288,9 @@ func testUser(wa *WhatsAppConnector) *bridgev2.User {
 // own help section, each line in the bridge's style.
 func TestCallsHelp(t *testing.T) {
 	const section = "#### Calls\n" +
-		"**call** - Call this chat on WhatsApp as a voice call: you get a voice ring here; answer it and WhatsApp " +
-		"rings the contact, or in a group chat its members (where group calls are switched on for you). For a " +
-		"video call to a contact, use the video call button.\n" +
+		"**call** [video] - Call this chat on WhatsApp as a voice call: you get a voice ring here; answer it and WhatsApp " +
+		"rings the contact, or in a group chat its members (where group calls are switched on for you). `video` " +
+		"calls a group with your camera (where group video is switched on). For a video call to a contact, use the video call button.\n" +
 		"**calls** [off/voice/video] - Show or change how your WhatsApp calls are bridged: off, voice or " +
 		"video (the default).\n\n"
 	for _, enabled := range []bool{false, true} {
@@ -355,9 +356,9 @@ func TestCallCommand(t *testing.T) {
 	}
 	run(u.ManagementRoom)
 	run("!dm:example.com")
-	run("!dm:example.com", "video")
+	run("!dm:example.com", "voice")
 	want := []string{"`!wa call` works only in a WhatsApp chat's room (a contact's or a group's)",
-		"`!wa call` works only in a WhatsApp chat's room (a contact's or a group's)", "Usage: `!wa call`"}
+		"`!wa call` works only in a WhatsApp chat's room (a contact's or a group's)", "Usage: `!wa call [video]`"}
 	for i := range want {
 		want[i] = format.RenderMarkdown(want[i], true, false).Body
 	}
@@ -492,7 +493,7 @@ func TestLogoutDetachesFirst(t *testing.T) {
 func TestCallStartConverter(t *testing.T) {
 	name := func(f any) uintptr { return reflect.ValueOf(f).Pointer() }
 	off := &WhatsAppConnector{}
-	on := &WhatsAppConnector{calls: portal.New(portal.Config{Enabled: true}, portal.Deps{}, zerolog.Nop())}
+	on := &WhatsAppConnector{calls: portal.New(waportal.Network, portal.Config{Enabled: true}, portal.Deps{}, zerolog.Nop())}
 	old := time.Now().Add(-bridge.MaxRingTimeout - time.Second)
 	for _, tc := range []struct {
 		name string
@@ -643,9 +644,9 @@ func TestResolverOutbound(t *testing.T) {
 	r := callResolver{wa: f.wa, mc: f.wa.Bridge.Matrix.(*matrix.Connector)}
 	bobKey := portal.LoginKey(f.bob)
 	group := func(room id.RoomID, chat types.JID) *portal.Room {
-		return &portal.Room{ID: room, Owner: bob, Peer: chat, Name: "Gamma group " + string(room)}
+		return &portal.Room{ID: room, Owner: bob, Peer: chat.String(), Group: true, Name: "Gamma group " + string(room)}
 	}
-	dm := &portal.Room{ID: "!dm:example.com", Ghost: "@whatsapp_lid-100000000000001:example.com", Owner: bob, Peer: f.dm}
+	dm := &portal.Room{ID: "!dm:example.com", Ghost: "@whatsapp_lid-100000000000001:example.com", Owner: bob, Peer: f.dm.String()}
 	for _, tc := range []struct {
 		name   string
 		room   id.RoomID
@@ -671,8 +672,8 @@ func TestResolverOutbound(t *testing.T) {
 		{"newsletter", "!news:example.com", bob, nil, "", nil},
 		// The Room without a login key: the hub answers "not connected" (after D65's list).
 		{"login not loaded", "!dave:example.com", dave,
-			&portal.Room{ID: "!dave:example.com", Owner: dave, Peer: types.NewJID("120363000000000007", types.GroupServer),
-				Name: "Gamma group !dave:example.com"}, "", nil},
+			&portal.Room{ID: "!dave:example.com", Owner: dave, Peer: types.NewJID("120363000000000007", types.GroupServer).String(),
+				Group: true, Name: "Gamma group !dave:example.com"}, "", nil},
 		{"no portal", "!other:example.com", bob, nil, "", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -712,7 +713,7 @@ func TestResolverInbound(t *testing.T) {
 		}
 	}
 	group := func(room id.RoomID, chat types.JID) *portal.Room {
-		return &portal.Room{ID: room, Owner: bob, Peer: chat, Name: "Gamma group " + string(room)}
+		return &portal.Room{ID: room, Owner: bob, Peer: chat.String(), Group: true, Name: "Gamma group " + string(room)}
 	}
 	for _, tc := range []struct {
 		name  string
@@ -723,9 +724,9 @@ func TestResolverInbound(t *testing.T) {
 		err   error
 	}{
 		{name: "caller", chat: f.dm,
-			want: &portal.Room{ID: "!dm:example.com", Ghost: "@whatsapp_lid-100000000000001:example.com", Owner: bob, Peer: f.dm}},
+			want: &portal.Room{ID: "!dm:example.com", Ghost: "@whatsapp_lid-100000000000001:example.com", Owner: bob, Peer: f.dm.String()}},
 		{name: "caller's device", chat: types.JID{User: f.dm.User, Device: 3, Server: types.HiddenUserServer},
-			want: &portal.Room{ID: "!dm:example.com", Ghost: "@whatsapp_lid-100000000000001:example.com", Owner: bob, Peer: f.dm}},
+			want: &portal.Room{ID: "!dm:example.com", Ghost: "@whatsapp_lid-100000000000001:example.com", Owner: bob, Peer: f.dm.String()}},
 		{name: "unknown caller", chat: types.NewJID("100000000000002", types.HiddenUserServer), err: portal.ErrNoPortal},
 		{name: "group", chat: f.group, want: group("!group:example.com", f.group)},
 		{name: "group, split", split: true, chat: jid("120363000000000002"),
@@ -743,7 +744,7 @@ func TestResolverInbound(t *testing.T) {
 			if login == "" {
 				login = portal.LoginKey(f.bob)
 			}
-			room, err := r.Inbound(ctx, login, tc.chat)
+			room, err := r.Inbound(ctx, login, tc.chat.String())
 			if !errors.Is(err, tc.err) || (tc.err == nil) != (err == nil) {
 				t.Fatalf("error %v, want %v", err, tc.err)
 			}
@@ -752,8 +753,12 @@ func TestResolverInbound(t *testing.T) {
 			}
 		})
 	}
-	if _, err := r.Inbound(ctx, "nobody", f.group); err == nil || errors.Is(err, portal.ErrNoPortal) {
+	if _, err := r.Inbound(ctx, "nobody", f.group.String()); err == nil || errors.Is(err, portal.ErrNoPortal) ||
+		strings.Contains(err.Error(), "nobody") { // the log rule: a login ID is a number
 		t.Errorf("a login that is not loaded is %v", err)
+	}
+	if _, err := r.Inbound(ctx, portal.LoginKey(f.bob), "4917300000009:x@lid"); err == nil || strings.Contains(err.Error(), "4917300000009") {
+		t.Errorf("a peer that is no JID is %v", err)
 	}
 }
 
@@ -771,15 +776,12 @@ func TestCallNoticeAsksThisLogin(t *testing.T) {
 	// The hub's record of an admitted call (Hub.bridged), which its own tests check.
 	records := reflect.ValueOf(f.wa.calls).Elem().FieldByName("bridged")
 	records = reflect.NewAt(records.Type(), unsafe.Pointer(records.UnsafeAddr())).Elem()
-	exported := func(v reflect.Value, name string) reflect.Value {
-		field := v.FieldByName(name)
-		return reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem()
+	key := reflect.New(records.Type().Key()).Elem()
+	for name, value := range map[string]string{"login": string(f.bob), "callID": "CALL1"} {
+		field := key.FieldByName(name)
+		reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem().SetString(value)
 	}
-	key, record := reflect.New(records.Type().Key()).Elem(), reflect.New(records.Type().Elem().Elem())
-	exported(key, "login").SetString(string(f.bob))
-	exported(key, "callID").SetString("CALL1")
-	exported(record.Elem(), "at").Set(reflect.ValueOf(time.Now()))
-	records.SetMapIndex(key, record)
+	records.SetMapIndex(key, reflect.New(records.Type().Elem().Elem())) // the zero record is a live call's
 
 	group, caller := types.NewJID("120363000000000003", types.GroupServer), types.NewJID("100000000000009", types.HiddenUserServer)
 	logins := 0
@@ -874,17 +876,20 @@ func TestResolverMember(t *testing.T) {
 		{"a group", "!group:example.com", f.group, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := r.Member(ctx, portal.LoginKey(f.bob), tc.room, tc.person)
+			got, err := r.Member(ctx, portal.LoginKey(f.bob), tc.room, tc.person.String())
 			if got != tc.want || (tc.want == "") != errors.Is(err, bridge.ErrNoGhost) || (tc.want == "") != (err != nil) {
 				t.Errorf("Member = %q, %v; want %q", got, err, tc.want)
 			}
 		})
 	}
+	if _, err := r.Member(ctx, portal.LoginKey(f.bob), "!group:example.com", "1:x@lid"); !errors.Is(err, bridge.ErrNoGhost) {
+		t.Errorf("a name that is no JID is %v", err)
+	}
 	store.err = errors.New("no database")
-	if _, err := r.Member(ctx, portal.LoginKey(f.bob), "!group:example.com", lid("100000000000011")); !errors.Is(err, store.err) {
+	if _, err := r.Member(ctx, portal.LoginKey(f.bob), "!group:example.com", lid("100000000000011").String()); !errors.Is(err, store.err) {
 		t.Errorf("a failed lookup is %v", err)
 	}
-	if _, err := r.Member(ctx, "nobody", "!group:example.com", lid("100000000000011")); err == nil || errors.Is(err, bridge.ErrNoGhost) {
+	if _, err := r.Member(ctx, "nobody", "!group:example.com", lid("100000000000011").String()); err == nil || errors.Is(err, bridge.ErrNoGhost) {
 		t.Errorf("a login that is not loaded is %v", err)
 	}
 }

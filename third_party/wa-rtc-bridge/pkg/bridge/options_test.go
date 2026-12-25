@@ -290,7 +290,7 @@ func TestBeforeTeardown(t *testing.T) {
 		mxHung bool // whether it hangs up a Matrix call (there is none after a failed join)
 	}{
 		{"outbound missed", func(r *run, o CallOptions) {
-			o.DialTimeout = 50 * time.Millisecond
+			o.Network.DialTimeout = 50 * time.Millisecond
 			dialled(r, o)
 		}, Missed, true, true},
 		{"outbound declined", func(r *run, o CallOptions) {

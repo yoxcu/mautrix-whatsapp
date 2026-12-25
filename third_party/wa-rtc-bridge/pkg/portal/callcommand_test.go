@@ -49,7 +49,7 @@ func TestCallCommand(t *testing.T) {
 	}{{"", bridge.VideoBridged}, {"voice", bridge.VideoNone}} {
 		e := newEnv(t, Config{RingRecipientWorkaround: true})
 		if tc.setting != "" {
-			e.kv.set(settingPrefix+string(owner), tc.setting)
+			e.kv.set(waNet.settingKey(owner), tc.setting)
 		}
 		e.attach()
 		if reply := e.call(roomA, owner); reply != "" {
@@ -93,7 +93,7 @@ func TestCallCommand(t *testing.T) {
 		e.l.gate.Release()
 		line := e.logs.line("call command: ringing you, then calling the contact on WhatsApp")
 		over := e.logs.line("call over")
-		if line["start"] != "command" || line["direction"] != "outbound" || line["peer_jid"] != peerA.String() ||
+		if line["start"] != "command" || line["direction"] != "outbound" || line["peer_jid"] != peerA ||
 			over["start"] != "command" {
 			t.Errorf("command line %v, call over %v", line, over)
 		}
@@ -102,6 +102,16 @@ func TestCallCommand(t *testing.T) {
 		}
 		e.noNumbers(t)
 	}
+}
+
+// A network without group calls has no `call video`: its help names no argument.
+func TestCallCommandVideoWithoutGroups(t *testing.T) {
+	e := newEnvOn(t, sigNet, Config{GroupCalls: GroupCalls{Video: true}})
+	e.attach()
+	if got := e.call(roomA, owner, "video"); got != sigNet.replyUsage(e.h.d.CommandPrefix).text {
+		t.Errorf("reply %q", got)
+	}
+	e.noDial(t)
 }
 
 // An owner's membership already in the portal's call is the answer: no ring, the dial
@@ -175,7 +185,10 @@ func TestCallCommandRefused(t *testing.T) {
 		args              []string
 		setup             func(e *env)
 	}{
-		{name: "an argument", kind: "usage", reply: "Usage: `!wa call`", args: []string{"video"}},
+		{name: "an argument", kind: "usage", reply: "Usage: `!wa call [video]`", args: []string{"voice"}},
+		{name: "two arguments", kind: "usage", reply: "Usage: `!wa call [video]`", args: []string{"video", "now"}},
+		{name: "a video call to a contact", kind: "video_no_group", reply: "`!wa call video` works only in a WhatsApp " +
+			"group's room. For a video call to this contact, use the video call button.", args: []string{"video"}},
 		{name: "not a portal", kind: "not_portal", reply: "`!wa call` works only in a WhatsApp chat's room (a contact's or a group's)",
 			room: roomX},
 		{name: "lookup failed", kind: "not_portal", reply: "`!wa call` works only in a WhatsApp chat's room (a contact's or a group's)",
@@ -189,7 +202,7 @@ func TestCallCommandRefused(t *testing.T) {
 		{name: "setting unreadable", kind: "setting_unreadable", reply: noticeSettingUnreadable.text,
 			setup: func(e *env) { e.kv.err = errors.New("db down") }},
 		{name: "calls off", kind: "calls_off", reply: noticeCallsOff("!wa").text,
-			setup: func(e *env) { e.kv.set(settingPrefix+string(owner), "off") }},
+			setup: func(e *env) { e.kv.set(waNet.settingKey(owner), "off") }},
 		{name: "not connected", kind: "not_connected", reply: noticeNotConnected.text,
 			setup: func(e *env) { e.sess.disconnected.Store(true) }},
 		{name: "sweeping", kind: "sweeping", reply: noticeSweeping.text, setup: func(e *env) {

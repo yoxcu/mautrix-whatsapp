@@ -78,3 +78,13 @@ func TestSDKLoggerDerived(t *testing.T) {
 		t.Errorf("base logger picked up derived state: %v", got[2])
 	}
 }
+
+func TestSDKLoggerMasks(t *testing.T) {
+	const ghost, aci = "@signal_0b0b0b0b-0000-4000-8000-00000000000b:example.org:SIGVOICE", "0b0b0b0b-0000-4000-8000-00000000000b"
+	var buf bytes.Buffer
+	l := newSDKLogger(zerolog.New(&buf))
+	l.WithValues("participant", ghost).Warnw("gone", errors.New("no "+ghost), "who", ghost)
+	if s := buf.String(); strings.Contains(s, aci) || strings.Count(s, "0b0b0b0b") != 3 {
+		t.Errorf("not masked: %s", s)
+	}
+}

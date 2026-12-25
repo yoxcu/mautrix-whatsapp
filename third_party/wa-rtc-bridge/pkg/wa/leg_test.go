@@ -83,8 +83,8 @@ type fakeCall struct {
 	sink        meowcaller.AudioSink        // the Leg's Receive
 	onState     func(meowcaller.VideoState) // the Leg's OnVideoState
 	sendErr     error
-	paused      bool          // SetMediaPaused's last
 	video       bool          // IsVideo
+	group       bool          // of more than the peer and us (mc's multiParty)
 	acceptErr   error         // AcceptVideo's
 	acceptBlock chan struct{} // non-nil: AcceptVideo waits until it is closed
 	stopBlock   chan struct{} // non-nil: StopVideo waits until it is closed, before it takes the lock
@@ -101,6 +101,7 @@ type fakeCall struct {
 	calls                                []string
 	localVideo, active, keyframeRequired bool
 	gate, sendGated                      bool // the engine's videoGate (our 11 waits), the sender's
+	paused                               bool // SetMediaPaused's last
 	packets                              []packet
 }
 
@@ -152,7 +153,18 @@ func (f *fakeCall) Receive(sink meowcaller.AudioSink) { f.sink = sink }
 func (f *fakeCall) OnParticipantAudio(fn func(meowcaller.ParticipantAudioFrame)) {
 	f.onVoice = fn
 }
-func (f *fakeCall) SetMediaPaused(paused bool) { f.paused = paused }
+
+// SetMediaPaused loses our video while paused, and asks at the end for the IDR an open
+// sender then waits for (mc's mediaResumed).
+func (f *fakeCall) SetMediaPaused(paused bool) {
+	f.mu.Lock()
+	ask := f.paused && !paused && f.active && !f.sendGated && f.keyframeRequired
+	f.paused = paused
+	f.mu.Unlock()
+	if ask {
+		f.onKeyframe()
+	}
+}
 func (f *fakeCall) AcceptVideo() error {
 	if f.acceptBlock != nil {
 		<-f.acceptBlock
@@ -206,6 +218,11 @@ func (f *fakeCall) RequestPeerKeyframe() error {
 	return f.keyframeErr
 }
 
+func (f *fakeCall) RequestParticipantKeyframe(ssrc uint32) error {
+	f.record(fmt.Sprintf("keyframe of %d", ssrc))
+	return f.keyframeErr
+}
+
 func (f *fakeCall) SendVideoWithDuration(au []byte, d time.Duration) error {
 	if f.block != nil {
 		<-f.block
@@ -216,6 +233,10 @@ func (f *fakeCall) SendVideoWithDuration(au []byte, d time.Duration) error {
 		return errors.New("meowcaller: call has no active video media")
 	}
 	key := rtp.AUHasIDR(au)
+	if f.paused {
+		f.keyframeRequired = true
+		return nil // lost, silently
+	}
 	if !f.active || f.sendGated || (f.keyframeRequired && !key) {
 		return nil // dropped, silently
 	}
@@ -251,8 +272,12 @@ func (f *fakeCall) pli() {
 }
 
 // peer4 is the phone's state 4: meowcaller announces our camera on itself and asks for
-// a key frame, then passes the state on.
+// a key frame, then passes the state on. In a group call it only passes a member's on.
 func (f *fakeCall) peer4() {
+	if f.group {
+		f.onState(meowcaller.VideoState{Raw: 4})
+		return
+	}
 	f.record("their 4: meowcaller's 1")
 	f.mu.Lock()
 	f.localVideo, f.gate = true, false

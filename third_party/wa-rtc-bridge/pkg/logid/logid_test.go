@@ -60,7 +60,7 @@ func TestShortID(t *testing.T) {
 	}
 }
 
-func TestMaskIDs(t *testing.T) {
+func TestMaskUUID(t *testing.T) {
 	pn := "pn-" + Hash("4900000000000")
 	for _, c := range []struct{ in, want string }{
 		// signalmeow's authed websocket logger: username = <ACI>.<device>.
@@ -71,12 +71,19 @@ func TestMaskIDs(t *testing.T) {
 		{"+4900000000000 called", "+" + pn + " called"},
 		// An all-digit short ID is masked like a number.
 		{"12345678-0000-4000-8000-00000000abcd", "pn-" + Hash("12345678")},
+		// A Signal contact's ghost: its user ID, call identity, state key and a request's URL.
+		{"@signal_1a2b3c4d-0000-4000-8000-00000000abcd:hs", "@signal_1a2b3c4d:hs"},
+		{"@signal_1a2b3c4d-0000-4000-8000-00000000abcd:hs:SIGVOICE", "@signal_1a2b3c4d:hs:SIGVOICE"},
+		{"_@signal_1A2B3C4D-0000-4000-8000-00000000ABCD:hs_SIGVOICE_m.call", "_@signal_1a2b3c4d:hs_SIGVOICE_m.call"},
+		{`Put "https://hs/state/m/_%40signal_1a2b3c4d-0000-4000-8000-00000000abcd%3Ahs_X?user_id=%40signal_1a2b3c4d-0000-4000-8000-00000000abcd%3Ahs": EOF`,
+			`Put "https://hs/state/m/_%40signal_1a2b3c4d%3Ahs_X?user_id=%40signal_1a2b3c4d%3Ahs": EOF`},
+		{"PNI%3A1a2b3c4d-0000-4000-8000-00000000abcd", "PNI%3A1a2b3c4d"},
 		// Longer hex runs are not a UUID.
 		{"a1a2b3c4d-0000-4000-8000-0000abcdabcd", "a1a2b3c4d-0000-4000-8000-0000abcdabcd"},
 		{"plain line, call 0x5f1e, device 2", "plain line, call 0x5f1e, device 2"},
 	} {
-		if got := MaskIDs(c.in); got != c.want {
-			t.Errorf("MaskIDs(%q) = %q, want %q", c.in, got, c.want)
+		if got := Mask(c.in); got != c.want {
+			t.Errorf("Mask(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}
 }

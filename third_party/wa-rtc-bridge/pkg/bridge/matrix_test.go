@@ -320,6 +320,13 @@ func TestMatrixPlayPublishes(t *testing.T) {
 	if !c.tx.ReadPCM(buf) || buf[0] != 0.5 {
 		t.Error("Play did not reach the published Switch")
 	}
+	if at := c.Stats().FirstSound; time.Since(at) > time.Minute {
+		t.Errorf("FirstSound = %v after a loud frame", at)
+	}
+	c.Play(media.NewClip([]float32{0.001}, true))
+	if !c.tx.ReadPCM(buf) || !c.Stats().FirstSound.IsZero() {
+		t.Error("FirstSound after a new Play and silence")
+	}
 }
 
 // Ring mentions the members Prepare found and relates to our membership; with none it

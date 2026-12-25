@@ -10,6 +10,7 @@ package portal
 //
 //	WA_RTC_E2E_LK_URL, WA_RTC_E2E_LK_KEY, WA_RTC_E2E_LK_SECRET  the harness's livekit-server
 //	WA_RTC_E2E_BIGROOM  TestE2ETilesBigRoom only: how many more ghosts the room has
+//	WA_RTC_E2E_CPU      TestE2ETilesCPU only: seconds per measurement
 
 import (
 	"bufio"
@@ -33,20 +34,21 @@ import (
 
 	"github.com/livekit/protocol/livekit"
 	lksdk "github.com/livekit/server-sdk-go/v2"
-	"go.mau.fi/whatsmeow/types"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
 	"wa-rtc-bridge/pkg/bridge"
+	"wa-rtc-bridge/pkg/internal/e2evideo"
 	"wa-rtc-bridge/pkg/lk"
 	"wa-rtc-bridge/pkg/matrix/rtc"
 	"wa-rtc-bridge/pkg/media"
 )
 
 const (
-	tilesMost = 31   // as many people as a group call has besides us
-	tilesAmp  = 0.06 // of each voice, so that 31 on the bot's track do not clip
+	tilesMost   = 31   // as many people as a group call has besides us
+	camerasMost = 6    // as many cameras as a call shows (pkg/bridge)
+	tilesAmp    = 0.06 // of each voice, so that 31 on the bot's track do not clip
 )
 
 // tilesHz is what the i-th person says: odd multiples of 50 Hz, which 20 ms frames tell
@@ -63,13 +65,13 @@ func tilesVoice(i int) []float32 {
 	return s
 }
 
-// tilesPerson is the i-th person's JID, tilesGhost their ghost.
-func tilesPerson(i int) types.JID {
-	return types.NewJID(fmt.Sprint(100000000000100+i), types.HiddenUserServer)
-}
+// tilesLID is the i-th person's LID, tilesPerson their peer, tilesGhost their ghost.
+func tilesLID(i int) string { return fmt.Sprint(100000000000100 + i) }
+
+func tilesPerson(i int) string { return tilesLID(i) + "@lid" }
 
 func (e *e2eEnv) tilesGhost(i int) id.UserID {
-	return id.NewUserID("whatsapp_lid-"+tilesPerson(i).User, e.botID.Homeserver())
+	return id.NewUserID("whatsapp_lid-"+tilesLID(i), e.botID.Homeserver())
 }
 
 // e2ePeople are the people of a fake group leg (bridge.People): who is in the call is the
@@ -89,6 +91,8 @@ type e2ePerson struct {
 	voice *media.Clip
 	here  atomic.Bool // in the call
 	leave func()      // out of p.out; nil while taken
+
+	*e2evideo.Source // their camera, off until a test starts it
 }
 
 // ReadPCM is the person's voice: a leg has none of someone who left.
@@ -99,7 +103,7 @@ func newE2EPeople() *e2ePeople {
 }
 
 func (p *e2ePeople) person(id string, voice []float32) *e2ePerson {
-	x := &e2ePerson{p: p, id: id, voice: media.NewClip(voice, true)}
+	x := &e2ePerson{p: p, id: id, voice: media.NewClip(voice, true), Source: e2evideo.NewSource(nil)}
 	x.leave = p.out.Add(x)
 	return x
 }
@@ -304,20 +308,21 @@ type tilesRun struct {
 func (e *e2eEnv) ghostID(i int) string { return string(e.tilesGhost(i)) + ":" + string(GhostDevice) }
 func (e *e2eEnv) botIdentity() string  { return string(e.botID) + ":" + string(BotDevice) }
 
-// tilesCall starts a call to n people of G, who all connect at once at the accept.
-func (e *e2eEnv) tilesCall(t *testing.T, x *e2eHub, n int) *tilesRun {
+// tilesCall starts a call to n people of G, `!wa call` with args; they all connect at once at
+// the accept.
+func (e *e2eEnv) tilesCall(t *testing.T, x *e2eHub, n int, args ...string) *tilesRun {
 	t.Helper()
 	g := e.rooms["G"]
-	targets := make([]types.JID, n)
+	targets := make([]string, n)
 	for i := range targets {
 		targets[i] = tilesPerson(i)
 	}
 	x.sess.mu.Lock()
-	x.sess.groups = map[types.JID][]types.JID{g.Peer: targets}
+	x.sess.groups = map[string][]string{g.Peer: targets}
 	x.sess.voice = tilesVoice
 	x.sess.mu.Unlock()
 	r := &tilesRun{e: e, x: x, start: time.Now()}
-	if got := x.h.CallCommand(t.Context(), g.ID, e.human.UserID, nil); got != replyGroupRing {
+	if got := x.h.CallCommand(t.Context(), g.ID, e.human.UserID, args); got != replyGroupRing && got != replyGroupVideoRing {
 		t.Fatalf("CallCommand = %q", got)
 	}
 	e.waitRing(t, r.start)
@@ -491,8 +496,8 @@ func newTilesEnv(t *testing.T, extra ...id.UserID) *e2eEnv {
 	get("WA_RTC_E2E_LK_URL") // first: the other suites skip here
 	e := newE2EEnv(t, get)
 	e.second = e2eClient(t, e.hs, get("WA_RTC_E2E_SECOND_TOKEN"))
-	e.groupCalls = GroupCalls{Users: []id.UserID{e.human.UserID}, Multi: true}
-	e.res.members = map[types.JID]id.UserID{}
+	e.groupCalls = GroupCalls{Users: []id.UserID{e.human.UserID}, Multi: true, Video: true}
+	e.res.members = map[string]id.UserID{}
 	var ghosts []id.UserID
 	for i := range tilesMost {
 		ghosts = append(ghosts, e.tilesGhost(i))
@@ -514,9 +519,12 @@ func TestE2ETiles(t *testing.T) {
 	t.Run("no ghost: heard on the bot; a failed ghost: there until the retry", func(t *testing.T) { e.testTileFails(t, x, f) })
 	t.Run("leave and return, also during the close", func(t *testing.T) { e.testTileReturns(t, x, f) })
 	t.Run("the bot's tile: back for an outsider and for nobody, hung up while hidden", func(t *testing.T) { e.testBotTile(t, x) })
+	t.Run("video: your camera alone goes to WhatsApp, also behind the hidden bot", func(t *testing.T) { e.testTilesCamera(t, x) })
+	t.Run("cameras: each on its tile, six at once", func(t *testing.T) { e.testPeopleCameras(t, x) })
 	t.Run("a killed tile connection", func(t *testing.T) { e.testTileLost(t, x) })
 	t.Run("a ghost leaves the room", func(t *testing.T) { e.testGhostLeaves(t, x) })
 	t.Run("your connection lost and back: the tiles stay", func(t *testing.T) { e.testTilesHeld(t, x) })
+	t.Run("your connection lost and back in a video call: the cameras", func(t *testing.T) { e.testCamerasHeld(t, x) })
 	t.Run("burst: people come and go", func(t *testing.T) { e.testTileBurst(t, x) })
 	t.Run("detach with 31 tiles, one of them stuck", func(t *testing.T) { e.testTileStuck(t, x, f) })
 	x.h.Detach(x.l.key)
@@ -561,6 +569,286 @@ func (e *e2eEnv) testTiles(t *testing.T, x *e2eHub, n int) {
 	left := time.Now()
 	r.end(t, n, 0, 1)
 	t.Logf("%d people: the call and its tiles were over %v after bob left", n, (time.Since(left) - e2ePause).Round(10*time.Millisecond))
+}
+
+// camera publishes a camera in G's call with cli's token for its device.
+func (e *e2eEnv) camera(t *testing.T, cli *mautrix.Client, device id.DeviceID) *e2evideo.Publisher {
+	t.Helper()
+	sfu := e.sfu(t, cli, e.rooms["G"].ID, device)
+	return e2evideo.Publish(t, sfu.URL, sfu.JWT, e.log.With().Str("leg", string(device)).Logger())
+}
+
+// ghostCamera publishes a camera in G's call as person i's ghost, on a device of its own.
+func (e *e2eEnv) ghostCamera(t *testing.T, i int) *e2evideo.Publisher {
+	t.Helper()
+	cli := e.as.NewMautrixClient(e.tilesGhost(i))
+	cli.DeviceID = "E2EGHOSTCAM"
+	svc, err := rtc.ServiceURL(t.Context(), e.human)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sfu, err := rtc.GetSFU(t.Context(), &http.Client{}, cli, svc, e.rooms["G"].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := e2evideo.Publish(t, sfu.URL, sfu.JWT, e.log.With().Str("leg", "ghost camera").Logger())
+	if want := string(e.tilesGhost(i)) + ":E2EGHOSTCAM"; p.Identity() != want {
+		t.Fatalf("the ghost's camera is %s, want %s", p.Identity(), want)
+	}
+	return p
+}
+
+// testTilesCamera (m8b-plan 4.1): `!wa call video` joins and dials as a video call. WhatsApp
+// gets bob's camera and nobody else's, although a tile's ghost and alice, invited by hand, had
+// theirs on first: neither before bob's is on nor while it is off. It goes on while the bot's
+// tile is hidden. In a plain `!wa call` bob's is not even subscribed.
+func (e *e2eEnv) testTilesCamera(t *testing.T, x *e2eHub) {
+	r := e.tilesCall(t, x, 3, "video")
+	shown := &r.leg.shown
+	if !x.sess.lastDial().video {
+		t.Error("dialled a voice call")
+	}
+	key := rtc.StateKey(e.botID, BotDevice, "10")
+	if c := e.stateContent(t, e.rooms["G"].ID, rtc.CallMemberType, key); c["m.call.intent"] != "video" {
+		t.Errorf("the bot joined with intent %v, want video", c["m.call.intent"])
+	}
+	ghost, alice := e.ghostCamera(t, 0), e.camera(t, e.second, "E2ESECONDCAM")
+	time.Sleep(3 * time.Second)
+	if n := len(shown.Units()); n != 0 {
+		t.Errorf("%d frames went to WhatsApp before bob's camera was on", n)
+	}
+	bob := e.camera(t, e.human, "E2ECAM")
+	e2evideo.Wait(t, "bob's camera on WhatsApp", 15*time.Second, func() bool { return len(shown.Units()) > 0 })
+	for i := range 3 {
+		r.onTile(t, i, 20*time.Second)
+	}
+	r.hides(t, 5*time.Second)
+	hidden := time.Now()
+	r.clean(t, 5*time.Second, upTo(3), nil)
+	at, units := hidden, shown.UnitsSince(hidden)
+	var gap time.Duration
+	for _, u := range units {
+		gap, at = max(gap, u.At.Sub(at)), u.At
+	}
+	if gap = max(gap, time.Since(at)); gap > time.Second {
+		t.Errorf("no picture for %v while the bot's tile is hidden", gap)
+	}
+	t.Logf("%d frames of bob's camera in %v behind the hidden tile, at most %v apart", len(units),
+		time.Since(hidden).Round(10*time.Millisecond), gap.Round(time.Millisecond))
+
+	bob.SetMuted(true)
+	e2evideo.Wait(t, "our camera off", 5*time.Second, func() bool {
+		s := shown.States()
+		return len(s) > 0 && !s[len(s)-1].On
+	})
+	time.Sleep(time.Second) // the frames under way
+	off := time.Now()
+	time.Sleep(3 * time.Second)
+	if n := len(shown.UnitsSince(off)); n != 0 {
+		t.Errorf("%d frames went to WhatsApp while bob's camera was off", n)
+	}
+	bob.SetMuted(false)
+	e2evideo.Wait(t, "bob's camera on WhatsApp again", 10*time.Second, func() bool { return len(shown.UnitsSince(off)) > 0 })
+	if b, g, a := bob.Subscriptions(), ghost.Subscriptions(), alice.Subscriptions(); b == 0 || g != 0 || a != 0 {
+		t.Errorf("cameras subscribed: bob's %d times, the ghost's %d, alice's %d; want bob's alone", b, g, a)
+	}
+	if n := r.leg.VideoRefusals(); n != 0 {
+		t.Errorf("a video call refused video %d times", n)
+	}
+	for _, p := range []*e2evideo.Publisher{bob, ghost, alice} {
+		p.Leave()
+	}
+	r.end(t, 3, 0, 1)
+
+	r = e.tilesCall(t, x, 1)
+	bob = e.camera(t, e.human, "E2ECAM")
+	r.onTile(t, 0, 20*time.Second)
+	r.hides(t, 5*time.Second)
+	time.Sleep(5 * time.Second)
+	if n, b, v := len(r.leg.shown.Units()), bob.Subscriptions(), r.leg.VideoRefusals(); n != 0 || b != 0 || v != 1 ||
+		x.sess.lastDial().video {
+		t.Errorf("a plain call: %d frames to WhatsApp, bob's camera subscribed %d times, video refused %d times, "+
+			"dialled as video %v", n, b, v, x.sess.lastDial().video)
+	}
+	bob.Leave()
+	r.end(t, 1, 0, 1)
+}
+
+// viewer is bob watching identity's camera on a device of its own.
+type viewer struct {
+	*e2evideo.Subscriber
+	name string
+}
+
+func (e *e2eEnv) view(t *testing.T, identity, name string) viewer {
+	t.Helper()
+	sfu := e.sfu(t, e.human, e.rooms["G"].ID, id.DeviceID("E2EVIEW"+name))
+	return viewer{e2evideo.JoinWatching(t, sfu.URL, sfu.JWT, identity, e.log.With().Str("leg", "viewer "+name).Logger()), name}
+}
+
+// shows waits for a key frame and half a second of pictures from since on and checks that
+// they are person i's, upright and w by h; it returns when the first one came.
+func (v viewer) shows(t *testing.T, since time.Time, i, w, h int, timeout time.Duration) time.Time {
+	t.Helper()
+	var units []e2evideo.Unit
+	e2evideo.Wait(t, fmt.Sprintf("person %d's camera on tile %s", i, v.name), timeout, func() bool {
+		units = v.UnitsSince(since)
+		for len(units) > 0 && !units[0].Key() {
+			units = units[1:]
+		}
+		return len(units) > e2evideo.FPS/2 && !v.Muted()
+	})
+	if n, gotW, gotH := e2evideo.Shows(t, units, filepath.Join(t.TempDir(), "tile.h264")); n != i+1 || gotW != w || gotH != h {
+		t.Errorf("tile %s shows colour %d at %dx%d, want %d at %dx%d", v.name, n, gotW, gotH, i+1, w, h)
+	}
+	return units[0].At
+}
+
+// testPeopleCameras (m8b-plan 4.2), in a plain `!wa call`: each of three people's cameras
+// is on their ghost's tile alone, also one that needs a turn, and a viewer's key frame request
+// reaches its person alone. Of seven the seventh waits until one is off, without a word from
+// WhatsApp, for 5 s, and nothing turns that picture any more; whoever comes back waits in turn,
+// until someone leaves with the camera on.
+// Someone without a ghost has their voice on the bot, and no camera.
+func (e *e2eEnv) testPeopleCameras(t *testing.T, x *e2eHub) {
+	const outsider, turned = 7, 0 // who is turned also goes off and comes back
+	e.res.mu.Lock()
+	delete(e.res.members, tilesPerson(outsider))
+	e.res.mu.Unlock()
+	x.sess.mu.Lock()
+	x.sess.film = func(i int) [][]byte { return e2evideo.ColourClip(t, max(1, (i+1)&7), i == turned) }
+	x.sess.mu.Unlock()
+	defer func() {
+		e.res.mu.Lock()
+		e.res.members[tilesPerson(outsider)] = e.tilesGhost(outsider)
+		e.res.mu.Unlock()
+		x.sess.mu.Lock()
+		x.sess.film = nil
+		x.sess.mu.Unlock()
+	}()
+	r := e.tilesCall(t, x, 8)
+	if x.sess.lastDial().video {
+		t.Error("dialled as a video call")
+	}
+	for i := range 7 {
+		r.onTile(t, i, 30*time.Second)
+	}
+	r.onBot(t, outsider, 5*time.Second)
+	var tiles []viewer
+	for i := range 7 {
+		tiles = append(tiles, e.view(t, e.ghostID(i), fmt.Sprint(i)))
+	}
+	bot := e.view(t, e.botIdentity(), "BOT")
+	size := func(i int) (w, h int) {
+		if i == turned {
+			return 240, 320
+		}
+		return 320, 240
+	}
+	shows := func(i int, since time.Time, timeout time.Duration) time.Time {
+		t.Helper()
+		w, h := size(i)
+		return tiles[i].shows(t, since, i, w, h, timeout)
+	}
+
+	r.people[outsider].Start(false) // first in line, if it could stand there
+	r.people[turned].SetOrientation(1)
+	start := time.Now()
+	for i := range 3 {
+		r.people[i].Start(false)
+	}
+	for i := range 3 {
+		t.Logf("camera %d is on its tile after %v", i, shows(i, start, 10*time.Second).Sub(start).Round(time.Millisecond))
+	}
+	for i := 3; i < 7; i++ {
+		if n := len(tiles[i].Units()); n != 0 {
+			t.Errorf("tile %d shows %d frames of someone else", i, n)
+		}
+	}
+
+	for _, i := range []int{0, 2} {
+		time.Sleep(time.Second)
+		asked := time.Now()
+		tiles[i].PLI(t)
+		e2evideo.Wait(t, "the viewer's request at its person", 3*time.Second, func() bool { return len(r.people[i].RequestsSince(asked)) > 0 })
+		time.Sleep(500 * time.Millisecond)
+		for k := range 3 {
+			if n := len(r.people[k].RequestsSince(asked)); k != i && n != 0 {
+				t.Errorf("person %d was asked %d times for person %d's viewer", k, n, i)
+			}
+		}
+		shows(i, asked, 3*time.Second)
+	}
+
+	for i := 3; i < 7; i++ {
+		start = time.Now()
+		r.people[i].Start(false)
+		if i < 6 {
+			shows(i, start, 10*time.Second)
+		}
+	}
+	time.Sleep(3 * time.Second)
+	if n := len(tiles[6].Units()); n != 0 || !tiles[6].Muted() {
+		t.Errorf("the seventh camera is shown: %d frames, muted %v", n, tiles[6].Muted())
+	}
+
+	off := time.Now()
+	r.people[0].Pause()
+	e2evideo.Wait(t, "the camera that is off to be muted", 8*time.Second, tiles[0].Muted)
+	muted := time.Since(off)
+	moved := shows(6, off, 10*time.Second).Sub(off)
+	t.Logf("muted %v after the last frame, the seventh is shown after %v", muted.Round(10*time.Millisecond), moved.Round(10*time.Millisecond))
+	if muted < 4900*time.Millisecond || muted > 6*time.Second || moved < 4900*time.Millisecond || moved > 7*time.Second {
+		t.Errorf("muted after %v and moved up after %v, want 5 to 6 s and up to 7 s", muted, moved)
+	}
+	if n := childrenOf(os.Getpid(), "ffmpeg"); len(n) != 0 {
+		t.Errorf("%d ffmpeg processes turn a camera that is off", len(n))
+	}
+	back := time.Now()
+	r.people[0].Start(false)
+	time.Sleep(3 * time.Second)
+	if n := len(tiles[0].UnitsSince(back)); n != 0 || !tiles[0].Muted() {
+		t.Errorf("whoever came back jumped the line: %d frames, muted %v", n, tiles[0].Muted())
+	}
+
+	left := time.Now()
+	r.leg.people.exit(r.people[3]) // the camera sends on
+	t.Logf("shown %v after another one left", shows(0, left, 15*time.Second).Sub(left).Round(10*time.Millisecond))
+	for _, i := range []int{1, 2, 4, 5, 6} {
+		shows(i, left.Add(5*time.Second), 5*time.Second)
+	}
+	if _, in := r.memberEvent(t, 3); in {
+		t.Error("who left still has their tile")
+	}
+	if got := bot.Tracks(e.botIdentity()); !slices.Equal(got, []string{"audio/MICROPHONE"}) || len(bot.Units()) != 0 {
+		t.Errorf("the bot publishes %v with %d frames, want its microphone alone", got, len(bot.Units()))
+	}
+	r.end(t, 7, 1, 0)
+	l := e.callOverLine(t, r.start)
+	if e2eCount(l["tiles_cameras"]) != 6 || e2eCount(l["tiles_cameras_waited"]) != 2 {
+		t.Errorf("call over %v, want tiles_cameras 6 and tiles_cameras_waited 2", l)
+	}
+	if n := childrenOf(os.Getpid(), "ffmpeg"); len(n) != 0 {
+		t.Errorf("%d ffmpeg processes outlived the call", len(n))
+	}
+}
+
+// childrenOf are the processes named name whose parent is pid.
+func childrenOf(pid int, name string) (pids []int) {
+	stats, _ := filepath.Glob("/proc/[0-9]*/stat")
+	for _, path := range stats {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue // it ended
+		}
+		self, rest, _ := strings.Cut(string(raw), " (")
+		comm, rest, _ := strings.Cut(rest, ") ")
+		if f := strings.Fields(rest); comm == name && len(f) > 1 && f[1] == strconv.Itoa(pid) {
+			n, _ := strconv.Atoi(self)
+			pids = append(pids, n)
+		}
+	}
+	return pids
 }
 
 // testTileFails: of three people, the first one's ghost gets no LiveKit token once, the third
@@ -846,6 +1134,77 @@ func (e *e2eEnv) testTilesHeld(t *testing.T, x *e2eHub) {
 	}
 }
 
+// testCamerasHeld: testTilesHeld in a `!wa call video` with your camera and three people's on
+// (D73, D74), one of them turned. During the hold WhatsApp gets no frame of yours, also when your
+// camera is back before your membership; after it your picture starts at a key frame. The people
+// keep their places: who still watches one sees no gap, and who comes back gets a picture.
+func (e *e2eEnv) testCamerasHeld(t *testing.T, x *e2eHub) {
+	const turned = 0
+	x.sess.mu.Lock()
+	x.sess.film = func(i int) [][]byte { return e2evideo.ColourClip(t, i+1, i == turned) }
+	x.sess.mu.Unlock()
+	defer func() { x.sess.mu.Lock(); x.sess.film = nil; x.sess.mu.Unlock() }()
+	r := e.tilesCall(t, x, 3, "video")
+	shown := &r.leg.shown
+	r.people[turned].SetOrientation(1)
+	for i, who := range r.people {
+		r.onTile(t, i, 20*time.Second)
+		who.Start(false)
+	}
+	r.hides(t, 5*time.Second)
+	watches := e.view(t, e.ghostID(1), "WATCHES")
+	watches.shows(t, r.start, 1, 320, 240, 10*time.Second)
+	cam := e.camera(t, e.human, "E2ECAM")
+	e2evideo.Wait(t, "bob's camera on WhatsApp", 15*time.Second, func() bool { return len(shown.Units()) > e2evideo.FPS })
+
+	room := e.rooms["G"].ID
+	e.rawLost(t, e.human, room, rtc.StateKey(e.human.UserID, "E2ERAW", "10"))
+	e2evideo.Wait(t, "the hold", 5*time.Second, r.leg.pause.is)
+	held := time.Now()
+	time.Sleep(2 * time.Second)
+	cam.Leave()
+	e2evideo.Wait(t, "our camera off", 5*time.Second, func() bool {
+		s := shown.StatesSince(held)
+		return len(s) > 0 && !s[len(s)-1].On
+	})
+	time.Sleep(2 * time.Second)
+	cam = e.camera(t, e.human, "E2ECAM")
+	e2evideo.Wait(t, "the new camera's subscription", 10*time.Second, func() bool { return cam.Subscriptions() > 0 })
+	time.Sleep(2 * time.Second)
+	if n := len(shown.UnitsSince(held.Add(100 * time.Millisecond))); n != 0 || !r.leg.pause.is() {
+		t.Errorf("%d frames went to WhatsApp during the hold; paused %v", n, r.leg.pause.is())
+	}
+
+	back := time.Now()
+	e.rawJoinAs(t, e.human, room, "E2ERAW")
+	e2evideo.Wait(t, "bob's camera on WhatsApp again", 10*time.Second, func() bool { return len(shown.UnitsSince(back)) > e2evideo.FPS })
+	first := shown.UnitsSince(back)[0]
+	if !first.Key() {
+		t.Error("bob's picture does not start at a key frame")
+	}
+	t.Logf("MEASURED held for %.1f s; bob's picture is back %v after his membership was sent", back.Sub(held).Seconds(),
+		first.At.Sub(back).Round(time.Millisecond))
+	for i, size := range [][2]int{{240, 320}, {320, 240}, {320, 240}} {
+		v := e.view(t, e.ghostID(i), fmt.Sprintf("BACK%d", i))
+		joined := time.Now() // which may take the viewer's own LiveKit client 5 s (JoinWatching)
+		at := v.shows(t, back, i, size[0], size[1], 10*time.Second)
+		t.Logf("MEASURED a new viewer sees person %d's camera %v after joining", i, at.Sub(joined).Round(time.Millisecond))
+	}
+	at, gap := held, time.Duration(0)
+	for _, u := range watches.UnitsSince(held) {
+		gap, at = max(gap, u.At.Sub(at)), u.At
+	}
+	if gap = max(gap, time.Since(at)); gap > time.Second {
+		t.Errorf("the camera of someone still watched stopped for %v", gap)
+	}
+	cam.Leave()
+	r.end(t, 3, 0, 1)
+	l := e.callOverLine(t, r.start)
+	if e2eCount(l["holds"]) != 1 || e2eCount(l["tiles_lost"]) != 0 || e2eCount(l["tiles_cameras"]) != 3 || e2eCount(l["tiles_cameras_waited"]) != 0 {
+		t.Errorf("call over %v, want one hold, no lost tile and three cameras, none waiting", l)
+	}
+}
+
 // testTileBurst: for 12 s eight people come and go, each at a pace of their own; then those
 // who are there have a tile each and the others none. The bot's tile does not flap with them.
 func (e *e2eEnv) testTileBurst(t *testing.T, x *e2eHub) {
@@ -1008,30 +1367,44 @@ func (k *fileKV) Delete(_ context.Context, key string) error {
 	return k.change(func(m map[string]string) { delete(m, key) })
 }
 
-const tilesChildEnv = "WA_RTC_E2E_TILES_CHILD" // set in the process testTilesKilled kills: G as JSON
+const tilesChildEnv = "WA_RTC_E2E_TILES_CHILD" // set in a childBridge's process: its childCall as JSON
 
-// TestE2ETilesChild is the bridge process testTilesKilled kills: a hub that calls G's 31 people
-// and stays in the call. Its parent has the appservice and writes it the events.
+// childCall is what a childBridge calls: People of the group Room, the first Cameras of whom
+// have a camera of 640x424 at 15 fps and 600 kbit/s, which needs a turn if Turned.
+type childCall struct {
+	Room            Room
+	People, Cameras int
+	Turned          bool
+}
+
+func (c childCall) film(t *testing.T) func(int) [][]byte {
+	clip := e2evideo.H264Clip(t, fmt.Sprintf("testsrc2=size=640x424:rate=%d", e2evideo.FPS))
+	return func(int) [][]byte { return clip }
+}
+
+// TestE2ETilesChild is the bridge process of a childBridge: a hub that calls G's people and
+// stays in the call. Its parent has the appservice and writes it the events.
 func TestE2ETilesChild(t *testing.T) {
 	raw := os.Getenv(tilesChildEnv)
 	if raw == "" {
 		t.Skip("only as testTilesKilled's child")
 	}
-	var g Room
-	if err := json.Unmarshal([]byte(raw), &g); err != nil {
+	var c childCall
+	if err := json.Unmarshal([]byte(raw), &c); err != nil {
 		t.Fatal(err)
 	}
+	g := c.Room
 	e := newE2EClients(t, e2eGetenv(t, "tests/m8b/e2e.sh"))
 	e.newAppservice(t)
-	e.groupCalls = GroupCalls{Users: []id.UserID{e.human.UserID}, Multi: true}
-	e.res.rooms[g.ID], e.res.members = g, map[types.JID]id.UserID{}
+	e.groupCalls = GroupCalls{Users: []id.UserID{e.human.UserID}, Multi: true, Video: true}
+	e.res.rooms[g.ID], e.res.members = g, map[string]id.UserID{}
 	x := e.newHub(t, e.as.NewMautrixClient, nil, &fileKV{path: filepath.Join(e.workdir, "killed-kv.json")})
-	var targets []types.JID
-	for i := range tilesMost {
+	var targets []string
+	for i := range c.People {
 		targets = append(targets, tilesPerson(i))
 		e.res.members[tilesPerson(i)] = e.tilesGhost(i)
 	}
-	x.sess.groups, x.sess.voice = map[types.JID][]types.JID{g.Peer: targets}, tilesVoice
+	x.sess.groups, x.sess.voice, x.sess.film = map[string][]string{g.Peer: targets}, tilesVoice, c.film(t)
 	go func() {
 		in := bufio.NewScanner(os.Stdin)
 		in.Buffer(nil, 1<<20)
@@ -1046,58 +1419,94 @@ func TestE2ETilesChild(t *testing.T) {
 	if got := x.h.CallCommand(t.Context(), g.ID, e.human.UserID, nil); got != replyGroupRing {
 		t.Fatalf("CallCommand = %q", got)
 	}
-	x.sess.dialled(t, 60*time.Second).accept()
+	leg := x.sess.dialled(t, 60*time.Second)
+	leg.accept()
+	for _, who := range leg.people.all[:c.Cameras] {
+		if c.Turned {
+			who.SetOrientation(3)
+		}
+		who.Start(false)
+	}
 	time.Sleep(5 * time.Minute) // until the kill
 }
 
-// testTilesKilled: a bridge process with 31 tiles and the bot's hidden is killed (kill -9). The
-// next one's sweep, which has the bot's marker as well, clears all 31 memberships before their delayed leaves would, and the next call works, on the
-// same state keys and LiveKit identities.
-func (e *e2eEnv) testTilesKilled(t *testing.T) {
-	g := e.rooms["G"]
-	kv := &fileKV{path: filepath.Join(e.workdir, "killed-kv.json")}
-	_ = os.Remove(kv.path)
+// childBridge is a bridge in a process of its own, in a call with bob.
+type childBridge struct {
+	*exec.Cmd
+	bob *e2eEar
+	kv  *fileKV
+}
+
+// startChild starts a childBridge and waits until bob hears everyone on their tiles.
+func (e *e2eEnv) startChild(t *testing.T, c childCall) *childBridge {
+	t.Helper()
+	b := &childBridge{kv: &fileKV{path: filepath.Join(e.workdir, "killed-kv.json")}}
+	_ = os.Remove(b.kv.path)
 	logf, err := os.Create(filepath.Join(e.workdir, "killed.log"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer logf.Close()
-	raw, _ := json.Marshal(g)
-	cmd := exec.Command(os.Args[0], "-test.run", "^TestE2ETilesChild$", "-test.v")
-	cmd.Env = append(os.Environ(), tilesChildEnv+"="+string(raw))
-	cmd.Stdout, cmd.Stderr = logf, logf
-	in, err := cmd.StdinPipe()
+	t.Cleanup(func() { logf.Close() })
+	c.Room = e.rooms["G"]
+	raw, _ := json.Marshal(c)
+	b.Cmd = exec.Command(os.Args[0], "-test.run", "^TestE2ETilesChild$", "-test.v")
+	b.Env = append(os.Environ(), tilesChildEnv+"="+string(raw))
+	b.Stdout, b.Stderr = logf, logf
+	in, err := b.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	if err := cmd.Start(); err != nil {
+	if err := b.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer cmd.Process.Kill()
+	t.Cleanup(func() { b.Process.Kill() })
 	forward := func(evt *event.Event) {
 		line, _ := json.Marshal(evt)
 		_, _ = in.Write(append(line, '\n'))
 	}
 	e.forward.Store(&forward)
 	e.waitRing(t, start)
-	bob := e.attend(t, e.human, g.ID, "E2ERAW", e2eHumanHz)
-	for i := range tilesMost {
-		e2eWaitFor(t, fmt.Sprintf("person %d's tile", i), 60*time.Second, func() bool { return bob.hears(e.ghostID(i), i) })
+	b.bob = e.attend(t, e.human, c.Room.ID, "E2ERAW", e2eHumanHz)
+	for i := range c.People {
+		e2eWaitFor(t, fmt.Sprintf("person %d's tile", i), 60*time.Second, func() bool { return b.bob.hears(e.ghostID(i), i) })
+	}
+	return b
+}
+
+// kill is a crash (kill -9).
+func (b *childBridge) kill(t *testing.T, e *e2eEnv) {
+	t.Helper()
+	e.forward.Store(nil)
+	if err := b.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = b.Wait()
+}
+
+// testTilesKilled: a bridge process with 31 tiles, six of them with a camera that is turned,
+// and the bot's hidden is killed (kill -9). Its ffmpegs end with it. The next one's sweep,
+// which has the bot's marker as well, clears all 31 memberships before their delayed leaves
+// would, and the next call works, on the same state keys and LiveKit identities, a camera too.
+func (e *e2eEnv) testTilesKilled(t *testing.T) {
+	g := e.rooms["G"]
+	child := e.startChild(t, childCall{People: tilesMost, Cameras: camerasMost, Turned: true})
+	bob, kv := child.bob, child.kv
+	camera := e.view(t, e.ghostID(camerasMost-1), "KILLED")
+	e2evideo.Wait(t, "the sixth camera", 20*time.Second, func() bool { return len(camera.Units()) > 0 })
+	ffmpegs := childrenOf(child.Process.Pid, "ffmpeg")
+	if len(ffmpegs) != camerasMost {
+		t.Errorf("%d ffmpeg processes for %d cameras to turn", len(ffmpegs), camerasMost)
 	}
 	e2eWaitFor(t, "the bot's tile to hide", 4*time.Second, func() bool { return !shownAt(e.shown(g.ID, e.botIdentity()), time.Now()) })
 	time.Sleep(5 * time.Second) // each delayed leave restarted once more
-	e.forward.Store(nil)
-	if err := cmd.Process.Kill(); err != nil {
-		t.Fatal(err)
-	}
-	_ = cmd.Wait()
+	child.kill(t, e)
 	killed := time.Now()
 	if n := len(e.active(t)); n != tilesMost+1 {
 		t.Fatalf("%d in the call right after the kill, want 31 ghosts and bob", n)
 	}
-	e.kv.m, err = kv.load()
-	if err != nil {
+	var err error
+	if e.kv.m, err = kv.load(); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(e.kv.markers(t)); n != tilesMost+1 {
@@ -1118,15 +1527,94 @@ func (e *e2eEnv) testTilesKilled(t *testing.T) {
 	if ms := e.kv.markers(t); len(ms) != 0 {
 		t.Errorf("%d markers after the sweep", len(ms))
 	}
+	for _, pid := range ffmpegs {
+		if raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)); err == nil && !strings.Contains(string(raw), ") Z") {
+			t.Errorf("an ffmpeg outlived its bridge by %v", time.Since(killed).Round(time.Second))
+		}
+	}
 	bob.leave()
 	time.Sleep(e2ePause)
+	x.sess.mu.Lock()
+	x.sess.film = func(i int) [][]byte { return e2evideo.ColourClip(t, i+1, false) }
+	x.sess.mu.Unlock()
 	r := e.tilesCall(t, x, 3)
 	for i := range 3 {
 		r.onTile(t, i, 20*time.Second)
 	}
+	again, start := e.view(t, e.ghostID(0), "AGAIN"), time.Now()
+	r.people[0].Start(false)
+	again.shows(t, start, 0, 320, 240, 10*time.Second)
 	r.clean(t, 5*time.Second, upTo(3), nil)
 	r.end(t, 3, 0, 1)
 	x.h.Detach(x.l.key)
+}
+
+// TestE2ETilesCPU measures what a bridge process uses in a call with six people, of whom 0, 1,
+// 3 and 6 have a camera, as it comes and turned, over WA_RTC_E2E_CPU seconds each: its own CPU
+// time and its ffmpegs', in cores, and both's memory. Run it without -race.
+func TestE2ETilesCPU(t *testing.T) {
+	secs, err := strconv.Atoi(os.Getenv("WA_RTC_E2E_CPU"))
+	if err != nil {
+		t.Skip("WA_RTC_E2E_CPU not set (tests/m8b/e2e.sh)")
+	}
+	e := newTilesEnv(t)
+	for _, c := range []childCall{{}, {Cameras: 1}, {Cameras: 3}, {Cameras: 6}, {Cameras: 1, Turned: true},
+		{Cameras: 3, Turned: true}, {Cameras: 6, Turned: true}} {
+		c.People = 6
+		child := e.startChild(t, c)
+		var tiles []viewer
+		for i := range c.Cameras {
+			tiles = append(tiles, e.view(t, e.ghostID(i), fmt.Sprintf("CPU%d", i)))
+		}
+		time.Sleep(5 * time.Second)
+		pid := child.Process.Pid
+		ffmpegs := childrenOf(pid, "ffmpeg")
+		bridge, turning := usedBy(t, pid), usedBy(t, ffmpegs...)
+		start := time.Now()
+		time.Sleep(time.Duration(secs) * time.Second)
+		took := time.Since(start).Seconds()
+		b, f := usedBy(t, pid), usedBy(t, ffmpegs...)
+		for i, v := range tiles {
+			if n := len(v.UnitsSince(start)); n < secs*e2evideo.FPS*9/10 {
+				t.Errorf("tile %d showed %d frames in %d s", i, n, secs)
+			}
+		}
+		t.Logf("%d cameras, turned %v: the bridge %.3f cores and %d MB, %d ffmpegs %.3f cores and %d MB", c.Cameras, c.Turned,
+			(b.cpu-bridge.cpu)/took, b.mb, len(ffmpegs), (f.cpu-turning.cpu)/took, f.mb)
+		child.kill(t, e)
+		child.bob.leave()
+		if e.kv.m, err = child.kv.load(); err != nil {
+			t.Fatal(err)
+		}
+		x := e.newHub(t, e.as.NewMautrixClient, nil, nil) // sweeps
+		x.h.Detach(x.l.key)
+		time.Sleep(e2ePause)
+	}
+}
+
+// usage is processes' CPU seconds so far and their resident memory.
+type usage struct {
+	cpu float64
+	mb  int
+}
+
+func usedBy(t *testing.T, pids ...int) (u usage) {
+	t.Helper()
+	for _, pid := range pids {
+		raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, rest, _ := strings.Cut(string(raw), ") ")
+		f := strings.Fields(rest) // from the state on, the third field
+		for _, i := range []int{11, 12} {
+			ticks, _ := strconv.ParseFloat(f[i], 64)
+			u.cpu += ticks / 100
+		}
+		pages, _ := strconv.Atoi(f[21])
+		u.mb += pages * os.Getpagesize() >> 20
+	}
+	return u
 }
 
 // TestE2ETilesBigRoom measures a call with 31 people in a room with WA_RTC_E2E_BIGROOM more

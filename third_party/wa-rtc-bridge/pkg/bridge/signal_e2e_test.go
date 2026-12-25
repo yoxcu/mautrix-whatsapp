@@ -79,9 +79,6 @@ type sigRun struct {
 	noCams int // the Matrix log's "no camera track" lines before the call
 }
 
-// sigNetwork is sig-test -bridge's, with cameras or without.
-var sigNetwork = bridge.Network{Name: "Signal", Codec: media.VP8}
-
 // start waits for an empty call, then runs a Signal call scripted by opts.
 func (s *sigE2E) start(t *testing.T, opts sigtest.Options, ringTimeout time.Duration) *sigRun {
 	t.Helper()
@@ -101,7 +98,7 @@ func (s *sigE2E) startBusy(t *testing.T, opts sigtest.Options, ringTimeout time.
 func (s *sigE2E) startCall(t *testing.T, call *sigtest.Call, far sigleg.Call, ringTimeout time.Duration, mode bridge.VideoMode) *sigRun {
 	t.Helper()
 	r := &sigRun{call: call, mode: mode, noCams: s.x.NoCameraLines()}
-	o := bridge.CallOptions{Peer: sigPeer, Network: sigNetwork, RingTimeout: ringTimeout, Video: mode}
+	o := bridge.CallOptions{Peer: sigPeer, Network: sigleg.Network, RingTimeout: ringTimeout, Video: mode}
 	r.E2ERun = s.x.StartInboundBusy(t, o, func(ctx context.Context, log zerolog.Logger) bridge.InboundLeg {
 		return sigleg.New(ctx, far, log)
 	})
@@ -523,7 +520,6 @@ func TestSignalOutboundE2E(t *testing.T) {
 }
 
 const (
-	sigOutDial     = 65 * time.Second // sig-test -bridge's run.DialTimeout (SD63)
 	sigPhonePause  = 2 * time.Second  // device 3's delay before it proceeds
 	sigAcceptAfter = 10 * time.Second // scenario 1: a whole ringback burst (1 s every 5 s) before the accept
 	sigOutLeft     = 2 * time.Second  // scenario 8: every device stops ringing within this of bob's leave
@@ -574,8 +570,8 @@ func (s *sigE2E) dialMode(t *testing.T, no sigtest.NetOptions, dialTimeout time.
 	})
 	t.Cleanup(n.Close) // after the run returned (launch's cleanup comes first)
 	r := &sigOut{sigRun: &sigRun{mode: mode, noCams: s.x.NoCameraLines()}, net: n, callee: &outSig{net: n}}
-	o := bridge.CallOptions{Peer: sigPeer, Network: sigNetwork, RingTimeout: sigRing,
-		DialTimeout: dialTimeout, Video: mode}
+	o := bridge.CallOptions{Peer: sigPeer, Network: sigleg.Network, RingTimeout: sigRing, Video: mode}
+	o.Network.DialTimeout = dialTimeout
 	r.E2ERun = s.x.StartOutbound(t, o, func(log zerolog.Logger) bridge.Dialer {
 		return func(ctx context.Context, video bool) (bridge.OutboundLeg, error) {
 			c, err := n.Dial(ctx, video)
@@ -669,7 +665,7 @@ const (
 // 660 Hz; 3 and 4 end accepted elsewhere; bob's leave ends the call with our NORMAL.
 func (s *sigE2E) testOutAnswerAudio(t *testing.T) {
 	r := s.dial(t, sigDevices(sigtest.Script{Do: sigtest.Accept, After: sigAcceptAfter}, sigtest.Script{Do: sigtest.Ring}),
-		nil, sigOutDial)
+		nil, sigleg.Network.DialTimeout)
 	s.ring(t, r.sigRun, sigRing)
 	lkt, dir := s.x.LKTest(t, "sg4-answer", 25*time.Second)
 	r.WaitDial(t)
@@ -710,7 +706,7 @@ func (s *sigE2E) testOutAnswerAudio(t *testing.T) {
 // leg wins, 1 and 4 end accepted elsewhere (3).
 func (s *sigE2E) testOutAcceptPhone(t *testing.T) {
 	r := s.dial(t, sigDevices(sigtest.Script{Do: sigtest.Ring}, sigtest.Script{Do: sigtest.Accept, After: 3 * time.Second}),
-		nil, sigOutDial)
+		nil, sigleg.Network.DialTimeout)
 	s.ring(t, r.sigRun, sigRing)
 	key := s.x.RawJoin(t)
 	r.WaitDial(t)
@@ -736,7 +732,7 @@ func (s *sigE2E) testOutAcceptPhone(t *testing.T) {
 // elsewhere (1).
 func (s *sigE2E) testOutDeclineDesktop(t *testing.T) {
 	r := s.dial(t, sigDevices(sigtest.Script{Do: sigtest.Decline, After: 2 * time.Second}, sigtest.Script{Do: sigtest.Ring}),
-		nil, sigOutDial)
+		nil, sigleg.Network.DialTimeout)
 	s.ring(t, r.sigRun, sigRing)
 	s.x.RawJoin(t)
 	r.WaitDial(t)
@@ -757,7 +753,7 @@ func (s *sigE2E) testOutDeclineDesktop(t *testing.T) {
 // 4: device 3 declines 1 s after its proceed: as 3, for device 3.
 func (s *sigE2E) testOutDeclinePhone(t *testing.T) {
 	r := s.dial(t, sigDevices(sigtest.Script{Do: sigtest.Ring}, sigtest.Script{Do: sigtest.Decline, After: time.Second}),
-		nil, sigOutDial)
+		nil, sigleg.Network.DialTimeout)
 	s.ring(t, r.sigRun, sigRing)
 	s.x.RawJoin(t)
 	r.WaitDial(t)
@@ -776,7 +772,7 @@ func (s *sigE2E) testOutDeclinePhone(t *testing.T) {
 // end busy elsewhere (1).
 func (s *sigE2E) testOutBusy(t *testing.T) {
 	r := s.dial(t, sigDevices(sigtest.Script{Do: sigtest.Busy, After: time.Second}, sigtest.Script{Do: sigtest.Ring}),
-		nil, sigOutDial)
+		nil, sigleg.Network.DialTimeout)
 	s.ring(t, r.sigRun, sigRing)
 	s.x.RawJoin(t)
 	r.WaitDial(t)
@@ -795,7 +791,7 @@ func (s *sigE2E) testOutBusy(t *testing.T) {
 // others end by the NEED_PERMISSION(1) we pass on.
 func (s *sigE2E) testOutNeedPermission(t *testing.T) {
 	r := s.dial(t, sigDevices(sigtest.Script{Do: sigtest.NeedPermission, After: time.Second}, sigtest.Script{Do: sigtest.Ring}),
-		nil, sigOutDial)
+		nil, sigleg.Network.DialTimeout)
 	s.ring(t, r.sigRun, sigRing)
 	s.x.RawJoin(t)
 	r.WaitDial(t)
@@ -833,7 +829,7 @@ func (s *sigE2E) testOutRingOut(t *testing.T) {
 // 8: bob leaves while devices 1 and 3 ring: cancelled, and every device stops ringing
 // within 2 s of the leave.
 func (s *sigE2E) testOutLeftWhileRinging(t *testing.T) {
-	r := s.dial(t, sigDevices(sigtest.Script{Do: sigtest.Ring}, sigtest.Script{Do: sigtest.Ring}), nil, sigOutDial)
+	r := s.dial(t, sigDevices(sigtest.Script{Do: sigtest.Ring}, sigtest.Script{Do: sigtest.Ring}), nil, sigleg.Network.DialTimeout)
 	s.ring(t, r.sigRun, sigRing)
 	key := s.x.RawJoin(t)
 	r.WaitDial(t)
@@ -858,7 +854,7 @@ func (s *sigE2E) testOutLeftWhileRinging(t *testing.T) {
 // 9: Ctrl+C while Signal rings: Interrupted; the core's teardown hangs up (EndLocal
 // "interrupted", not a Drop: SD61), so every device stops ringing.
 func (s *sigE2E) testOutInterrupted(t *testing.T) {
-	r := s.dial(t, sigDevices(sigtest.Script{Do: sigtest.Ring}, sigtest.Script{Do: sigtest.Ring}), nil, sigOutDial)
+	r := s.dial(t, sigDevices(sigtest.Script{Do: sigtest.Ring}, sigtest.Script{Do: sigtest.Ring}), nil, sigleg.Network.DialTimeout)
 	s.ring(t, r.sigRun, sigRing)
 	s.x.RawJoin(t)
 	r.WaitDial(t)
@@ -879,7 +875,7 @@ func (s *sigE2E) testOutInterrupted(t *testing.T) {
 // offer.
 func (s *sigE2E) testOutOfferRefused(t *testing.T) {
 	r := s.dial(t, sigDevices(sigtest.Script{Do: sigtest.Accept}, sigtest.Script{Do: sigtest.Ring}),
-		errors.New("428 challenge"), sigOutDial)
+		errors.New("428 challenge"), sigleg.Network.DialTimeout)
 	s.ring(t, r.sigRun, sigRing)
 	s.x.RawJoin(t)
 	r.WaitDial(t)
@@ -899,7 +895,7 @@ func (s *sigE2E) testOutOfferRefused(t *testing.T) {
 // Answered, and we send nothing (EndRemote).
 func (s *sigE2E) testOutCalleeHangsUp(t *testing.T) {
 	r := s.dial(t, sigDevices(sigtest.Script{Do: sigtest.Accept, After: time.Second}, sigtest.Script{Do: sigtest.Ring}),
-		nil, sigOutDial)
+		nil, sigleg.Network.DialTimeout)
 	s.ring(t, r.sigRun, sigRing)
 	s.x.RawJoin(t)
 	r.WaitDial(t)
@@ -920,7 +916,7 @@ func (s *sigE2E) testOutCalleeHangsUp(t *testing.T) {
 
 // 12: bob declines the ring before anyone joined: nothing is dialled.
 func (s *sigE2E) testOutRingDeclined(t *testing.T) {
-	r := s.dial(t, sigDevices(sigtest.Script{Do: sigtest.Accept}, sigtest.Script{Do: sigtest.Ring}), nil, sigOutDial)
+	r := s.dial(t, sigDevices(sigtest.Script{Do: sigtest.Accept}, sigtest.Script{Do: sigtest.Ring}), nil, sigleg.Network.DialTimeout)
 	ring := s.ring(t, r.sigRun, sigRing)
 	s.x.Decline(t, ring)
 	out := s.wait(t, r.sigRun, 15*time.Second)

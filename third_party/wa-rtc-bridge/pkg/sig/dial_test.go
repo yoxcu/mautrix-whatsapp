@@ -151,7 +151,7 @@ func newDialHarness(t *testing.T, tm timers) *dialHarness {
 func (d *dialHarness) dial(id CallID) (*Call, *dialConn) {
 	d.t.Helper()
 	d.ep.newID = func() (CallID, error) { return id, nil } // read by Dial, on this goroutine
-	c, err := d.ep.Dial(context.Background(), Peer{ACI: aliceACI}, false)
+	c, err := d.ep.Dial(context.Background(), Peer{ACI: aliceACI}, false, nil)
 	if err != nil {
 		d.t.Fatal(err)
 	}
@@ -295,7 +295,7 @@ func TestDialVideo(t *testing.T) {
 	d := newDialHarness(t, testTimers)
 	d.ep.cfg.Video = true
 	for _, video := range []bool{true, false} {
-		c, err := d.ep.Dial(context.Background(), Peer{ACI: aliceACI}, video)
+		c, err := d.ep.Dial(context.Background(), Peer{ACI: aliceACI}, video, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -315,7 +315,7 @@ func cand(f *dialConn, line string) {
 // child's targeted at its device.
 func TestDialOfferAndCandidates(t *testing.T) {
 	d := newDialHarness(t, testTimers)
-	if _, err := d.ep.Dial(context.Background(), Peer{ACI: aliceACI}, true); !errors.Is(err, ErrNoVideo) {
+	if _, err := d.ep.Dial(context.Background(), Peer{ACI: aliceACI}, true, nil); !errors.Is(err, ErrNoVideo) {
 		t.Fatalf("a video dial without Config.Video: %v", err)
 	}
 	c, p := d.dial(0x100)
@@ -833,7 +833,7 @@ func TestDialOfferSendFails(t *testing.T) {
 	}
 	res := make(chan result, 1)
 	go func() {
-		c, err := d.ep.Dial(context.Background(), Peer{ACI: aliceACI}, false)
+		c, err := d.ep.Dial(context.Background(), Peer{ACI: aliceACI}, false, nil)
 		res <- result{c, err}
 	}()
 	p := d.conn()
@@ -866,7 +866,7 @@ func TestDialInterrupted(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	res := make(chan error, 1)
 	go func() {
-		_, err := d.ep.Dial(ctx, Peer{ACI: aliceACI}, false)
+		_, err := d.ep.Dial(ctx, Peer{ACI: aliceACI}, false, nil)
 		res <- err
 	}()
 	p := d.conn()
@@ -888,12 +888,12 @@ func TestDialRegistration(t *testing.T) {
 	d.ep.Receive(fromAlice(1), offerMsg(0x100))
 	in := d.incoming()
 	d.ep.newID = func() (CallID, error) { return 0x100, nil }
-	if _, err := d.ep.Dial(context.Background(), Peer{ACI: aliceACI}, false); err == nil || !strings.Contains(err.Error(), "in use") {
+	if _, err := d.ep.Dial(context.Background(), Peer{ACI: aliceACI}, false, nil); err == nil || !strings.Contains(err.Error(), "in use") {
 		t.Fatalf("id in use: %v", err)
 	}
 	notEnded(t, in)
 	d.ep.Close()
-	if _, err := d.ep.Dial(context.Background(), Peer{ACI: aliceACI}, false); !errors.Is(err, errEndpointClosed) {
+	if _, err := d.ep.Dial(context.Background(), Peer{ACI: aliceACI}, false, nil); !errors.Is(err, errEndpointClosed) {
 		t.Fatalf("closed: %v", err)
 	}
 	if n := len(d.net.all()); n != 0 {

@@ -49,7 +49,6 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
-	"go.mau.fi/whatsmeow/types"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/appservice"
 	"maunium.net/go/mautrix/event"
@@ -58,9 +57,9 @@ import (
 	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/internal/e2evideo"
 	"wa-rtc-bridge/pkg/lk"
+	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/matrix/rtc"
 	"wa-rtc-bridge/pkg/media"
-	"wa-rtc-bridge/pkg/wa"
 )
 
 const (
@@ -175,7 +174,7 @@ func newE2EEnv(t *testing.T, get func(string) string) *e2eEnv {
 func newE2EClients(t *testing.T, get func(string) string) *e2eEnv {
 	e := &e2eEnv{hs: get("WA_RTC_E2E_HS"), workdir: get("WA_RTC_E2E_WORKDIR"), lktest: get("WA_RTC_E2E_LKTEST"),
 		password: get("WA_RTC_E2E_HUMAN_PASSWORD"), logs: &syncBuffer{}, kv: &fakeKV{m: map[string]string{}},
-		res: &fakeResolver{rooms: map[id.RoomID]Room{}}, rooms: map[string]Room{}, rings: map[id.EventID]bool{},
+		res: &fakeResolver{login: loginA, rooms: map[id.RoomID]Room{}}, rooms: map[string]Room{}, rings: map[id.EventID]bool{},
 		clip: e2evideo.MainClip(t)}
 	console := zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: "15:04:05.000"}
 	e.log = zerolog.New(zerolog.MultiLevelWriter(console, e.logs)).With().Timestamp().Logger()
@@ -262,7 +261,7 @@ func (e *e2eEnv) setupRooms(t *testing.T, names ...string) {
 		levels := map[event.Type]int{event.StateTombstone: 100, event.StateServerACL: 100, event.StateEncryption: 100,
 			event.StateRoomName: 0, event.StateRoomAvatar: 0, event.StateTopic: 0, event.StateBeeperDisappearingTimer: 0}
 		if name != "C" {
-			New(Config{Enabled: true}, Deps{}, zerolog.Nop()).PowerLevels(levels)
+			New(waNet, Config{Enabled: true}, Deps{}, zerolog.Nop()).PowerLevels(levels)
 		}
 		events := map[string]int{}
 		for typ, l := range levels {
@@ -285,7 +284,7 @@ func (e *e2eEnv) setupRooms(t *testing.T, names ...string) {
 			t.Fatalf("bob join: %v", err)
 		}
 		room := Room{ID: resp.RoomID, Ghost: ghost, Owner: e.human.UserID,
-			Peer: types.NewJID(fmt.Sprintf("10000000%d", i+1), types.HiddenUserServer)}
+			Peer: fmt.Sprintf("10000000%d@lid", i+1)}
 		e.rooms[name] = room
 		e.res.mu.Lock()
 		e.res.rooms[room.ID] = room
@@ -310,7 +309,7 @@ func (e *e2eEnv) newHub(t *testing.T, newClient func(id.UserID) *mautrix.Client,
 	if kv == nil {
 		kv = e.kv
 	}
-	h := New(Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse,
+	h := New(waNet, Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse, HoldPauseMedia: true,
 		GroupCalls: e.groupCalls},
 		Deps{NewClient: newClient, Bot: e.botID, Resolver: e.res, KV: kv, HTTP: hc, CommandPrefix: "!wa"},
 		e.log.With().Str("component", "calls").Logger())
@@ -325,7 +324,7 @@ func (e *e2eEnv) newHub(t *testing.T, newClient func(id.UserID) *mautrix.Client,
 // client) and waits for its sweep.
 func (x *e2eHub) reattach(t *testing.T) {
 	t.Helper()
-	l := x.h.attach(fmt.Sprintf("gen-%p-%d", x.h, time.Now().UnixNano()), loginA, x.sess)
+	l := x.h.Attach(fmt.Sprintf("gen-%p-%d", x.h, time.Now().UnixNano()), loginA, owner, x.sess)
 	waitFor(t, "the sweep", func() bool {
 		x.h.mu.Lock()
 		defer x.h.mu.Unlock()
@@ -347,17 +346,17 @@ func (x *e2eHub) idle(t *testing.T, room id.RoomID, timeout time.Duration) {
 
 // offer offers an incoming call (a video call if video) on x's login and returns its
 // leg.
-func (x *e2eHub) offer(t *testing.T, callID string, peer types.JID, video bool) *e2eLeg {
+func (x *e2eHub) offer(t *testing.T, callID string, peer string, video bool) *e2eLeg {
 	leg := newE2ELeg(x.sess.clip)
 	x.offerLeg(t, callID, peer, video, leg)
 	return leg
 }
 
-// offerLeg is offer with the call's leg; chat is the caller or a group.
-func (x *e2eHub) offerLeg(t *testing.T, callID string, chat types.JID, video bool, leg *e2eLeg) {
+// offerLeg is offer with the call's leg; peer is the caller or a group.
+func (x *e2eHub) offerLeg(t *testing.T, callID string, peer string, video bool, leg *e2eLeg) {
 	t.Cleanup(leg.close)
-	x.h.offer(x.l, offer{callID: callID, chat: chat, video: video, at: time.Now(),
-		newLeg: func(zerolog.Logger) inboundLeg { return leg }})
+	x.h.Offer(context.Background(), x.l, Offer{CallID: callID, Peer: peer, Video: video, At: time.Now(),
+		NewLeg: func(zerolog.Logger) bridge.InboundLeg { return leg }})
 }
 
 func (e *e2eEnv) testInboundAudio(t *testing.T, x *e2eHub) {
@@ -1110,22 +1109,24 @@ type e2eSession struct {
 	clip        [][]byte // the legs' camera
 
 	mu      sync.Mutex
-	dialed  []e2eDial                 // per dial
-	groups  map[types.JID][]types.JID // the groups' members, as GroupCallTargets reads them
-	dialErr error                     // the next DialGroup's error, then nil
-	voice   func(i int) []float32     // what the i-th target says; nil: a sine of e2eGroupHz
+	dialed  []e2eDial             // per dial
+	groups  map[string][]string   // the groups' members, as GroupCallTargets reads them
+	dialErr error                 // the next DialGroup's error, then nil
+	voice   func(i int) []float32 // what the i-th target says; nil: a sine of e2eGroupHz
+	film    func(i int) [][]byte  // the i-th target's camera, off until it is started; nil: nobody has one
 }
 
-// e2eDial is one dial: Dial's peer and video, or DialGroup's group and targets.
+// e2eDial is one dial: Dial's peer, or DialGroup's group and targets.
 type e2eDial struct {
-	peer    types.JID
+	peer    string
 	video   bool
-	targets []types.JID // nil for Dial
+	targets []string // nil for Dial
 }
 
 func (s *e2eSession) Connected() bool { return true }
 
-func (s *e2eSession) Dial(_ context.Context, peer types.JID, video bool, _ zerolog.Logger) (bridge.OutboundLeg, error) {
+func (s *e2eSession) Dial(_ context.Context, peer string, video bool, _ func(string), _ zerolog.Logger) (
+	bridge.OutboundLeg, error) {
 	return s.dial(e2eDial{peer: peer, video: video}, newE2ELeg(s.clip)), nil
 }
 
@@ -1157,7 +1158,7 @@ func (s *e2eSession) lastDial() e2eDial {
 }
 
 // GroupCallTargets are group's members as set in s.groups; an unknown group has none.
-func (s *e2eSession) GroupCallTargets(_ context.Context, group types.JID) ([]types.JID, error) {
+func (s *e2eSession) GroupCallTargets(_ context.Context, group string) ([]string, error) {
 	s.rosterReads.Add(1)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1165,11 +1166,11 @@ func (s *e2eSession) GroupCallTargets(_ context.Context, group types.JID) ([]typ
 }
 
 // DialGroup hands out a leg to targets, or fails once with dialErr.
-func (s *e2eSession) DialGroup(_ context.Context, group types.JID, targets []types.JID,
+func (s *e2eSession) DialGroup(_ context.Context, group string, targets []string, video bool,
 	_ zerolog.Logger) (bridge.OutboundLeg, error) {
-	d := e2eDial{peer: group, targets: slices.Clone(targets)}
+	d := e2eDial{peer: group, video: video, targets: slices.Clone(targets)}
 	s.mu.Lock()
-	err, voice := s.dialErr, s.voice
+	err, voice, film := s.dialErr, s.voice, s.film
 	s.dialErr = nil
 	if err != nil {
 		s.dialed = append(s.dialed, d)
@@ -1182,26 +1183,33 @@ func (s *e2eSession) DialGroup(_ context.Context, group types.JID, targets []typ
 	if voice == nil {
 		voice = func(i int) []float32 { return e2eSine(e2eGroupHz[i]) }
 	}
-	return s.dial(d, newE2EGroupLeg(s.clip, targets, voice)), nil
+	return s.dial(d, newE2EGroupLeg(s.clip, targets, voice, film)), nil
 }
 
 // newE2EGroupLeg is the leg of a group call with members, none of them in it yet; the i-th
-// says voice(i).
-func newE2EGroupLeg(clip [][]byte, members []types.JID, voice func(i int) []float32) *e2eLeg {
+// says voice(i) and has the camera film(i), off until it is started (film nil: nobody has one).
+func newE2EGroupLeg(clip [][]byte, members []string, voice func(i int) []float32, film func(i int) [][]byte) *e2eLeg {
 	people := newE2EPeople()
 	for i, m := range members {
-		people.all = append(people.all, people.person(m.String(), voice(i)))
+		people.all = append(people.all, people.person(m, voice(i)))
+		if film != nil {
+			people.all[i].Source = e2evideo.NewSource(film(i))
+		}
 	}
 	leg := newE2ELegSaying(clip, people.out)
 	leg.people = people
 	return leg
 }
 
-func (s *e2eSession) Label(context.Context, types.JID) string { return e2eContact }
+func (s *e2eSession) IsGroupCall(targets []string) bool { return len(targets) != 1 }
 
-// LogJID is wa.Session.LogJID's rule (wa.MaskJID) for a store that knows no LID.
-func (s *e2eSession) LogJID(_ context.Context, peer types.JID) string {
-	return wa.MaskJID(peer, types.EmptyJID)
+func (s *e2eSession) MaxGroupTargets() int { return 31 }
+
+func (s *e2eSession) Label(context.Context, string) string { return e2eContact }
+
+// LogPeer is fakeSession's.
+func (s *e2eSession) LogPeer(_ context.Context, peer string) string {
+	return logid.Mask(peer)
 }
 
 func (s *e2eSession) dialled(t *testing.T, timeout time.Duration) *e2eLeg {
@@ -1219,9 +1227,12 @@ func (s *e2eSession) dialled(t *testing.T, timeout time.Duration) *e2eLeg {
 // e2eLeg is the fake WhatsApp leg of pkg/bridge's e2e: once answered (inbound) or
 // accepted (outbound) its far side says 440 Hz, and it pulls what it sends in 60 ms
 // frames as meowcaller does, recording it from the answer on. It is a VideoSource, as
-// wa.Leg: its camera writes only once the video scenario starts it.
+// wa.Leg: its camera writes only once the video scenario starts it; and a VideoTarget: shown
+// is what the bridge sends it of your camera.
 type e2eLeg struct {
 	*e2evideo.Source
+	shown    e2evideo.Capture
+	pause    videoPause
 	say      media.Source
 	people   *e2ePeople // a group call's; else nil
 	tx       media.Switch
@@ -1310,6 +1321,11 @@ func (l *e2eLeg) close() {
 	}
 	l.mu.Unlock()
 	l.Source.Close()
+	if l.people != nil {
+		for _, who := range l.people.all {
+			who.Source.Close()
+		}
+	}
 }
 
 func (l *e2eLeg) Play(src media.Source) {
@@ -1319,6 +1335,52 @@ func (l *e2eLeg) Play(src media.Source) {
 	l.tx.Set(src)
 }
 func (l *e2eLeg) AudioOut() media.Source { return l }
+func (l *e2eLeg) VideoIn(requestKeyframe func()) media.VideoSink {
+	l.pause.sink = l.shown.VideoIn(requestKeyframe)
+	return &l.pause
+}
+
+// PauseMedia is meowcaller's for our video (its SetMediaPaused); the voice we play is
+// recorded all the time, as wa.Leg pulls it.
+func (l *e2eLeg) PauseMedia(paused bool) {
+	if l.pause.set(paused) {
+		l.shown.Ask()
+	}
+}
+
+// videoPause loses the frames of a pause, and those after it up to an IDR.
+type videoPause struct {
+	sink media.VideoSink
+
+	mu           sync.Mutex
+	paused, lost bool // lost: frames were, and no IDR came since
+}
+
+// set reports whether an IDR is to be asked for now.
+func (p *videoPause) set(paused bool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.paused = paused
+	return !paused && p.lost
+}
+
+func (p *videoPause) is() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.paused
+}
+
+func (p *videoPause) WriteVideo(f media.VideoFrame) {
+	p.mu.Lock()
+	p.lost = p.paused || p.lost && !f.Key()
+	lost := p.lost
+	p.mu.Unlock()
+	if !lost {
+		p.sink.WriteVideo(f)
+	}
+}
+
+func (p *videoPause) SetVideoActive(on bool) { p.sink.SetVideoActive(on) }
 
 // ReadPCM is AudioOut: the far side's tone once answered.
 func (l *e2eLeg) ReadPCM(dst []float32) bool {
@@ -1379,7 +1441,10 @@ func (l *e2eLeg) Stats() (rx, tx media.RingStats) {
 	return rx, tx
 }
 
-var _ bridge.VideoSource = (*e2eLeg)(nil)
+var (
+	_ bridge.VideoSource = (*e2eLeg)(nil)
+	_ bridge.VideoTarget = (*e2eLeg)(nil)
+)
 
 // e2eRing is a ring notification as bob's /notifications lists it.
 type e2eRing struct {

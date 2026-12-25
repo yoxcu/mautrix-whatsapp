@@ -223,7 +223,7 @@ func TestSignalOutboundOfferRefused(t *testing.T) {
 // ringing (our NORMAL), whether it proceeded (1) or not (3).
 func TestSignalOutboundRingOut(t *testing.T) {
 	s := startOutSig(t, map[sig.DeviceID]sigtest.Script{1: {Do: sigtest.Ring}, 3: {Do: sigtest.Ignore}}, nil,
-		func(o *bridge.CallOptions) { o.DialTimeout = time.Second })
+		func(o *bridge.CallOptions) { o.Network.DialTimeout = time.Second })
 	if err := s.dialled(t); err != nil {
 		t.Fatal(err)
 	}

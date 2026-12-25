@@ -12,6 +12,7 @@ import (
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/id"
 
+	"wa-rtc-bridge/pkg/guard"
 	"wa-rtc-bridge/pkg/logid"
 )
 
@@ -145,6 +146,7 @@ func (m *Membership) takeBack(ctx context.Context) {
 // for the next tick: the management rate limit is a burst of 5 at 1/s and counts failed
 // calls too.
 func (m *Membership) keepAlive(life context.Context) {
+	defer guard.Recover(m.log, nil)
 	ctx, cancel := context.WithTimeout(life, keepAliveTimeout)
 	defer cancel()
 	var round MembershipStats // counted once the round is over

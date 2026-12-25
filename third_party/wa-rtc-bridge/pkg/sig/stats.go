@@ -98,6 +98,13 @@ type Stats struct {
 	Stream     media.StreamStats // the peer's Opus: lost, FEC, PLC, DTX
 	Reorder    media.ReorderStats
 	In         map[Stream]int // inbound RTP by SSRC and PT (audio, RTP data, video, anything)
+	Frames     map[int]int    // inbound audio packets after the accept, by length in ms
+	ArrivalGap time.Duration  // longest time between two of them
+	DelayMin   time.Duration  // of their arrival against their RTP time, from the first packet's;
+	DelayMax   time.Duration  // the difference is the jitter a buffer has to cover
+	Jitter     time.Duration  // RFC 3550's, now
+	PeerLoss   float64        // of our audio, the worst fraction the peer reported
+	PeerJitter time.Duration  // of our audio, the worst the peer reported
 	EarlyAudio int            // inbound audio before our accept, dropped
 	LBRR       int            // inbound Opus packets with in-band FEC
 	Padded     int            // inbound code-3 Opus packets with padding (DRED's carrier)
@@ -133,6 +140,8 @@ func (s *Stats) Add(b Stats) {
 	s.Rx.Dropped += b.Rx.Dropped
 	s.Rx.Peak = max(s.Rx.Peak, b.Rx.Peak)
 	s.Rx.Fill = b.Rx.Fill
+	s.Rx.Late += b.Rx.Late
+	s.Rx.Extra = max(s.Rx.Extra, b.Rx.Extra)
 	s.Stream.Add(b.Stream)
 	s.Reorder.Add(b.Reorder)
 	s.In = addCounts(s.In, b.In)
@@ -141,6 +150,17 @@ func (s *Stats) Add(b Stats) {
 		s.OpusMin = b.OpusMin
 	}
 	s.OpusMax = max(s.OpusMax, b.OpusMax)
+	switch {
+	case len(b.Frames) == 0:
+	case len(s.Frames) == 0:
+		s.DelayMin, s.DelayMax = b.DelayMin, b.DelayMax
+	default:
+		s.DelayMin, s.DelayMax = min(s.DelayMin, b.DelayMin), max(s.DelayMax, b.DelayMax)
+	}
+	s.Frames = addCounts(s.Frames, b.Frames)
+	s.ArrivalGap = max(s.ArrivalGap, b.ArrivalGap)
+	s.Jitter = b.Jitter
+	s.PeerLoss, s.PeerJitter = max(s.PeerLoss, b.PeerLoss), max(s.PeerJitter, b.PeerJitter)
 	s.EarlyAudio += b.EarlyAudio
 	s.LBRR += b.LBRR
 	s.Padded += b.Padded

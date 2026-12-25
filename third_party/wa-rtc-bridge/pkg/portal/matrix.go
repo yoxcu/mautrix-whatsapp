@@ -15,6 +15,7 @@ import (
 	"maunium.net/go/mautrix/id"
 
 	"wa-rtc-bridge/pkg/bridge"
+	"wa-rtc-bridge/pkg/guard"
 	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/matrix/rtc"
 )
@@ -37,7 +38,7 @@ func (h *Hub) callClient(ctx context.Context, user id.UserID, device id.DeviceID
 	}
 	dctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
-	if err := cli.CreateDeviceMSC4190(dctx, device, deviceName); err != nil {
+	if err := cli.CreateDeviceMSC4190(dctx, device, h.net.deviceName()); err != nil {
 		return nil, fmt.Errorf("create the call device %s: %w", device, err)
 	}
 	h.mu.Lock()
@@ -83,15 +84,16 @@ func (h *Hub) joinCall(ctx context.Context, l *login, room id.RoomID, user id.Us
 	}
 }
 
-// ensurePowerLevels gives the portal levels (Room.levels), as the bot, if it has stricter
-// ones: in a DM portal callLevels, the same entries PowerLevels adds to new portals (a
-// portal from before the fork, never resynced); in a group portal groupLevels, which
-// stay there for good (m8-plan D57). It keeps every other key of the event.
-func (h *Hub) ensurePowerLevels(ctx context.Context, room id.RoomID, levels map[event.Type]int,
-	log zerolog.Logger) error {
+// ensurePowerLevels gives the portal room its levels (Room.levels), as the bot, if it has
+// stricter ones: in a DM portal callLevels, the same entries PowerLevels adds to new
+// portals (a portal from before the fork, never resynced), and only if you or the ghost
+// are below what the portal asks (SD75: a bridge that gives both enough leaves the event
+// alone); in a group portal groupLevels, which stay there for good (m8-plan D57). It
+// keeps every other key of the event.
+func (h *Hub) ensurePowerLevels(ctx context.Context, room Room, log zerolog.Logger) error {
 	cli := h.d.NewClient(h.d.Bot)
 	var content map[string]any
-	if err := cli.StateEvent(ctx, room, event.StatePowerLevels, "", &content); err != nil {
+	if err := cli.StateEvent(ctx, room.ID, event.StatePowerLevels, "", &content); err != nil {
 		return fmt.Errorf("read the power levels: %w", err)
 	}
 	raw, err := json.Marshal(content)
@@ -107,8 +109,12 @@ func (h *Hub) ensurePowerLevels(ctx context.Context, room id.RoomID, levels map[
 		events = map[string]any{}
 	}
 	var fixed []string
-	for t, level := range levels {
-		if pl.GetEventLevel(t) > level {
+	for t, level := range room.levels() {
+		enough := level
+		if !room.Group {
+			enough = max(level, min(pl.GetUserLevel(room.Owner), pl.GetUserLevel(room.Ghost)))
+		}
+		if pl.GetEventLevel(t) > enough {
 			events[t.Type] = level
 			fixed = append(fixed, t.Type)
 		}
@@ -117,7 +123,7 @@ func (h *Hub) ensurePowerLevels(ctx context.Context, room id.RoomID, levels map[
 		return nil
 	}
 	content["events"] = events
-	if _, err := cli.SendStateEvent(ctx, room, event.StatePowerLevels, "", content); err != nil {
+	if _, err := cli.SendStateEvent(ctx, room.ID, event.StatePowerLevels, "", content); err != nil {
 		return fmt.Errorf("send the power levels: %w", err)
 	}
 	slices.Sort(fixed)
@@ -127,6 +133,7 @@ func (h *Hub) ensurePowerLevels(ctx context.Context, room id.RoomID, levels map[
 
 // botNotice posts n in room as the bot, best effort.
 func (h *Hub) botNotice(ctx context.Context, room id.RoomID, n notice, log zerolog.Logger) {
+	defer guard.Recover(log, nil)
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	if err := bridge.SendNotice(ctx, h.d.NewClient(h.d.Bot), room, n.text); err != nil {
@@ -168,7 +175,7 @@ func (h *Hub) unmark(l *login, markerID string) {
 
 // markers reads login's markers.
 func (h *Hub) markers(ctx context.Context, login LoginKey) ([]marker, error) {
-	raw, err := h.d.KV.Get(ctx, kvPrefix+string(login))
+	raw, err := h.d.KV.Get(ctx, h.net.markersKey(login))
 	if err != nil || raw == "" {
 		return nil, err
 	}
@@ -191,7 +198,7 @@ func (h *Hub) updateMarkers(login LoginKey, f func([]marker) []marker) error {
 		return err
 	}
 	ms = f(ms)
-	key := kvPrefix + string(login)
+	key := h.net.markersKey(login)
 	if len(ms) == 0 {
 		return h.d.KV.Delete(ctx, key)
 	}

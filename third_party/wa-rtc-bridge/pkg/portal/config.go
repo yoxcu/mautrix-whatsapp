@@ -8,7 +8,8 @@ import (
 	"maunium.net/go/mautrix/id"
 )
 
-// Config is the network.calls section of mautrix-whatsapp's config (m5-plan §2, m8-plan D65).
+// Config is the network.calls section of the bridge's config (m5-plan §2, m8-plan D65). A
+// network's example config shows the keys that do something there.
 type Config struct {
 	// Enabled bridges 1:1 voice and video calls; false is upstream behaviour (New returns nil).
 	Enabled bool `yaml:"enabled"`
@@ -27,33 +28,30 @@ type Config struct {
 	GroupCalls GroupCalls `yaml:"group_calls"`
 }
 
-// GroupCalls is who has WhatsApp group calls in their group portals, and how far (m8-plan
+// GroupCalls is who has group calls in their group portals, and how far (m8-plan
 // D65): `call` there, the ring of a call that someone else starts (D76), the call button's
 // hint and the call power levels.
 type GroupCalls struct {
 	// Users are the Matrix users whose logins may; empty = none, and group portals behave
 	// as without calls.
 	Users []id.UserID `yaml:"users"`
-	// Multi allows groups with 2 to 31 other members too (a WhatsApp group call), and the
+	// Multi allows groups with 2 to 31 other members too (a group call), and the
 	// calls others start in a group; false = only groups with one other member, called 1:1
 	// (D51), whose calls ring in the contact's chat.
 	Multi bool `yaml:"multi"`
+	// Video allows video to the groups Users and Multi allow: `call video`, a video call
+	// with your camera (m8b-plan 4.1), and the members' cameras on their tiles in every group
+	// call (4.2); false = group calls are voice calls.
+	Video bool `yaml:"video"`
 }
 
-// DefaultRingRecipientPulse is ExampleConfig's ring_recipient_pulse (a test keeps the two
+// DefaultRingRecipientPulse is ExampleRingRecipient's ring_recipient_pulse (a test keeps the two
 // equal): probe 3 held 3 s, 1.5 s is the start of the tuning (m5-plan §8 O1).
 const DefaultRingRecipientPulse = 1500 * time.Millisecond
 
-// ExampleConfig is the calls block of the network section, which the fork appends to
-// mautrix-whatsapp's example config: the upgrader keeps only the keys present there.
-// A Go constant, not a .yaml file: mautrix-whatsapp's .gitignore ignores *.yaml.
-const ExampleConfig = `
-# Bridge 1:1 WhatsApp voice and video calls to Element Call (MatrixRTC) in DM portals. Needs unencrypted portals,
-# Synapse with MSC4140 (max_event_delay_duration) and MSC4143 rtc/transports, and a LiveKit + lk-jwt focus.
-# false = upstream behaviour: no call handling on the WhatsApp connection, no power-level changes.
-calls:
-    enabled: false
-    # Element Call (all versions up to main 6793a4b) may treat the bridge bot as the person being called and hang up
+// ExampleRingRecipient are the ring-recipient keys of a bridge's example calls block, which
+// is its network's (waportal.ExampleConfig): the two keys every network has.
+const ExampleRingRecipient = `    # Element Call (all versions up to main 6793a4b) may treat the bridge bot as the person being called and hang up
     # an outgoing call after 90 s. With this on, the bot joins the call briefly when the contact answers, and
     # declines for you when the contact does not. Turn it off once your Element X / Element Web embed an Element Call
     # that respects io.element.functional_members.
@@ -61,26 +59,11 @@ calls:
     # How long the bot stays in the call, as a duration (1.5s, 2s). Measured from Synapse's answer to its join, so its
     # join and leave never reach Element X in the same sync (EC would then never see the bot and hang up at 90 s again).
     ring_recipient_pulse: 1.5s
-    # When your connection is lost during a call, the call is held until you are back, at most until 30 s after Matrix
-    # noticed (about 45 s after the loss). true = from 2 s after the loss the contact gets no audio and video, their
-    # phone shows "Reconnecting" and hangs up by itself about 33 s after the loss; false = they hear silence.
-    hold_pause_media: true
-    # WhatsApp group calls from group portals: "!wa call" in a group portal rings you, and your answer calls the
-    # group on WhatsApp as a voice call. With multi, a voice call that someone else starts in the group rings you
-    # there too; while it rings (up to 90 s), another incoming call rings on your phone only. Not in group portals
-    # shared with another Matrix user's login or with a relay.
-    group_calls:
-        # The Matrix users whose logins have group calls, e.g. ["@you:example.com"]. Empty = nobody: group
-        # portals stay as they are. A group portal's first call allows call memberships and call declines there
-        # for good (its power levels), which enables Element's call buttons in it.
-        users: []
-        # false = only groups with one other member, called 1:1. true = groups with up to 31 other members too:
-        # "!wa call" rings every member's phone, and calls that others start ring here.
-        multi: false
 `
 
 // UpgradeConfig copies the calls block from an existing config into the new one; the
-// fork's upgradeConfig calls it with the network section's helper.
+// fork's upgradeConfig calls it with the network section's helper. A key the example config
+// lacks is not copied.
 func UpgradeConfig(h up.Helper) {
 	h.Copy(up.Bool, "calls", "enabled")
 	h.Copy(up.Bool, "calls", "ring_recipient_workaround")
@@ -90,6 +73,7 @@ func UpgradeConfig(h up.Helper) {
 	h.Copy(up.Bool, "calls", "hold_pause_media")
 	h.Copy(up.List, "calls", "group_calls", "users")
 	h.Copy(up.Bool, "calls", "group_calls", "multi")
+	h.Copy(up.Bool, "calls", "group_calls", "video")
 	if h.GetBaseNode("calls") != nil { // the blank line above the block; yaml drops it otherwise
 		h.AddSpaceBeforeComment("calls")
 	}

@@ -4,47 +4,76 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
-	"github.com/purpshell/meowcaller"
 	"github.com/rs/zerolog"
-	"go.mau.fi/whatsmeow/types"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
 	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/matrix/rtc"
-	"wa-rtc-bridge/pkg/wa"
 )
 
-// CallCommandName and CallCommandHelp are the bot command `call`'s (bridgev2's
-// commands.FullHandler Name and HelpMeta Description, section "Calls", no arguments),
-// registered by the glue next to `calls`, so only when calls are enabled (m7-plan D42).
-// It is the voice call Element Web has no button for in a DM portal (the bot counts as
+// CallCommandName, Network.CallCommandArgs and Network.CallCommandHelp are the bot command
+// `call`'s (bridgev2's commands.FullHandler Name and HelpMeta Args, Description, section
+// "Calls"), registered by the glue next to `calls`, so only when calls are enabled (m7-plan
+// D42). It is the voice call Element Web has no button for in a DM portal (the bot counts as
 // a third member there), and in a group portal the only way to call the group (m8-plan
-// D49): the help says both.
+// D49), with the argument video as a video call (m8b-plan 4.1): the help says all three,
+// where the network has Groups.
 const (
 	CallCommandName = "call"
-	CallCommandHelp = "Call this chat on WhatsApp as a voice call: you get a voice ring here; answer it and " +
-		"WhatsApp rings the contact, or in a group chat its members (where group calls are switched on for you). " +
-		"For a video call to a contact, use the video call button."
+
+	callVideoArg = "video"
 )
 
-// The command's own replies; its other refusals are the bot's notices (outboundRefusal).
-var (
-	replyNotOwner = notice{"not_owner", "Only the WhatsApp account of this chat can call from it"}
-	replyInCall   = notice{"in_call", "A WhatsApp call is already ringing or running in this chat: answer or join it"}
-)
-
-// replyUsage and replyNotPortal name the command with prefix, as noticeCallsOff does.
-func replyUsage(prefix string) notice {
-	return notice{"usage", "Usage: `" + prefix + " " + CallCommandName + "`"}
+func (n Network) CallCommandArgs() string {
+	if !n.Groups {
+		return ""
+	}
+	return "[" + callVideoArg + "]"
 }
 
-func replyNotPortal(prefix string) notice {
+func (n Network) CallCommandHelp() string {
+	members, video := "", ""
+	if n.Groups {
+		members = ", or in a group chat its members (where group calls are switched on for you)"
+		video = "`" + callVideoArg + "` calls a group with your camera (where group video is switched on). "
+	}
+	return "Call this chat on " + n.Name + " as a voice call: you get a voice ring here; answer it and " +
+		n.Name + " rings the contact" + members + ". " + video + "For a video call to a contact, use the video call button."
+}
+
+// The command's own replies; its other refusals are the bot's notices (outboundRefusal).
+
+func (n Network) replyNotOwner() notice {
+	return notice{"not_owner", "Only the " + n.Name + " account of this chat can call from it"}
+}
+
+func (n Network) replyInCall() notice {
+	return notice{"in_call", "A " + n.Name + " call is already ringing or running in this chat: answer or join it"}
+}
+
+// replyUsage and replyNotPortal name the command with prefix, as noticeCallsOff does.
+func (n Network) replyUsage(prefix string) notice {
+	return notice{"usage", "Usage: `" + strings.TrimSpace(prefix+" "+CallCommandName+" "+n.CallCommandArgs()) + "`"}
+}
+
+// replyVideoNoGroup refuses `call video` in a DM portal, whose room has Element's button.
+func (n Network) replyVideoNoGroup(prefix string) notice {
+	return notice{"video_no_group", "`" + prefix + " " + CallCommandName + " " + callVideoArg +
+		"` works only in a " + n.Name + " group's room. For a video call to this contact, use the video call button."}
+}
+
+func (n Network) replyNotPortal(prefix string) notice {
+	chat := "a contact's"
+	if n.Groups {
+		chat = "a contact's or a group's"
+	}
 	return notice{"not_portal", "`" + prefix + " " + CallCommandName +
-		"` works only in a WhatsApp chat's room (a contact's or a group's)"}
+		"` works only in a " + n.Name + " chat's room (" + chat + ")"}
 }
 
 // The command's refusals in a group portal before the ring (m8-plan D47, D51, D65).
@@ -52,47 +81,73 @@ var (
 	replyShared = notice{"shared",
 		"Group calls are not bridged in a group that other Matrix users share through this bridge."}
 	replyGroupsOff = notice{"group_calls_off", "Group calls are not switched on for your account on this bridge."}
-	replyNoMembers = notice{"no_members", "This WhatsApp group has no other members to call."}
 	replyMultiOff  = notice{"multi_off",
 		"Calls to groups with more than one other member are not switched on yet on this bridge."}
-	replyRoster = notice{"roster_unreadable", "Could not read this group's members from WhatsApp; try again."}
 	// replyCallState: D50's check could not read the room's call memberships.
 	replyCallState = notice{"call_state_unreadable",
 		"Could not read this room's Element call: try again in a few seconds"}
 )
 
-// replyGroupRing is the reply to an admitted `!wa call` in a group portal (D50): the bot's
-// ring alone does not say that your answer rings every member.
-const replyGroupRing = "Answer the ring here to call this group on WhatsApp. Every member's phone rings."
-
-func replyNoLogin(prefix string) notice {
-	return notice{"no_login", "`" + prefix + " " + CallCommandName + "` works only in a WhatsApp chat your account is in"}
+// replyGroupVideoOff refuses `call video` while calls.group_calls.video is off.
+func replyGroupVideoOff(prefix string) notice {
+	return notice{"group_video_off", "Group video calls are not switched on yet on this bridge, so nobody was called. " +
+		"For a voice call, send `" + prefix + " " + CallCommandName + "`."}
 }
 
-// replyTooLarge names meowcaller's bound and the group's size n (a count, no member).
-func replyTooLarge(n int) notice {
-	return notice{"too_large", fmt.Sprintf("A WhatsApp group call rings at most %d other members; this group has %d.",
-		meowcaller.MaxGroupCallTargets, n)}
+func (n Network) replyNoMembers() notice {
+	return notice{"no_members", "This " + n.Name + " group has no other members to call."}
 }
 
-// groupCallHow is how to call the WhatsApp group from its portal once you are in the room's
+func (n Network) replyRoster() notice {
+	return notice{"roster_unreadable", "Could not read this group's members from " + n.Name + "; try again."}
+}
+
+// replyGroupRing and replyGroupVideoRing are the replies to an admitted `!wa call` and
+// `!wa call video` in a group portal (D50): the bot's ring alone does not say that your
+// answer rings every member.
+func (n Network) replyGroupRing() string {
+	return "Answer the ring here to call this group on " + n.Name + ". Every member's phone rings."
+}
+
+func (n Network) replyGroupVideoRing() string {
+	return "Answer the ring here to call this group on " + n.Name + " as a video call. Every member's phone rings."
+}
+
+// replyGroupVoiceRing is the reply to `!wa call video` when the owner's setting allows no
+// video: the call goes out as a voice call.
+func (n Network) replyGroupVoiceRing(prefix string) string {
+	return n.replyGroupRing() + " It is a voice call and nobody sees your camera: video is off for you (`" + prefix + " " +
+		CommandName + " " + settingVoice.String() + "`)."
+}
+
+func (n Network) replyNoLogin(prefix string) notice {
+	return notice{"no_login", "`" + prefix + " " + CallCommandName + "` works only in a " + n.Name + " chat your account is in"}
+}
+
+// replyTooLarge names the network's limit and the group's size (a count, no member).
+func (n Network) replyTooLarge(size, limit int) notice {
+	return notice{"too_large", fmt.Sprintf("A %s group call rings at most %d other members; this group has %d.",
+		n.Name, limit, size)}
+}
+
+// groupCallHow is how to call the group from its portal once you are in the room's
 // Element call, which Element Call never leaves by itself there and which refuses the
 // command (D50): the one instruction of D49's hint, its late-answer notice and D50's
 // refusal (m8-plan §4.4 item 10). It names the command with prefix, as noticeCallsOff does.
-func groupCallHow(prefix string) string {
-	return "To call this WhatsApp group, leave the Element call, then send `" + prefix + " " + CallCommandName + "`."
+func (n Network) groupCallHow(prefix string) string {
+	return "To call this " + n.Name + " group, leave the Element call, then send `" + prefix + " " + CallCommandName + "`."
 }
 
 // replyInElementCall is D50's refusal.
-func replyInElementCall(prefix string) notice {
-	return notice{"in_element_call", "You are in this room's Element call. " + groupCallHow(prefix)}
+func (n Network) replyInElementCall(prefix string) notice {
+	return notice{"in_element_call", "You are in this room's Element call. " + n.groupCallHow(prefix)}
 }
 
 // CallCommand runs the bot command `call` that sender sent in room with its arguments,
 // and returns the reply for bridgev2's commands.Event.Reply, "" when the ring went out:
 // the ring is the answer, as the call button has no start notice. The contact's ghost
 // joins the portal's call and rings the room with a voice ring; the first human to join
-// (your answer) dials the contact as a WhatsApp voice call, with the ringback until the
+// (your answer) dials the contact as a voice call, with the ringback until the
 // accept: bridge.RunOutbound with its ring, the trigger's admission and mode
 // (OutgoingVideo of the "audio" intent). It takes the room ID, not bridgev2's portal: the
 // lookup is the trigger's Resolver.Outbound, which also refuses a room that is no portal
@@ -101,10 +156,14 @@ func replyInElementCall(prefix string) notice {
 // events under h.mu only.
 //
 // In a group portal (D50, D51) the bot rings you, and the reply says so; your answer
-// dials the members it read before the ring, as one WhatsApp voice call (one member: a
-// 1:1 call to them). Group calls are for the users D65 lists: anyone else gets
-// replyGroupsOff before any other group reply. The refusals that need no I/O come before
-// groupTargets, in a DM portal's order, so no roster is read for a call refused anyway.
+// dials the members it read before the ring, as one call (one member: a 1:1 call
+// to them), a voice call without your camera, or with the argument video a video call with
+// it (m8b-plan 4.1): only where the config allows it (GroupCalls.Video), and as a voice
+// call if the owner's setting is voice, which the reply says. Where GroupCalls.Video allows
+// it and that setting too, the members' tiles show their cameras in either call (4.2). Group calls are for the users
+// D65 lists: anyone else gets replyGroupsOff before any other group reply. The refusals that
+// need no I/O come before groupTargets, in a DM portal's order, so no roster is read for a
+// call refused anyway.
 func (h *Hub) CallCommand(ctx context.Context, room id.RoomID, sender id.UserID, args []string) string {
 	if h == nil {
 		return ""
@@ -115,8 +174,13 @@ func (h *Hub) CallCommand(ctx context.Context, room id.RoomID, sender id.UserID,
 		log.Info().Str("why", n.kind).Msg("call command refused")
 		return n.text
 	}
-	if len(args) > 0 {
-		return refuse(replyUsage(h.d.CommandPrefix))
+	intent := rtc.IntentAudio
+	switch {
+	case len(args) == 0:
+	case h.net.Groups && len(args) == 1 && strings.EqualFold(args[0], callVideoArg):
+		intent = rtc.IntentVideo
+	default:
+		return refuse(h.net.replyUsage(h.d.CommandPrefix))
 	}
 	rctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	portal, login, err := h.d.Resolver.Outbound(rctx, room, sender)
@@ -125,7 +189,7 @@ func (h *Hub) CallCommand(ctx context.Context, room id.RoomID, sender id.UserID,
 	// is shared or has no login of theirs. In a group portal the Resolver's Owner is the
 	// sender (D60), so the check is keyed by the sender.
 	group := errors.Is(err, ErrSharedPortal) || errors.Is(err, ErrNoLogin) ||
-		(err == nil && portal != nil && portal.group())
+		(err == nil && portal != nil && portal.Group)
 	if group && !h.cfg.groupCalls(sender) {
 		return refuse(replyGroupsOff)
 	}
@@ -133,23 +197,28 @@ func (h *Hub) CallCommand(ctx context.Context, room id.RoomID, sender id.UserID,
 	case errors.Is(err, ErrSharedPortal):
 		return refuse(replyShared)
 	case errors.Is(err, ErrNoLogin):
-		return refuse(replyNoLogin(h.d.CommandPrefix))
+		return refuse(h.net.replyNoLogin(h.d.CommandPrefix))
 	case err != nil:
 		log.Warn().Err(err).Msg("looking up the portal failed")
-		return refuse(replyNotPortal(h.d.CommandPrefix))
+		return refuse(h.net.replyNotPortal(h.d.CommandPrefix))
 	case portal == nil:
-		return refuse(replyNotPortal(h.d.CommandPrefix))
+		return refuse(h.net.replyNotPortal(h.d.CommandPrefix))
 	case sender != portal.Owner:
-		return refuse(replyNotOwner)
+		return refuse(h.net.replyNotOwner())
+	case intent == rtc.IntentVideo && !group:
+		return refuse(h.net.replyVideoNoGroup(h.d.CommandPrefix))
+	case intent == rtc.IntentVideo && !h.cfg.GroupCalls.Video:
+		return refuse(replyGroupVideoOff(h.d.CommandPrefix))
 	}
 	s, settingErr := h.setting(ctx, portal.Owner)
 	if settingErr != nil {
 		log.Warn().Err(settingErr).Msg("reading the call setting failed")
 	}
-	var targets []types.JID
+	mode, people := h.videoModes(*portal, s.limit(bridge.OutgoingVideo(intent)))
+	var targets []string
 	var readAt time.Time // when D50's state read began; zero in a DM portal
 	reply := ""          // a DM portal's: the ring is the answer
-	if portal.group() {
+	if portal.Group {
 		h.mu.Lock()
 		l := h.current[login]
 		refusal := h.commandRefusal(*portal, l, s, settingErr, time.Time{}, false)
@@ -160,7 +229,14 @@ func (h *Hub) CallCommand(ctx context.Context, room id.RoomID, sender id.UserID,
 		if refusal.kind != "" {
 			return refuse(refusal)
 		}
-		reply = replyGroupRing
+		switch {
+		case mode == bridge.VideoCall:
+			reply = h.net.replyGroupVideoRing()
+		case intent == rtc.IntentVideo:
+			reply = h.net.replyGroupVoiceRing(h.d.CommandPrefix)
+		default:
+			reply = h.net.replyGroupRing()
+		}
 		log = log.With().Int("members", len(targets)).Logger()
 	}
 	h.mu.Lock()
@@ -173,17 +249,18 @@ func (h *Hub) CallCommand(ctx context.Context, room id.RoomID, sender id.UserID,
 	}
 	h.mu.Unlock()
 	if l != nil {
-		log = log.With().Str("peer_jid", l.sess.LogJID(ctx, portal.Peer)).Logger()
+		log = log.With().Str("peer_jid", l.sess.LogPeer(ctx, portal.Peer)).Logger()
 	}
 	if refusal.kind != "" {
 		return refuse(refusal)
 	}
-	msg := "call command: ringing you, then calling the contact on WhatsApp"
-	if portal.group() {
-		msg = "call command: ringing you, then calling the group on WhatsApp"
+	msg := "call command: ringing you, then calling the contact on " + h.net.Name
+	if portal.Group {
+		log = log.With().Stringer("people_video_mode", people).Logger()
+		msg = "call command: ringing you, then calling the group on " + h.net.Name
 	}
-	log.Info().Stringer("setting", s).Msg(msg)
-	go h.runOutbound(l, *portal, c, nil, targets, portal.videoLimit(s.limit(bridge.OutgoingVideo(rtc.IntentAudio))), log)
+	log.Info().Stringer("setting", s).Stringer("video_mode", mode).Msg(msg)
+	go h.runOutbound(l, *portal, c, nil, targets, mode, people, log)
 	return reply
 }
 
@@ -197,9 +274,9 @@ func (h *Hub) commandRefusal(room Room, l *login, s callSetting, settingErr erro
 	admit bool) notice {
 	switch rs := h.rooms[room.ID]; {
 	case rs != nil && rs.call != nil:
-		return replyInCall
+		return h.net.replyInCall()
 	case !since.IsZero() && h.callerJoined(room, since):
-		return replyInElementCall(h.d.CommandPrefix)
+		return h.net.replyInElementCall(h.d.CommandPrefix)
 	case admit:
 		return h.outboundRefusal(room.ID, l, s, settingErr)
 	}
@@ -233,36 +310,40 @@ func (h *Hub) callerLeft(room Room, since time.Time) bool {
 	return false
 }
 
-// groupTargets are `!wa call`'s checks in the group portal room that ask WhatsApp or the
+// groupTargets are `!wa call`'s checks in the group portal room that ask the network or the
 // homeserver, after CallCommand's local ones (D65's list, then commandRefusal's: the room's
 // call, a late answer, the setting, the login on l connected, the sweep); none of them
 // may ring: the members a call would ring (one roster read; D51's bounds, and D65's
-// multi for a WhatsApp group call, wa.IsGroupCall), then D50: none of the room's callers in its Element call
+// multi for a group call, GroupSession.IsGroupCall), then D50: none of the room's callers in its Element call
 // (one state read), whose membership would answer the ring at once. It returns the
 // members and when the state read began (the admission refuses a caller's membership the
 // hub got since), or the refusal.
-func (h *Hub) groupTargets(ctx context.Context, room Room, l *login, log zerolog.Logger) ([]types.JID, time.Time,
+func (h *Hub) groupTargets(ctx context.Context, room Room, l *login, log zerolog.Logger) ([]string, time.Time,
 	notice) {
+	sess, ok := l.sess.(GroupSession)
+	if !ok { // the glue gave a group portal for a network without group calls
+		return nil, time.Time{}, h.net.replyNotPortal(h.d.CommandPrefix)
+	}
 	rctx, cancel := context.WithTimeout(ctx, requestTimeout)
-	targets, err := l.sess.GroupCallTargets(rctx, room.Peer)
+	targets, err := sess.GroupCallTargets(rctx, room.Peer)
 	cancel()
 	if err != nil {
-		log.Warn().Err(err).Msg("reading the group's members failed") // masked by wa.Session
-		return nil, time.Time{}, replyRoster
+		log.Warn().Err(err).Msg("reading the group's members failed") // masked by the session
+		return nil, time.Time{}, h.net.replyRoster()
 	}
 	switch n := len(targets); {
 	case n == 0:
-		return nil, time.Time{}, replyNoMembers
-	case n > meowcaller.MaxGroupCallTargets:
-		return nil, time.Time{}, replyTooLarge(n)
-	case wa.IsGroupCall(targets) && !h.cfg.GroupCalls.Multi: // DialGroup's split (D51)
+		return nil, time.Time{}, h.net.replyNoMembers()
+	case n > sess.MaxGroupTargets():
+		return nil, time.Time{}, h.net.replyTooLarge(n, sess.MaxGroupTargets())
+	case sess.IsGroupCall(targets) && !h.cfg.GroupCalls.Multi: // DialGroup's split (D51)
 		return nil, time.Time{}, replyMultiOff
 	}
 	switch in, readAt, err := h.callerInCall(ctx, room, log); {
 	case err != nil:
 		return nil, time.Time{}, replyCallState
 	case in:
-		return nil, time.Time{}, replyInElementCall(h.d.CommandPrefix)
+		return nil, time.Time{}, h.net.replyInElementCall(h.d.CommandPrefix)
 	default:
 		return targets, readAt, notice{}
 	}

@@ -1,7 +1,9 @@
 package wa
 
 import (
+	"errors"
 	"sync"
+	"time"
 
 	"github.com/purpshell/meowcaller"
 	"github.com/rs/zerolog"
@@ -11,7 +13,7 @@ import (
 	"wa-rtc-bridge/pkg/media"
 )
 
-// The people of a call from a group portal (m8b-plan section 3), one voice each. A group
+// The people of a call from a group portal (m8b-plan sections 3 and 4.2), one voice and one camera each. A group
 // call's come from meowcaller's OnParticipantAudio, one ring per device; the 1:1 call to a
 // group's one other member (m8-plan D51) has one person, whose voice is the whole call's
 // audio: meowcaller may name the answering device by phone number, and someone the member
@@ -34,7 +36,8 @@ type people struct {
 	lid     func(types.JID) types.JID // Session.LID: a phone-number account's LID, empty if unknown
 	rx      RingConfig                // of each device's ring
 	log     zerolog.Logger
-	out     *media.Mixer // the Leg's AudioOut: every voice not taken
+	request func(ssrc uint32) error // of each person's camera
+	out     *media.Mixer            // the Leg's AudioOut: every voice not taken
 	changed chan struct{}
 
 	mu       sync.Mutex
@@ -47,8 +50,10 @@ type people struct {
 	late     int                   // late or repeated packets, dropped
 }
 
-// person is one account, a bridge.Person. The people's lock guards it.
+// person is one account, a bridge.Person. The people's lock guards it, but for the camera,
+// which has its own.
 type person struct {
+	*camera
 	p         *people
 	id        string
 	self      bool // our own account on another device: not a person of the call, and not heard
@@ -57,6 +62,9 @@ type person struct {
 	voice     *media.Mixer // of their devices
 	devices   map[types.JID]*voiceDevice
 	leave     func() // takes voice out of AudioOut; nil while taken
+
+	filming types.JID // the device whose frames the camera shows
+	filmed  time.Time // its last frame
 }
 
 // voiceDevice is one device's audio.
@@ -72,8 +80,12 @@ var (
 	_ bridge.Person       = (*person)(nil)
 )
 
-func newPeople(lid func(types.JID) types.JID, rx RingConfig, log zerolog.Logger) *people {
-	return &people{lid: lid, rx: rx, log: log, out: media.NewMixer(), changed: make(chan struct{}, 1),
+// errNoFrame: whoever sent no frame yet has no stream to ask for a key frame.
+var errNoFrame = errors.New("no frame of this person's camera yet")
+
+func newPeople(lid func(types.JID) types.JID, rx RingConfig, request func(ssrc uint32) error,
+	log zerolog.Logger) *people {
+	return &people{lid: lid, rx: rx, request: request, log: log, out: media.NewMixer(), changed: make(chan struct{}, 1),
 		accounts: map[types.JID]*person{}}
 }
 
@@ -137,7 +149,7 @@ func (p *people) account(jids ...types.JID) *person {
 		}
 	}
 	if who == nil {
-		who = &person{p: p, voice: media.NewMixer(), devices: map[types.JID]*voiceDevice{}}
+		who = &person{p: p, camera: newCamera(p.request, p.log), voice: media.NewMixer(), devices: map[types.JID]*voiceDevice{}}
 		if len(names) > 0 {
 			who.id = names[0].String() // the LID, if one is known
 		}
@@ -181,6 +193,41 @@ func (p *people) packet(f meowcaller.ParticipantAudioFrame) {
 	}
 	if !p.decided {
 		p.connect(who, true)
+	}
+}
+
+// video is meowcaller's OnParticipantVideoFrame of a group call, on its relay goroutine: f
+// to its sender's camera. A camera is one device's at a time: another's frames are dropped
+// until it has been off, by when bridge's cameras have ended the first's showing: the
+// other's starts at a key frame. No
+// stanza says a camera's state or orientation here (videoState): its frames do.
+func (p *people) video(now time.Time, f meowcaller.ParticipantVideoFrame) {
+	if who := p.films(now, f); who != nil {
+		who.camera.frame(now, f)
+	}
+}
+
+// films is who f shows, nil if it goes nowhere.
+func (p *people) films(now time.Time, f meowcaller.ParticipantVideoFrame) *person {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.over {
+		return nil
+	}
+	who := p.account(f.Sender)
+	if who.self || f.Device != who.filming && now.Sub(who.filmed) <= media.CameraIdle {
+		return nil
+	}
+	who.filming, who.filmed = f.Device, now
+	return who
+}
+
+// addVideo adds the counters of everyone's camera since the previous call to rx.
+func (p *people) addVideo(rx *media.VideoRxStats) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, who := range p.list {
+		rx.Add(who.camera.take())
 	}
 }
 
@@ -280,6 +327,18 @@ func (l *Leg) People() bridge.People {
 // setMember makes l the 1:1 call to a group's one other member (m8-plan D51), before
 // meowcaller's callbacks are registered: member is its one person.
 func (l *Leg) setMember(member types.JID, lid func(types.JID) types.JID) {
-	l.people = newPeople(lid, l.ring, l.log)
-	l.people.account(member).voice.Add(l.rx)
+	l.setPeople(lid)
+	who := l.people.account(member)
+	who.voice.Add(l.rx)
+	who.camera = l.cam // the call's one camera, with the phone's states
+}
+
+// setPeople gives l people.
+func (l *Leg) setPeople(lid func(types.JID) types.JID) {
+	l.people = newPeople(lid, l.ring, func(ssrc uint32) error {
+		if ssrc == 0 {
+			return errNoFrame
+		}
+		return l.call.RequestParticipantKeyframe(ssrc)
+	}, l.log)
 }

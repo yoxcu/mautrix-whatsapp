@@ -521,7 +521,7 @@ func (e *e2eEnv) testOutReject(t *testing.T) {
 
 // testOutDialTimeout: the callee never answers; our dial timeout hangs WhatsApp up.
 func (e *e2eEnv) testOutDialTimeout(t *testing.T) {
-	c := e.dial(t, CallOptions{RingTimeout: 60 * time.Second, DialTimeout: 5 * time.Second}, nil)
+	c := e.dial(t, CallOptions{RingTimeout: 60 * time.Second, Network: Network{DialTimeout: 5 * time.Second}}, nil)
 	e.waitRing(t, c.start)
 	e.rawJoin(t)
 	out := c.wait(t, 20*time.Second)
@@ -1384,7 +1384,7 @@ func (e *e2eEnv) dialBusy(t *testing.T, o CallOptions, dialErr error) *e2eRun {
 	t.Helper()
 	return e.launch(t, newE2EWA(e.clip), func(ctx context.Context, c *e2eRun, events <-chan *event.Event) Outcome {
 		full := e.options(c, e2eCallee, o.RingTimeout)
-		full.DialTimeout, full.Video, c.video = o.DialTimeout, o.Video, o.Video
+		full.Network, full.Video, c.video = o.Network, o.Video, o.Video
 		return RunOutbound(ctx, func(_ context.Context, video bool) (OutboundLeg, error) {
 			c.dials.Add(1)
 			c.mu.Lock()

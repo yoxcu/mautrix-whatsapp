@@ -26,15 +26,14 @@ import (
 	"testing"
 	"time"
 
-	"go.mau.fi/whatsmeow/types"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
 	"wa-rtc-bridge/pkg/bridge"
+	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/matrix/rtc"
 	"wa-rtc-bridge/pkg/media"
-	"wa-rtc-bridge/pkg/wa"
 )
 
 const (
@@ -51,10 +50,11 @@ const (
 var (
 	e2eGroupHz = []int{e2eWAHz, 550, 770} // what the fake group leg's three members say
 	// e2eGroupJID is G's group, old-style: its ID carries the creator's number.
-	e2eGroupJID = types.NewJID(e2eGroupCreator+"-1600000000", types.GroupServer)
+	e2eGroupID  = e2eGroupCreator + "-1600000000"
+	e2eGroupJID = e2eGroupID + "@g.us"
 	// e2eGroupTargets are its members as GroupCallTargets reads them, LID first.
-	e2eGroupTargets = []types.JID{types.NewJID("100000000000011", types.HiddenUserServer),
-		types.NewJID("100000000000012", types.HiddenUserServer), types.NewJID(e2ePNMember, types.DefaultUserServer)}
+	e2eGroupTargets = []string{"100000000000011@lid", "100000000000012@lid",
+		e2ePNMember + "@s.whatsapp.net"}
 )
 
 func TestE2EGroup(t *testing.T) {
@@ -70,8 +70,8 @@ func TestE2EGroup(t *testing.T) {
 	start := time.Now()
 
 	x := e.newHub(t, e.as.NewMautrixClient, nil, nil)
-	e.res.members = map[types.JID]id.UserID{e2eGroupTargets[1]: e.groupGhosts[1], e2eGroupTargets[2]: e.groupGhosts[2]}
-	x.sess.groups = map[types.JID][]types.JID{e2eGroupJID: e2eGroupTargets}
+	e.res.members = map[string]id.UserID{e2eGroupTargets[1]: e.groupGhosts[1], e2eGroupTargets[2]: e.groupGhosts[2]}
+	x.sess.groups = map[string][]string{e2eGroupJID: e2eGroupTargets}
 	// E1 first: until its groupLevels are written, Synapse refuses bob's call.member in G.
 	t.Run("E1-E3, E11: !wa call, alice's join dials nothing, bob's answer dials the group, audio, ending",
 		func(t *testing.T) { e.testGroupCall(t, x) })
@@ -126,7 +126,7 @@ func (e *e2eEnv) setupGroup(t *testing.T, ghosts ...id.UserID) {
 			t.Fatalf("ghost join: %v", err)
 		}
 	}
-	room := Room{ID: resp.RoomID, Owner: e.human.UserID, Peer: e2eGroupJID, Name: e2eGroupName}
+	room := Room{ID: resp.RoomID, Owner: e.human.UserID, Peer: e2eGroupJID, Group: true, Name: e2eGroupName}
 	e.rooms["G"] = room
 	e.res.mu.Lock()
 	e.res.rooms[room.ID] = room
@@ -616,14 +616,14 @@ func (e *e2eEnv) testGroupRefused(t *testing.T, x *e2eHub) {
 
 // testGroupDialError (E6, for E8): DialGroup fails with an error whose text names a
 // member's number and G's raw group ID, as whatsmeow's and meowcaller's can, wrapped by
-// pkg/wa's real masking error (wa.MaskError): the call fails with the bot's notice, and
+// logid.MaskError, as pkg/wa's are by its own rule (wa.MaskError): the call fails with the bot's notice, and
 // E8 then finds neither in the log nor in the notice.
 func (e *e2eEnv) testGroupDialError(t *testing.T, x *e2eHub) {
 	g := e.rooms["G"]
 	raw := fmt.Errorf("place group call: usync %s@s.whatsapp.net in %s: %w", e2ePNMember, e2eGroupJID,
 		errors.New("no devices"))
 	x.sess.mu.Lock()
-	x.sess.dialErr = wa.MaskError(raw)
+	x.sess.dialErr = logid.MaskError(raw)
 	x.sess.mu.Unlock()
 	start := time.Now()
 	if got := x.h.CallCommand(t.Context(), g.ID, e.human.UserID, nil); got != replyGroupRing {
@@ -633,12 +633,12 @@ func (e *e2eEnv) testGroupDialError(t *testing.T, x *e2eHub) {
 	key, _ := e.rawJoin(t, g.ID)
 	x.idle(t, g.ID, 15*time.Second)
 	e.checkLeft(t, g.ID, e.botID, BotDevice)
-	masked := "Call to " + e2eGroupName + " failed: dialling WhatsApp: " + wa.MaskText(raw.Error())
+	masked := "Call to " + e2eGroupName + " failed: dialling WhatsApp: " + logid.Mask(raw.Error())
 	e.checkGroupEnd(t, g.ID, start, masked)
 	if l := e.callOverLine(t, start); l == nil || l["result"] != "failed" {
 		t.Errorf("call over %v, want failed", l)
 	}
-	for _, s := range []string{e2ePNMember, e2eGroupJID.User} {
+	for _, s := range []string{e2ePNMember, e2eGroupID} {
 		if !strings.Contains(raw.Error(), s) || strings.Contains(masked, s) {
 			t.Errorf("the fixture: %q in the raw error %v, in the masked notice %v", s,
 				strings.Contains(raw.Error(), s), strings.Contains(masked, s))
@@ -730,16 +730,16 @@ func (e *e2eEnv) testGroupDMUnchanged(t *testing.T, x *e2eHub) {
 
 // testGroupLogRule (E8): since start, no hub log line holds G's raw group ID, its
 // creator's number, the phone-number member's number or G's name (the group reaches the
-// log as LogJID writes it: the fakes' LogJID is wa.MaskJID, the real rule), and no notice
+// log as LogPeer writes it), and no notice
 // in G or A holds the IDs or numbers, also E6's dial error that named them.
 func (e *e2eEnv) testGroupLogRule(t *testing.T, x *e2eHub, start time.Time) {
 	log := e.logs.String()
-	for _, s := range []string{e2eGroupJID.User, e2eGroupCreator, e2ePNMember, e2eGroupName} {
+	for _, s := range []string{e2eGroupID, e2eGroupCreator, e2ePNMember, e2eGroupName} {
 		if n := strings.Count(log, s); n > 0 {
 			t.Errorf("the log holds %q %d times", s, n)
 		}
 	}
-	masked := x.sess.LogJID(t.Context(), e2eGroupJID)
+	masked := x.sess.LogPeer(t.Context(), e2eGroupJID)
 	t.Logf("G's group in the log: %s, %d times", masked, strings.Count(log, masked))
 	if !strings.Contains(log, `"peer_jid":"`+masked+`"`) {
 		t.Errorf("no line names G's group as %s", masked)
@@ -752,7 +752,7 @@ func (e *e2eEnv) testGroupLogRule(t *testing.T, x *e2eHub, start time.Time) {
 				continue
 			}
 			notices++
-			for _, s := range []string{e2eGroupJID.User, e2eGroupCreator, e2ePNMember} {
+			for _, s := range []string{e2eGroupID, e2eGroupCreator, e2ePNMember} {
 				if strings.Contains(body, s) {
 					t.Errorf("a notice holds %q: %q", s, body)
 				}

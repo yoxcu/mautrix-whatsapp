@@ -5,39 +5,39 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"maunium.net/go/mautrix/id"
 
 	"wa-rtc-bridge/pkg/bridge"
+	"wa-rtc-bridge/pkg/guard"
 	"wa-rtc-bridge/pkg/logid"
 )
 
-// callSetting is a user's choice for their WhatsApp calls (m6-plan D21), one value per Matrix
+// callSetting is a user's choice for their calls (m6-plan D21), one value per Matrix
 // account, changed with the bot command `calls` and stored in the bridge DB. It is read
 // once per call, at its admission, and a running call keeps the value it was admitted with.
 type callSetting int
 
 const (
 	// settingOff is upstream behaviour for the user's calls: an incoming call is left to
-	// the phones (mautrix-whatsapp posts its notice), a call started in a portal is not
+	// the phones (the bridge posts its own notice), a call started in a portal is not
 	// dialled.
 	settingOff callSetting = iota
 	// settingVoice bridges every call as a voice call, in neither direction any video: no
-	// camera track, no camera of ours to WhatsApp, a WhatsApp video call rings as a voice
+	// camera track, no camera of ours to the contact, a video call rings as a voice
 	// call (m7-plan D33).
 	settingVoice
-	// settingVideo is the whole of M6 and M7: a WhatsApp video call rings as one (D12), the
+	// settingVideo is the whole of M6 and M7: a video call rings as one (D12), the
 	// contact's camera shows, and the contact sees yours while it is on.
 	settingVideo
 )
 
-// defaultSetting is the setting of a user who never chose one: one constant, not the
-// iota order.
+// defaultSetting is the setting of a user who never chose one, on every network (SD73).
 const defaultSetting = settingVideo
 
-// settingPrefix + the Matrix user ID is the KV key of a user's setting (kvPrefix's keys
-// are "wa_rtc_calls:" + a login ID, so the two never meet).
-const settingPrefix = "wa_rtc_calls_setting:"
+// turnOnSetting is the setting the texts name to turn calls on.
+const turnOnSetting = settingVideo
 
 // settingNames are the settings' names: the stored form, the command's arguments, and
 // every text that lists them (built from it, as the default's mark is from
@@ -53,20 +53,21 @@ var settingTexts = [...]string{
 		"sees yours while it is on.",
 }
 
-// CommandName, CommandArgs and CommandHelp are the bot command's (bridgev2's
+// CommandName, CommandArgs and Network.CommandHelp are the bot command's (bridgev2's
 // commands.FullHandler Name and HelpMeta Args, Description), registered by the glue. The
-// last two are built from settingNames and defaultSetting, so they are variables.
+// last two are built from settingNames and defaultSetting.
 const CommandName = "calls"
 
-var (
-	CommandArgs = "[" + strings.Join(settingNames[:], "/") + "]"
-	CommandHelp = "Show or change how your WhatsApp calls are bridged: " + listSettings(func(s callSetting) string {
+var CommandArgs = "[" + strings.Join(settingNames[:], "/") + "]"
+
+func (n Network) CommandHelp() string {
+	return "Show or change how your " + n.Name + " calls are bridged: " + listSettings(func(s callSetting) string {
 		if s == defaultSetting {
 			return s.String() + " (the default)"
 		}
 		return s.String()
 	}) + "."
-)
+}
 
 // errUnknownSetting is a stored value this version does not know (only a newer one could
 // have written it). Not the value itself: it is ours, but the log rule keeps stored data out.
@@ -121,7 +122,7 @@ func (s callSetting) limit(m bridge.VideoMode) bridge.VideoMode {
 func (h *Hub) setting(ctx context.Context, user id.UserID) (callSetting, error) {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
-	raw, err := h.d.KV.Get(ctx, settingPrefix+string(user))
+	raw, err := h.d.KV.Get(ctx, h.net.settingKey(user))
 	switch {
 	case err != nil:
 		return 0, err
@@ -135,17 +136,49 @@ func (h *Hub) setting(ctx context.Context, user id.UserID) (callSetting, error) 
 	return s, nil
 }
 
+// tellSwitched tells l's session whether its owner's calls are on: now, after every
+// `calls` command (l.changed) and again after a failed read or a panic, until which the
+// session keeps what it was told last. One goroutine per login, so the newest setting is told
+// last.
+func (h *Hub) tellSwitched(l *login, sess Switched) {
+	tell := func() (again bool) {
+		defer guard.Recover(l.log, func() { again = true })
+		s, err := h.setting(l.ctx, l.owner)
+		switch {
+		case l.ctx.Err() != nil:
+		case err == nil:
+			sess.SetCallsOn(l, s != settingOff)
+		default:
+			l.log.Warn().Err(err).Msg("reading the call setting failed: the login's calls stay as they are")
+			return !errors.Is(err, errUnknownSetting) // only a new `calls` helps against that
+		}
+		return false
+	}
+	for {
+		var retry <-chan time.Time
+		if tell() {
+			retry = time.After(h.t.settingRetry)
+		}
+		select {
+		case <-l.changed:
+		case <-retry:
+		case <-l.ctx.Done():
+			return
+		}
+	}
+}
+
 // setSetting stores user's setting, also the default one: what was chosen stays chosen if
 // the default ever changes.
 func (h *Hub) setSetting(ctx context.Context, user id.UserID, s callSetting) error {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
-	return h.d.KV.Set(ctx, settingPrefix+string(user), s.String())
+	return h.d.KV.Set(ctx, h.net.settingKey(user), s.String())
 }
 
 // Command runs the bot command `calls` for user with its arguments and returns the reply
 // (Markdown, for bridgev2's commands.Event.Reply): no argument shows the setting, one
-// setting name (any case) changes it from the next call on. The glue registers the command
+// setting name (any case) changes it from the next call on, for all of their logins. The glue registers the command
 // only when calls are enabled, so a nil Hub never gets it.
 func (h *Hub) Command(ctx context.Context, user id.UserID, args []string) string {
 	if h == nil {
@@ -158,7 +191,7 @@ func (h *Hub) Command(ctx context.Context, user id.UserID, args []string) string
 			h.log.Warn().Err(err).Str("user", logid.Mask(string(user))).Msg("reading the call setting failed")
 			return "Failed to read your call setting: " + err.Error()
 		}
-		return fmt.Sprintf("Your WhatsApp calls: **%s**. %s Change it with %s.", s, settingTexts[s],
+		return fmt.Sprintf("Your %s calls: **%s**. %s Change it with %s.", h.net.Name, s, settingTexts[s],
 			listSettings(func(v callSetting) string { return cmd(" " + v.String()) }))
 	}
 	s, ok := parseSetting(strings.ToLower(args[0]))
@@ -171,10 +204,20 @@ func (h *Hub) Command(ctx context.Context, user id.UserID, args []string) string
 		log.Warn().Err(err).Msg("saving the call setting failed")
 		return "Failed to save your call setting: " + err.Error()
 	}
+	h.mu.Lock()
+	for _, l := range h.current {
+		if l.owner == user {
+			select {
+			case l.changed <- struct{}{}:
+			default: // told already: the read is still to come
+			}
+		}
+	}
+	h.mu.Unlock()
 	changed := log.Info().Stringer("setting", s)
 	if readErr == nil {
 		changed = changed.Stringer("was", was)
 	}
 	changed.Msg("call setting changed")
-	return fmt.Sprintf("Your WhatsApp calls: **%s**, from the next call on. %s", s, settingTexts[s])
+	return fmt.Sprintf("Your %s calls: **%s**, from the next call on. %s", h.net.Name, s, settingTexts[s])
 }

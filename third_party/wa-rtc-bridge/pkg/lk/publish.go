@@ -11,6 +11,7 @@ import (
 	pmedia "github.com/pion/webrtc/v4/pkg/media"
 	"github.com/rs/zerolog"
 
+	"wa-rtc-bridge/pkg/guard"
 	"wa-rtc-bridge/pkg/media"
 )
 
@@ -94,6 +95,7 @@ func (r *Room) spawn(op string, parent context.Context, register func(), run fun
 	go func() {
 		defer r.wg.Done()
 		defer cancel()
+		defer guard.Recover(r.o.Log, r.panicked)
 		run(ctx)
 	}()
 	return nil

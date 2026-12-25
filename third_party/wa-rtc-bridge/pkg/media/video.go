@@ -96,6 +96,12 @@ func durationTicks(d time.Duration) uint32 {
 	return uint32((d*VideoClockRate + time.Second/2) / time.Second)
 }
 
+// CameraIdle without a frame is a camera that is off (D17), whether or not signalling says
+// so. Above WhatsApp's ~4 s IDR interval: after a loss meowcaller withholds frames until
+// the next IDR, and a shorter idle would show the avatar for every loss the phone does not
+// repair at once.
+const CameraIdle = 5 * time.Second
+
 // VideoSink is pushed encoded video. Its methods never block.
 type VideoSink interface {
 	WriteVideo(f VideoFrame)
@@ -103,6 +109,12 @@ type VideoSink interface {
 	// went off, true = it is on again. Frames decide when a picture shows.
 	SetVideoActive(on bool)
 }
+
+// VideoStopper is a VideoSink that keeps something running for its camera (the rotate
+// stage's ffmpeg). StopVideo ends that, once the camera has been off: the next picture
+// starts at a key frame, whatever the frames until then are. It does not block, and asks for
+// no key frame before a frame comes.
+type VideoStopper interface{ StopVideo() }
 
 // VideoSwitch is a VideoSink that forwards to whichever VideoSink was set last; with
 // none it drops. The video analogue of Switch: a producer wired once (a leg) follows a
@@ -154,6 +166,15 @@ func (s *VideoSwitch) SetVideoActive(on bool) {
 	}
 }
 
+// StopVideo implements VideoStopper, for a sink that is one.
+func (s *VideoSwitch) StopVideo() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if dst, ok := s.dst.(VideoStopper); ok {
+		dst.StopVideo()
+	}
+}
+
 // VideoRxStats are a video source's counters since the previous take; the times, the
 // last values, VideoCall and Upgrades are kept across takes (Kept).
 type VideoRxStats struct {
@@ -191,6 +212,36 @@ func (s *VideoRxStats) Count(f VideoFrame) {
 	s.Frames++
 	s.Bytes += len(f.AU)
 	s.Orientation = f.Orientation
+}
+
+// Add sums b, another camera's counters of the same call, into s: First, FirstKey and VideoOn
+// are the earlier, Last with its orientations the latest. A stanza's values are s's if it has
+// any: only one of a call's cameras gets stanzas.
+func (s *VideoRxStats) Add(b VideoRxStats) {
+	if b.Last.After(s.Last) {
+		s.Last, s.Orientation, s.RTPOrientation = b.Last, b.Orientation, b.RTPOrientation
+	}
+	s.First, s.FirstKey, s.VideoOn = earlier(s.First, b.First), earlier(s.FirstKey, b.FirstKey), earlier(s.VideoOn, b.VideoOn)
+	s.Frames += b.Frames
+	s.Bytes += b.Bytes
+	s.KeyFrames += b.KeyFrames
+	s.MaxGap = max(s.MaxGap, b.MaxGap)
+	s.VideoCall = s.VideoCall || b.VideoCall
+	s.Upgrades += b.Upgrades
+	s.States += b.States
+	if s.LastRaw < 0 {
+		s.LastRaw, s.StanzaOrientation = b.LastRaw, b.StanzaOrientation
+	}
+	s.CameraOff = s.CameraOff || b.CameraOff
+	s.KeyframeRequests += b.KeyframeRequests
+}
+
+// earlier is the earlier of two times, of which a zero one has not come yet.
+func earlier(a, b time.Time) time.Time {
+	if a.IsZero() || !b.IsZero() && b.Before(a) {
+		return b
+	}
+	return a
 }
 
 // VideoTxStats are a video target's counters for what it sends to its far side, since

@@ -42,6 +42,10 @@ type StreamStats struct {
 // and DTX pauses (a timestamp jump with contiguous sequence numbers) become zeros,
 // since PLC there would smear the last syllable over the pause (m2-verify media §2).
 type OpusStream struct {
+	// OnSound, if set before the first Write, runs once: at the first packet that decodes
+	// to more than silence (IsSound).
+	OnSound func()
+
 	dst     Sink
 	dec     *OpusDecoder
 	zeros   []float32
@@ -91,11 +95,16 @@ func (s *OpusStream) Write(o Ordered) {
 		switch {
 		case gap > maxGap48 || gap < -int32(dur):
 			st.Resyncs++
-		case k == 0 && gap > 0:
+		case k == 0 && gap <= 0:
+			s.continues()
+		case k == 0:
 			st.DTXGaps++
 			st.DTXSamples += int(gap) / 3
 			s.writeZeros(&st, min(int(gap)/3, maxGapFill))
-		case k > 0:
+		default:
+			if int(gap) <= k*s.prevDur { // longer than what is lost: a pause in it
+				s.continues()
+			}
 			s.conceal(&st, k, int(gap), o.Payload)
 		}
 	}
@@ -110,7 +119,18 @@ func (s *OpusStream) Write(o Ordered) {
 		s.writeZeros(&st, dur/3)
 		return
 	}
+	if s.OnSound != nil && IsSound(pcm) {
+		s.OnSound()
+		s.OnSound = nil
+	}
 	s.write(&st, pcm)
+}
+
+// continues tells a sink that cares (a Ring) that the audio goes on without a pause.
+func (s *OpusStream) continues() {
+	if c, ok := s.dst.(interface{ Continue() }); ok {
+		c.Continue()
+	}
 }
 
 // conceal fills the k lost packets before next. The timestamp gap says how long they

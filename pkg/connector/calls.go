@@ -18,9 +18,9 @@ package connector
 
 // The glue between mautrix-whatsapp and wa-rtc-bridge's call layer (pkg/portal), which
 // bridges 1:1 WhatsApp voice and video calls into the DM portals and, from a group
-// portal's `call` command, WhatsApp group voice calls (m8-plan D43-D65), whose people join
+// portal's `call` command, WhatsApp group calls (m8-plan D43-D65), whose people join
 // as their ghosts (m8b-plan), and rings a group portal for one that someone else starts
-// (D76). Everything here is
+// (D76); pkg/waportal is WhatsApp's half of it. Everything here is
 // reached from the one-line hooks tagged "wa-rtc-bridge" in the upstream files; with
 // network.calls.enabled false the hub is nil and every hook does what upstream does.
 
@@ -45,6 +45,7 @@ import (
 	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/portal"
+	"wa-rtc-bridge/pkg/waportal"
 
 	"go.mau.fi/mautrix-whatsapp/pkg/waid"
 )
@@ -58,7 +59,7 @@ type (
 
 func init() {
 	// The upgrader keeps only the keys present in the base config, which is this.
-	ExampleConfig += portal.ExampleConfig
+	ExampleConfig += waportal.ExampleConfig
 }
 
 func upgradeCallsConfig(h up.Helper) {
@@ -87,7 +88,7 @@ func (wa *WhatsAppConnector) initCalls() {
 		wa.Bridge.Log.Error().Msg("calls disabled: appservice.async_transactions is true")
 		return
 	}
-	wa.calls = portal.New(wa.Config.Calls, portal.Deps{
+	wa.calls = portal.New(waportal.Network, wa.Config.Calls, portal.Deps{
 		NewClient: mc.AS.NewMautrixClient,
 		Bot:       mc.Bot.UserID,
 		Resolver:  callResolver{wa: wa, mc: mc},
@@ -117,7 +118,7 @@ var cmdCalls = &commands.FullHandler{
 	Name: portal.CommandName,
 	Help: commands.HelpMeta{
 		Section:     HelpSectionCalls,
-		Description: portal.CommandHelp,
+		Description: waportal.Network.CommandHelp(),
 		Args:        portal.CommandArgs,
 	},
 	RequiresLogin: true,
@@ -126,10 +127,10 @@ var cmdCalls = &commands.FullHandler{
 // cmdCall calls the portal's contact as a WhatsApp voice call (m7-plan D42): the
 // contact's ghost rings the room with a voice ring, and the owner's answer dials. It is
 // the voice call Element Web has no button for in a portal. In a group portal the bot
-// rings, and the answer calls the group (m8-plan D50). No Requires flag: the hub's one
-// lookup decides who may (the portal's owner, in a group portal the sender's login) and
-// where (a DM or group portal), with its own texts, also outside portals. The hub replies
-// nothing when the ring went out.
+// rings, and the answer calls the group (m8-plan D50), with the argument video as a video
+// call (m8b-plan 4.1). No Requires flag: the hub's one lookup decides who may (the
+// portal's owner, in a group portal the sender's login) and where (a DM or group portal),
+// with its own texts, also outside portals. The hub replies nothing when the ring went out.
 var cmdCall = &commands.FullHandler{
 	Func: func(ce *commands.Event) {
 		if reply := ce.Bridge.Network.(*WhatsAppConnector).calls.CallCommand(ce.Ctx, ce.RoomID, ce.User.MXID,
@@ -140,7 +141,8 @@ var cmdCall = &commands.FullHandler{
 	Name: portal.CallCommandName,
 	Help: commands.HelpMeta{
 		Section:     HelpSectionCalls,
-		Description: portal.CallCommandHelp,
+		Description: waportal.Network.CallCommandHelp(),
+		Args:        waportal.Network.CallCommandArgs(),
 	},
 }
 
@@ -158,7 +160,7 @@ func (wa *WhatsAppConnector) attachCalls(w *WhatsAppClient) {
 	if wa.calls == nil || wa.Bridge.Background {
 		return
 	}
-	if err := wa.calls.Attach(w, portal.LoginKey(w.UserLogin.ID), w.Client); err != nil {
+	if err := waportal.Attach(wa.calls, w, portal.LoginKey(w.UserLogin.ID), w.UserLogin.UserMXID, w.Client); err != nil {
 		// Not UserLogin.Log: its login_id is the account's number (m5-plan §10).
 		wa.Bridge.Log.Err(err).Str("component", "calls").Str("login", logid.Hash(string(w.UserLogin.ID))).
 			Msg("Failed to attach the call layer; this login bridges messages only")
@@ -209,7 +211,11 @@ var _ portal.Resolver = callResolver{}
 // group (D76): the chat handleWACallStart posts its notice in, since the offer's LID-PN
 // mapping is stored before either runs. A group portal is refused as Outbound's for the
 // login's user; the call stays this login's, also when that user has another one in the group.
-func (r callResolver) Inbound(ctx context.Context, login portal.LoginKey, chat types.JID) (*portal.Room, error) {
+func (r callResolver) Inbound(ctx context.Context, login portal.LoginKey, peer string) (*portal.Room, error) {
+	chat, err := types.ParseJID(peer)
+	if err != nil {
+		return nil, logid.MaskError(err)
+	}
 	ul, w, err := r.login(login)
 	if err != nil {
 		return nil, err
@@ -237,11 +243,11 @@ func (r callResolver) Inbound(ctx context.Context, login portal.LoginKey, chat t
 func (r callResolver) login(key portal.LoginKey) (*bridgev2.UserLogin, *WhatsAppClient, error) {
 	ul := r.wa.Bridge.GetCachedUserLoginByID(networkid.UserLoginID(key))
 	if ul == nil {
-		return nil, nil, fmt.Errorf("login %s is not loaded", key)
+		return nil, nil, fmt.Errorf("login %s is not loaded", logid.Hash(string(key)))
 	}
 	w, ok := ul.Client.(*WhatsAppClient)
 	if !ok {
-		return nil, nil, fmt.Errorf("login %s has no WhatsApp client", key)
+		return nil, nil, fmt.Errorf("login %s has no WhatsApp client", logid.Hash(string(key)))
 	}
 	return ul, w, nil
 }
@@ -249,10 +255,14 @@ func (r callResolver) login(key portal.LoginKey) (*bridgev2.UserLogin, *WhatsApp
 // Member finds the ghost of a group call's person that is joined in the group's portal
 // (m8b-plan, the user's answer to question 6): their LID's, else their phone number's,
 // which a room from before WhatsApp's LIDs may still have. It never makes one join.
-func (r callResolver) Member(ctx context.Context, login portal.LoginKey, room id.RoomID, person types.JID) (id.UserID, error) {
+func (r callResolver) Member(ctx context.Context, login portal.LoginKey, room id.RoomID, name string) (id.UserID, error) {
 	_, w, err := r.login(login)
 	if err != nil {
 		return "", err
+	}
+	person, err := types.ParseJID(name)
+	if err != nil {
+		return "", bridge.ErrNoGhost
 	}
 	lid, pn := person, person
 	switch person.Server {
@@ -344,7 +354,7 @@ func (r callResolver) group(ctx context.Context, p *bridgev2.Portal, sender id.U
 	case shared:
 		return nil, "", portal.ErrSharedPortal
 	}
-	room := &portal.Room{ID: p.MXID, Owner: own.UserMXID, Peer: chat, Name: p.Name}
+	room := &portal.Room{ID: p.MXID, Owner: own.UserMXID, Peer: chat.String(), Group: true, Name: p.Name}
 	ul := r.wa.Bridge.GetCachedUserLoginByID(own.ID)
 	if ul == nil {
 		r.wa.Bridge.Log.Debug().Str("component", "calls").Stringer("room_id", p.MXID).
@@ -371,7 +381,7 @@ func (r callResolver) room(p *bridgev2.Portal, ul *bridgev2.UserLogin) (*portal.
 	if w, ok := ul.Client.(*WhatsAppClient); ok && w.IsOwnJID(peer) {
 		return nil, nil
 	}
-	return &portal.Room{ID: p.MXID, Ghost: r.mc.FormatGhostMXID(p.OtherUserID), Owner: ul.UserMXID, Peer: peer}, nil
+	return &portal.Room{ID: p.MXID, Ghost: r.mc.FormatGhostMXID(p.OtherUserID), Owner: ul.UserMXID, Peer: peer.String()}, nil
 }
 
 // kvAdapter is bridgev2's kv_store as the hub's KV.

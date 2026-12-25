@@ -1,5 +1,5 @@
-// Package logid turns the IDs that can carry a phone number into what the call logs may
-// show (m5-plan §10): a short, stable pseudonym instead of the number.
+// Package logid turns the IDs that name a person into what the call logs may show (m5-plan
+// §10): a short, stable pseudonym instead of a phone number, a Signal account ID's start.
 package logid
 
 import (
@@ -8,11 +8,11 @@ import (
 	"strings"
 )
 
-// minDigits is the shortest digit run Mask takes for a phone number (E.164 has 7-15).
+// minDigits is the shortest digit run maskNumbers takes for a phone number (E.164 has 7-15).
 const minDigits = 7
 
 // lidPrefix marks a LID in mautrix-whatsapp's ghost user IDs (@whatsapp_lid-<LID>:…):
-// a LID is an ID, not a number, so Mask keeps it.
+// a LID is an ID, not a number, so maskNumbers keeps it.
 const lidPrefix = "lid-"
 
 // Hash is s's pseudonym: the first 8 hex digits of its SHA-256, the same in every run,
@@ -22,10 +22,36 @@ func Hash(s string) string {
 	return hex.EncodeToString(sum[:4])
 }
 
-// Mask replaces every run of 7 or more ASCII digits in s, i.e. a phone number in a
-// Matrix user ID (a contact's ghost), a call.member state key or a LiveKit identity, with
-// "pn-" and the run's Hash. A run right after "lid-" is a LID and stays.
+// Mask is s with every ID in it that names a person as a log line may show it: a UUID, i.e.
+// a Signal account ID in a ghost's Matrix user ID (@signal_<ACI>:…) or in a text of
+// signalmeow's, is shortened as ShortID does, and then a phone number, in a WhatsApp ghost's
+// user ID, a call.member state key or a LiveKit identity, becomes a pseudonym (maskNumbers).
+// A short ID made only of digits is masked too, which loses nothing but its readability.
 func Mask(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if i+uuidLen <= len(s) && isUUID(s[i:i+uuidLen]) && idStarts(s[:i]) &&
+			(i+uuidLen == len(s) || !isHex(s[i+uuidLen])) {
+			b.WriteString(strings.ToLower(s[i : i+shortLen]))
+			i += uuidLen
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return maskNumbers(b.String())
+}
+
+// idStarts reports whether a UUID may start right after before: not inside a longer run of
+// hex digits, unless they are a URL's escape (PNI%3A<UUID>).
+func idStarts(before string) bool {
+	n := len(before)
+	return n == 0 || !isHex(before[n-1]) || n >= 3 && before[n-3] == '%' && isHex(before[n-2])
+}
+
+// maskNumbers replaces every run of 7 or more ASCII digits in s, i.e. a phone number, with
+// "pn-" and the run's Hash. A run right after "lid-" is a LID and stays.
+func maskNumbers(s string) string {
 	var b strings.Builder
 	for i := 0; i < len(s); {
 		j := i
@@ -84,25 +110,6 @@ func ShortID(id string) string {
 		return id
 	}
 	return prefix + strings.ToLower(u[:shortLen])
-}
-
-// MaskIDs is Mask for a log line written by code we do not control (signalmeow logs
-// the account's own ACI): every UUID in s is shortened as ShortID does, then the digit
-// runs of a phone number are masked. A short ID made only of digits is masked too
-// ("pn-…"), which loses nothing but its readability.
-func MaskIDs(s string) string {
-	var b strings.Builder
-	for i := 0; i < len(s); {
-		if i+uuidLen <= len(s) && isUUID(s[i:i+uuidLen]) && (i == 0 || !isHex(s[i-1])) &&
-			(i+uuidLen == len(s) || !isHex(s[i+uuidLen])) {
-			b.WriteString(strings.ToLower(s[i : i+shortLen]))
-			i += uuidLen
-			continue
-		}
-		b.WriteByte(s[i])
-		i++
-	}
-	return Mask(b.String())
 }
 
 // uuidLen is a UUID's text form: 8-4-4-4-12 hex digits.

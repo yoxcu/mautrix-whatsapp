@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -86,6 +87,7 @@ type MatrixStats struct {
 	// none.
 	CameraSwitches int
 	CameraOn       bool      // a Matrix camera is on now, also one not forwarded for its codec
+	FirstSound     time.Time // when the source of the last Play first had more than silence; zero = not yet
 	Tiles          TileStats // of the far side's people; zero without any (ShowPeople)
 	Hides          int       // how often our own tile hid behind theirs (m8b-plan D70)
 }
@@ -93,12 +95,13 @@ type MatrixStats struct {
 // Matrix is the MatrixRoom of one client in one unencrypted room (D4); the client's
 // UserID and DeviceID are the call identity.
 type Matrix struct {
-	cli     *mautrix.Client
-	room    id.RoomID
-	hc      *http.Client
-	log     zerolog.Logger
-	callers func(id.UserID) bool // WithCallers; nil = every human
-	person  PersonJoin           // WithPeople; nil = no tiles
+	cli         *mautrix.Client
+	room        id.RoomID
+	hc          *http.Client
+	log         zerolog.Logger
+	callers     func(id.UserID) bool // WithCallers; nil = every human
+	person      PersonJoin           // WithPeople; nil = no tiles
+	personVideo VideoMode            // WithPeople's, of the tiles
 }
 
 var _ MatrixRoom = (*Matrix)(nil)
@@ -121,11 +124,12 @@ func (m *Matrix) WithCallers(callers func(id.UserID) bool) *Matrix {
 }
 
 // WithPeople is m with a tile for each of the far side's people in the calls JoinCall
-// joins, as join joins them (m8b-plan D66), behind which our own hides (D70). Without it (nil) ShowPeople does nothing, and
-// everyone is heard on the call's own track. m is not changed.
-func (m *Matrix) WithPeople(join PersonJoin) *Matrix {
+// joins, as join joins them (m8b-plan D66) with video: unless that is VideoNone, a tile
+// shows its person's camera (D73). Our own tile hides behind them (D70). Without it (nil)
+// ShowPeople does nothing, and everyone is heard on the call's own track. m is not changed.
+func (m *Matrix) WithPeople(join PersonJoin, video VideoMode) *Matrix {
 	c := *m
-	c.person = join
+	c.person, c.personVideo = join, video
 	return &c
 }
 
@@ -190,7 +194,7 @@ func (m *Matrix) JoinCall(ctx context.Context, video VideoMode) (MatrixCall, err
 	c.own.join = join
 	c.hc, c.svc = m.hc, svc
 	c.setCallers(m.callers)
-	c.person = m.person
+	c.person, c.personVideo = m.person, m.personVideo
 	return c, nil
 }
 
@@ -392,25 +396,27 @@ type lkRoom interface {
 
 // matrixCall is Matrix's MatrixCall.
 type matrixCall struct {
-	cli      *mautrix.Client
-	room     id.RoomID
-	self     id.UserID
-	members  []id.UserID          // whom Ring mentions: the joined members at JoinCall the call is for
-	service  []id.UserID          // the service members at JoinCall
-	callers  func(id.UserID) bool // the room's callers (Matrix.WithCallers); nil = every human
-	person   PersonJoin           // the room's (Matrix.WithPeople); nil = no tiles
-	tiles    *tiles               // the far side's people; nil before ShowPeople; the call's goroutine only
-	own      *ownTile             // our membership
-	hc       *http.Client         // for lk-jwt (ConnectMedia)
-	svc      string
-	mode     VideoMode // JoinCall's: the ring's intent (the membership's is in own) and the camera
-	lk       lkRoom    // nil until ConnectMedia joined LiveKit; set under mu (setRoom)
-	rot      stage     // the camera's rotate stage; nil without a camera; the call's goroutine only
-	log      zerolog.Logger
-	mix      *media.Mixer
-	tx       media.Switch      // what our track publishes
-	toMatrix media.VideoSwitch // VideoIn (WhatsApp → Matrix): to our camera track once it is published
-	toFar    media.VideoSwitch // SendVideoTo's sink (Matrix → far side): the VP8 stage's picture and our camera state
+	cli         *mautrix.Client
+	room        id.RoomID
+	self        id.UserID
+	members     []id.UserID          // whom Ring mentions: the joined members at JoinCall the call is for
+	service     []id.UserID          // the service members at JoinCall
+	callers     func(id.UserID) bool // the room's callers (Matrix.WithCallers); nil = every human
+	person      PersonJoin           // the room's (Matrix.WithPeople); nil = no tiles
+	personVideo VideoMode            // with it
+	tiles       *tiles               // the far side's people; nil before ShowPeople; the call's goroutine only
+	own         *ownTile             // our membership
+	hc          *http.Client         // for lk-jwt (ConnectMedia)
+	svc         string
+	mode        VideoMode // JoinCall's: the ring's intent (the membership's is in own) and the camera
+	lk          lkRoom    // nil until ConnectMedia joined LiveKit; set under mu (setRoom)
+	rot         stage     // the camera's rotate stage; nil without a camera; the call's goroutine only
+	log         zerolog.Logger
+	mix         *media.Mixer
+	tx          media.Switch      // what our track publishes
+	sound       atomic.Int64      // MatrixStats.FirstSound in Unix ns, 0 = not yet
+	toMatrix    media.VideoSwitch // VideoIn (WhatsApp → Matrix): to our camera track once it is published
+	toFar       media.VideoSwitch // SendVideoTo's sink (Matrix → far side): the VP8 stage's picture and our camera state
 
 	codec media.VideoCodec // ConnectMedia's, for our camera track and the VP8 stage
 
@@ -504,7 +510,13 @@ func (c *matrixCall) watch() {
 }
 
 // Play sets what our track publishes from the next 20 ms frame on; nil = silence.
-func (c *matrixCall) Play(src media.Source) { c.tx.Set(src) }
+func (c *matrixCall) Play(src media.Source) {
+	c.tx.Set(nil) // the old source can set no sound any more
+	c.sound.Store(0)
+	if src != nil {
+		c.tx.Set(media.OnSound(src, func() { c.sound.Store(time.Now().UnixNano()) }))
+	}
+}
 
 // ShowPeople gives each of people a tile until Hangup, if the room can join as them
 // (Matrix.WithPeople). Call it once, after ConnectMedia, whose codec the tiles take.
@@ -512,7 +524,7 @@ func (c *matrixCall) ShowPeople(people People) {
 	if c.person == nil {
 		return
 	}
-	c.tiles = showPeople(people, c.person, c.own, c.codec, c.log.With().Str("mod", "tiles").Logger())
+	c.tiles = showPeople(people, c.person, c.personVideo, c.own, c.codec, c.log.With().Str("mod", "tiles").Logger())
 }
 
 // RoomMember tells the tiles, if any, who joined or left the room. On the call's goroutine.
@@ -694,6 +706,9 @@ func (c *matrixCall) Stats() MatrixStats {
 	}
 	if c.tiles != nil {
 		s.Tiles = c.tiles.take()
+	}
+	if ns := c.sound.Load(); ns != 0 {
+		s.FirstSound = time.Unix(0, ns)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()

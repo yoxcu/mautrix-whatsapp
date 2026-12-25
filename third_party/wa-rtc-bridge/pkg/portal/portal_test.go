@@ -5,16 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/rs/zerolog"
-	up "go.mau.fi/util/configupgrade"
-	"go.mau.fi/whatsmeow/types"
-	"gopkg.in/yaml.v3"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
@@ -25,7 +21,7 @@ import (
 )
 
 func TestNilHub(t *testing.T) {
-	if h := New(Config{}, Deps{}, zerolog.Nop()); h != nil {
+	if h := New(waNet, Config{}, Deps{}, zerolog.Nop()); h != nil {
 		t.Fatal("New with calls disabled returned a hub")
 	}
 	var h *Hub
@@ -33,8 +29,11 @@ func TestNilHub(t *testing.T) {
 		t.Error("nil hub reports types or bridged calls")
 	}
 	h.OnEvent(context.Background(), member(roomA, owner, "DEV", true, 0))
-	if err := h.Attach("k", loginA, nil); err != nil {
-		t.Error(err)
+	if l := h.Attach("k", loginA, owner, nil); l != nil {
+		t.Errorf("a nil hub attached %v", l)
+	}
+	if log := h.LoginLog(loginA); log.GetLevel() != zerolog.Disabled {
+		t.Error("a nil hub logs")
 	}
 	h.Detach("k")
 	levels := map[event.Type]int{event.StateTopic: 0}
@@ -45,7 +44,7 @@ func TestNilHub(t *testing.T) {
 }
 
 func TestEventTypes(t *testing.T) {
-	h := New(Config{Enabled: true}, Deps{}, zerolog.Nop())
+	h := New(waNet, Config{Enabled: true}, Deps{}, zerolog.Nop())
 	want := []event.Type{
 		{Type: "org.matrix.msc3401.call.member", Class: event.StateEventType},
 		{Type: "m.room.member", Class: event.StateEventType},
@@ -59,8 +58,14 @@ func TestEventTypes(t *testing.T) {
 	}
 }
 
+func TestDefaultPulse(t *testing.T) {
+	if got := (Config{}).pulse(); got != DefaultRingRecipientPulse {
+		t.Errorf("default pulse %v", got)
+	}
+}
+
 func TestPowerLevels(t *testing.T) {
-	h := New(Config{Enabled: true}, Deps{}, zerolog.Nop())
+	h := New(waNet, Config{Enabled: true}, Deps{}, zerolog.Nop())
 	levels := map[event.Type]int{event.StateTopic: 0, event.StateRoomName: 0}
 	h.PowerLevels(levels)
 	want := map[event.Type]int{event.StateTopic: 0, event.StateRoomName: 0,
@@ -73,82 +78,6 @@ func TestPowerLevels(t *testing.T) {
 		if got, ok := levels[k]; !ok || got != v {
 			t.Errorf("levels[%s] = %d, %v; want %d", k.Type, got, ok, v)
 		}
-	}
-}
-
-// mawExample stands in for mautrix-whatsapp's network example config.
-const mawExample = `# Device name
-os_name: Mautrix-WhatsApp bridge
-call_start_notices: true
-`
-
-func TestConfig(t *testing.T) {
-	var cfg struct {
-		Calls Config `yaml:"calls"`
-	}
-	if err := yaml.Unmarshal([]byte(mawExample+ExampleConfig), &cfg); err != nil {
-		t.Fatal(err)
-	}
-	want := Config{RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse, HoldPauseMedia: true,
-		GroupCalls: GroupCalls{Users: []id.UserID{}}} // the example's users: []
-	if !reflect.DeepEqual(cfg.Calls, want) {
-		t.Errorf("example config = %+v, want %+v", cfg.Calls, want)
-	}
-	if got := (Config{}).pulse(); got != DefaultRingRecipientPulse {
-		t.Errorf("default pulse %v", got)
-	}
-
-	upgrader := &up.StructUpgrader{
-		SimpleUpgrader: func(h up.Helper) {
-			h.Copy(up.Str, "os_name")
-			h.Copy(up.Bool, "call_start_notices")
-			UpgradeConfig(h)
-		},
-		Base: mawExample + ExampleConfig,
-	}
-	for _, tc := range []struct {
-		name, old string
-		want      Config
-	}{
-		{"before the fork", "os_name: mine\ncall_start_notices: false\n",
-			Config{RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse, HoldPauseMedia: true}},
-		{"set", "os_name: mine\ncalls:\n    enabled: true\n    ring_recipient_pulse: 3s\n",
-			Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: 3 * time.Second, HoldPauseMedia: true}},
-		{"workaround off", "calls:\n    enabled: true\n    ring_recipient_workaround: false\n",
-			Config{Enabled: true, RingRecipientPulse: DefaultRingRecipientPulse, HoldPauseMedia: true}},
-		// A time.Duration does not decode from an integer: the example's value replaces it,
-		// so a typo in a tuning key cannot stop the bridge.
-		{"integer pulse", "calls:\n    enabled: true\n    ring_recipient_pulse: 2\n",
-			Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse, HoldPauseMedia: true}},
-		{"no pause during a hold", "calls:\n    enabled: true\n    hold_pause_media: false\n",
-			Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse}},
-		// m8-plan D65: the group switch is kept; a lone list item is one user.
-		{"group calls", "calls:\n    enabled: true\n    group_calls:\n        users: [\"@alice:hs\"]\n        multi: true\n",
-			Config{Enabled: true, RingRecipientWorkaround: true, RingRecipientPulse: DefaultRingRecipientPulse, HoldPauseMedia: true,
-				GroupCalls: GroupCalls{Users: []id.UserID{owner}, Multi: true}}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			out, err := up.DoBytes([]byte(tc.old), upgrader)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var got struct {
-				OSName string `yaml:"os_name"`
-				Calls  Config `yaml:"calls"`
-			}
-			if err := yaml.Unmarshal(out, &got); err != nil {
-				t.Fatal(err)
-			}
-			if len(tc.want.GroupCalls.Users) == 0 {
-				tc.want.GroupCalls.Users = []id.UserID{} // the example's users: []
-			}
-			if !reflect.DeepEqual(got.Calls, tc.want) || (strings.Contains(tc.old, "os_name") && got.OSName != "mine") {
-				t.Errorf("upgraded = %+v (os_name %q), want %+v\n%s", got.Calls, got.OSName, tc.want, out)
-			}
-			if !strings.Contains(string(out), "\n\n# Bridge 1:1 WhatsApp voice and video calls") {
-				t.Errorf("the calls block lost its blank line:\n%s", out)
-			}
-		})
 	}
 }
 
@@ -248,7 +177,7 @@ func TestTriggerIntent(t *testing.T) {
 	} {
 		e := newEnv(t, Config{})
 		if tc.setting != "" {
-			e.kv.set(settingPrefix+string(owner), tc.setting)
+			e.kv.set(waNet.settingKey(owner), tc.setting)
 		}
 		e.attach()
 		e.ownerCalls(roomA, tc.intent)
@@ -301,7 +230,7 @@ func TestRefusal(t *testing.T) {
 			e.l.sweeping = true
 			e.h.mu.Unlock()
 		}},
-		{"calls off", noticeCallsOff("!wa").text, func(e *env) { e.kv.set(settingPrefix+string(owner), "off") }},
+		{"calls off", noticeCallsOff("!wa").text, func(e *env) { e.kv.set(waNet.settingKey(owner), "off") }},
 		{"setting unreadable", noticeSettingUnreadable.text, func(e *env) { e.kv.err = errors.New("db down") }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -420,7 +349,7 @@ func TestAnsweredElsewhere(t *testing.T) {
 }
 
 func TestBelongsUntil(t *testing.T) {
-	h := New(Config{Enabled: true}, Deps{}, zerolog.Nop())
+	h := New(waNet, Config{Enabled: true}, Deps{}, zerolog.Nop())
 	now := time.Now()
 	for _, tc := range []struct {
 		name string
@@ -671,9 +600,9 @@ func TestInboundUnbridged(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		setup func(e *env)
-		peer  types.JID
+		peer  string
 	}{
-		{"no portal", func(*env) {}, types.NewJID("333", types.HiddenUserServer)},
+		{"no portal", func(*env) {}, "333@lid"},
 		{"busy", func(e *env) { e.l.gate.Admit() }, peerA},
 		{"resolver failure", func(e *env) { e.res.err = errors.New("db down") }, peerA},
 		{"detached", func(e *env) { e.h.Detach(e.l.key) }, peerA},
@@ -780,7 +709,7 @@ func TestMarkers(t *testing.T) {
 		t.Fatalf("markers %+v, want the new call's", ms)
 	}
 	unmarkNew()
-	if _, ok := e.kv.m[kvPrefix+string(loginA)]; ok {
+	if _, ok := e.kv.m[waNet.markersKey(loginA)]; ok {
 		t.Error("an empty marker list stays in the KV store")
 	}
 }
@@ -811,7 +740,7 @@ func TestSweep(t *testing.T) {
 			<-release
 		}
 	})
-	l := e.h.attach("gen1", loginA, e.sess)
+	l := e.h.Attach("gen1", loginA, owner, e.sess)
 	e.l = l
 	<-held
 	// Meanwhile the gate is held: an offer is not bridged, a trigger is refused.
@@ -890,7 +819,7 @@ func TestDetach(t *testing.T) {
 func TestReattach(t *testing.T) {
 	e := newEnv(t, Config{})
 	l1 := e.attach()
-	l2 := e.h.attach("gen2", loginA, e.sess) // without a Detach of gen1
+	l2 := e.h.Attach("gen2", loginA, owner, e.sess) // without a Detach of gen1
 	e.l = l2
 	e.waitSwept(l2)
 	if l1.ctx.Err() == nil {
@@ -943,7 +872,7 @@ func TestBridgedExpires(t *testing.T) {
 	leg.end("hung up by the peer")
 	e.waitCallOver(roomA)
 	e.h.mu.Lock()
-	_, kept := e.h.bridged[callKey{loginA, "CALL1"}]
+	_, kept := e.h.bridged[bridgedKey{loginA, "CALL1"}]
 	e.h.mu.Unlock()
 	if kept {
 		t.Error("the expired record was not dropped")

@@ -25,6 +25,7 @@ import (
 	"wa-rtc-bridge/pkg/internal/e2evideo"
 	"wa-rtc-bridge/pkg/media"
 	"wa-rtc-bridge/pkg/sig"
+	"wa-rtc-bridge/pkg/sigleg"
 	"wa-rtc-bridge/pkg/sigleg/sigtest"
 )
 
@@ -128,7 +129,7 @@ func (s *sigE2E) dialCams(t *testing.T, mode bridge.VideoMode) (*sigOut, *sigCam
 	t.Helper()
 	cams := newSigCams(t)
 	r := s.dialMode(t, sigtest.NetOptions{Devices: map[sig.DeviceID]sigtest.Script{
-		1: {Do: sigtest.Accept, After: sigAcceptAfter}, 3: {Do: sigtest.Ring}}}, sigOutDial, mode)
+		1: {Do: sigtest.Accept, After: sigAcceptAfter}, 3: {Do: sigtest.Ring}}}, sigleg.Network.DialTimeout, mode)
 	r.CameraOf(cams.src)
 	return r, cams
 }

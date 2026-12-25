@@ -8,6 +8,7 @@ import (
 
 	"github.com/pion/webrtc/v4"
 
+	"wa-rtc-bridge/pkg/guard"
 	"wa-rtc-bridge/pkg/lk"
 	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/media"
@@ -219,6 +220,7 @@ func (c *matrixCall) wake() {
 // a new sink an off it missed.
 func (c *matrixCall) cameras() {
 	defer c.camerasDone.Done()
+	defer guard.Recover(c.log, func() { c.finish(guard.ErrPanic.Error()) })
 	subscribed, gen, told := "", 0, true // nothing subscribed; a sink knows of no off
 	var layer layerRule
 	var check <-chan time.Time // runs from the first limitedSink on
@@ -229,16 +231,10 @@ func (c *matrixCall) cameras() {
 		case <-c.stop:
 			return
 		}
-		c.mu.Lock()
-		sid, on, fresh := c.forwarded(), !c.off, c.fresh
-		changed := sid != subscribed || sid != "" && c.pick.gen != gen
-		gen, c.fresh = c.pick.gen, false
-		limit := c.limit
-		var layers []lk.Layer
-		if sid != "" {
-			layers = c.pick.cams[c.pick.index(sid)].ev.Layers
-		}
-		c.mu.Unlock()
+		now := c.takeCamera()
+		sid, on, fresh, limit := now.sid, now.on, now.fresh, now.limit
+		changed := sid != subscribed || sid != "" && now.gen != gen
+		gen = now.gen
 		if changed {
 			layer = layerRule{}
 			if subscribed != "" {
@@ -252,7 +248,7 @@ func (c *matrixCall) cameras() {
 		}
 		if limit != nil && sid != "" {
 			was, bps := layer.low, limit()
-			if low := layer.update(layers, bps, time.Now()); low != was || changed || fresh {
+			if low := layer.update(now.layers, bps, time.Now()); low != was || changed || fresh {
 				c.lk.SetCameraLow(sid, low)
 				name := "MEDIUM"
 				if low {
@@ -275,6 +271,27 @@ func (c *matrixCall) cameras() {
 			told = on
 		}
 	}
+}
+
+// cameraNow is what cameras acts on.
+type cameraNow struct {
+	sid       string // the forwarded camera's, "" for none
+	gen       int
+	on, fresh bool // our camera is not off; there is a new sink since the last take
+	limit     func() int
+	layers    []lk.Layer
+}
+
+// takeCamera reads it under mu, which a panic here leaves unlocked for the call's end.
+func (c *matrixCall) takeCamera() cameraNow {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := cameraNow{sid: c.forwarded(), gen: c.pick.gen, on: !c.off, fresh: c.fresh, limit: c.limit}
+	c.fresh = false
+	if n.sid != "" {
+		n.layers = c.pick.cams[c.pick.index(n.sid)].ev.Layers
+	}
+	return n
 }
 
 // cameraFrame is one frame of the camera sid, on its reader's goroutine. It goes to the

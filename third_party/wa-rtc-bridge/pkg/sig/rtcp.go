@@ -80,6 +80,48 @@ func (r *rrState) senderReport(sr *rtcp.SenderReport, at time.Time) {
 	r.lsr, r.lsrAt = uint32(sr.NTPTime>>16), at
 }
 
+// now is the interarrival jitter as it stands.
+func (r *rrState) now() time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return time.Duration(r.jitter / float64(cmp.Or(r.kHz, 48)) * float64(time.Millisecond))
+}
+
+// arrivals is the read loop's note of when the peer's audio came.
+type arrivals struct {
+	last time.Time // zero before the first packet
+	base int64     // the first packet's arrival less its RTP time, in ticks
+}
+
+// take counts one packet of ticks48 that arrived at at.
+func (a *arrivals) take(s *Stats, ts uint32, ticks48 int, at time.Time) {
+	transit := at.UnixMicro()*48/1000 - int64(ts)
+	if a.last.IsZero() {
+		a.base = transit
+	} else {
+		s.ArrivalGap = max(s.ArrivalGap, at.Sub(a.last))
+	}
+	a.last = at
+	// The difference wraps with the 32-bit timestamp; fold it back.
+	delay := time.Duration(int32(transit-a.base)) * time.Millisecond / 48
+	if len(s.Frames) == 0 {
+		s.Frames = map[int]int{}
+		s.DelayMin, s.DelayMax = delay, delay
+	}
+	s.DelayMin, s.DelayMax = min(s.DelayMin, delay), max(s.DelayMax, delay)
+	s.Frames[ticks48/48]++
+}
+
+// peerReport takes what the peer reports about our audio.
+func (s *Stats) peerReport(ours uint32, reports []rtcp.ReceptionReport) {
+	for _, r := range reports {
+		if r.SSRC == ours {
+			s.PeerLoss = max(s.PeerLoss, float64(r.FractionLost)/256)
+			s.PeerJitter = max(s.PeerJitter, time.Duration(r.Jitter)*time.Millisecond/48)
+		}
+	}
+}
+
 // report is the reception report for ssrc at now, and moves the interval on; false
 // before the first packet.
 func (r *rrState) report(ssrc uint32, now time.Time) (rtcp.ReceptionReport, bool) {
@@ -179,10 +221,7 @@ func (p *pionConn) sendReports() {
 // once audio went out, its sender report, and our video's sender report from its first
 // frame on, also while the camera is off: the times stay right (media.VideoClock).
 func (p *pionConn) reports(now time.Time) []rtcp.Packet {
-	local := uint32(calleeAudioSSRC)
-	if p.cc.role == roleCaller {
-		local = callerAudioSSRC
-	}
+	local := p.localAudioSSRC()
 	var blocks []rtcp.ReceptionReport
 	if p.cc.rtcp == RTCPReceiverReports {
 		if rep, ok := p.rr.report(p.remoteAudioSSRC(), now); ok {

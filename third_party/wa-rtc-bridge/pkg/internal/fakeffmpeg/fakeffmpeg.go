@@ -79,19 +79,24 @@ func (f *Fake) Starts() [][]string {
 // kernel lists them (/proc/self/task/*/children); elsewhere it only logs.
 func NoChildren(t *testing.T) {
 	t.Helper()
-	files, _ := filepath.Glob("/proc/self/task/*/children")
-	if len(files) == 0 {
+	kids, ok := Children()
+	if !ok {
 		t.Log("no /proc/self/task/*/children: child processes not checked")
-		return
-	}
-	var kids []string
-	for _, f := range files {
-		b, _ := os.ReadFile(f)
-		kids = append(kids, strings.Fields(string(b))...)
 	}
 	if len(kids) > 0 {
 		t.Errorf("child processes after Close: %s", strings.Join(kids, " "))
 	}
+}
+
+// Children are the PIDs of this process's child processes; ok is false where the kernel does
+// not list them.
+func Children() (pids []string, ok bool) {
+	files, _ := filepath.Glob("/proc/self/task/*/children")
+	for _, f := range files {
+		b, _ := os.ReadFile(f)
+		pids = append(pids, strings.Fields(string(b))...)
+	}
+	return pids, len(files) > 0
 }
 
 func run(mode string, args []string) {

@@ -6,76 +6,91 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
-	"go.mau.fi/whatsmeow"
-	"go.mau.fi/whatsmeow/types"
 	"maunium.net/go/mautrix/id"
 
 	"wa-rtc-bridge/pkg/bridge"
+	"wa-rtc-bridge/pkg/guard"
 	"wa-rtc-bridge/pkg/logid"
-	"wa-rtc-bridge/pkg/wa"
 )
 
-// session is what a login's calls need from its WhatsApp side (*wa.Session through
-// waSession; tests fake it).
-type session interface {
+// Session is what a login's calls need from its network (pkg/waportal has WhatsApp's; the
+// tests fake it). Peers are Room.Peer's and Offer.Peer's strings.
+type Session interface {
 	Connected() bool
-	Dial(ctx context.Context, peer types.JID, video bool, log zerolog.Logger) (bridge.OutboundLeg, error)
-	// GroupCallTargets and DialGroup are wa.Session's (m8-plan D51): the members a call to
-	// group rings, read once at `!wa call`, and the voice call to them at the answer.
-	GroupCallTargets(ctx context.Context, group types.JID) ([]types.JID, error)
-	DialGroup(ctx context.Context, group types.JID, targets []types.JID, log zerolog.Logger) (bridge.OutboundLeg, error)
-	Label(ctx context.Context, peer types.JID) string  // names the contact in notices
-	LogJID(ctx context.Context, peer types.JID) string // names the contact in logs (m5-plan §10, m8-plan D56)
+	// Dial calls peer and returns once the offer went out. It calls offering with the call's
+	// ID before the offer is sent, for Bridged, if the bridge posts notices for the events of
+	// a call it placed: the far side may end the call before Dial returns.
+	// Its error reaches the log and a notice in the room: it names nobody (logid.Mask).
+	Dial(ctx context.Context, peer string, video bool, offering func(callID string), log zerolog.Logger) (
+		bridge.OutboundLeg, error)
+	Label(ctx context.Context, peer string) string   // names the contact in notices
+	LogPeer(ctx context.Context, peer string) string // names the contact in logs (m5-plan §10, m8-plan D56)
 }
 
-// login is one attached generation of a login: a WhatsApp client from LoadUserLogin
-// until its Disconnect.
+// GroupSession is a Session that can call groups (m8-plan D51): WhatsApp's.
+type GroupSession interface {
+	Session
+	// GroupCallTargets are the members a call to group rings, read once at the command.
+	GroupCallTargets(ctx context.Context, group string) ([]string, error)
+	// DialGroup calls targets, GroupCallTargets' answer for group, at the answer.
+	DialGroup(ctx context.Context, group string, targets []string, video bool, log zerolog.Logger) (bridge.OutboundLeg, error)
+	// IsGroupCall reports whether DialGroup places a group call to targets, not a 1:1 call.
+	IsGroupCall(targets []string) bool
+	MaxGroupTargets() int // the most targets DialGroup can call
+}
+
+// Switched is a Session with something to start and stop as its owner's calls are switched
+// on and off (Signal's; SD73).
+type Switched interface {
+	Session
+	// SetCallsOn says whether the calls of l's owner are on: once after Attach, and after
+	// every `calls` command, so possibly the same again. Until the first call they are off.
+	// It must not wait for the network: Attach's caller may hold locks, and the next
+	// SetCallsOn waits for this one. l is Attach's result, for Offer; its calls end with
+	// Detach, after which SetCallsOn is not called again.
+	SetCallsOn(l *Login, on bool)
+}
+
+// Login is an attached login, for Offer.
+type Login = login
+
+// login is one attached generation of a login: a client from LoadUserLogin until its
+// Disconnect.
 type login struct {
 	key    any // the glue's handle of this generation
 	login  LoginKey
-	sess   session
-	gate   bridge.Gate // one call at a time per WhatsApp session (P6)
+	owner  id.UserID // the login's Matrix user, whose setting counts
+	sess   Session
+	gate   bridge.Gate // one call at a time per login (P6)
 	ctx    context.Context
-	cancel context.CancelFunc // Detach: ends the calls and the sweep
-	wg     sync.WaitGroup     // the calls and the sweep
+	cancel context.CancelFunc // Detach: ends all of wg
+	wg     sync.WaitGroup     // the calls, the sweep and tellSwitched
 	log    zerolog.Logger
 	// sweeping: the startup sweep holds the gate. Guarded by Hub.mu, as is the
 	// release of the gate it holds, so a refusal can say why.
 	sweeping bool
+	changed  chan struct{} // the owner's setting was stored anew (tellSwitched); holds one
 }
 
-// Attach attaches the call layer to the login's new WhatsApp client, which must not be
-// connected yet, and sweeps the memberships the previous run of this login left (in the
-// background, holding the login's gate, at most SweepTimeout). key identifies this
-// generation for Detach (the glue passes its *WhatsAppClient). Call it before
-// mautrix-whatsapp registers its event handler, so meowcaller sees every call stanza.
-func (h *Hub) Attach(key any, lk LoginKey, cli *whatsmeow.Client) error {
+// LoginLog is the logger of lk's calls. It names the login by its logid.Hash: a
+// mautrix login ID names the account, WhatsApp's by its phone number (m5-plan §10).
+func (h *Hub) LoginLog(lk LoginKey) zerolog.Logger {
 	if h == nil {
-		return nil
+		return zerolog.Nop()
 	}
-	log := h.loginLog(lk)
-	s, err := wa.Attach(cli, log)
-	if err != nil {
-		return err
-	}
-	l := h.attach(key, lk, waSession{s})
-	s.OnIncomingCall(func(o wa.Offer) {
-		h.offer(l, offer{callID: o.Call.ID(), chat: o.Chat(), video: o.Call.IsVideo(), at: o.At,
-			newLeg: func(log zerolog.Logger) inboundLeg { return s.NewLeg(o.Call, wa.DefaultRing, log) }})
-	})
-	log.Info().Msg("meowcaller attached")
-	return nil
-}
-
-// loginLog is the logger of lk's calls. It names the login by its logid.Hash: a
-// mautrix-whatsapp login ID is the account's phone number (m5-plan §10).
-func (h *Hub) loginLog(lk LoginKey) zerolog.Logger {
 	return h.log.With().Str("login", logid.Hash(string(lk))).Logger()
 }
 
-// attach makes sess login's current generation and starts its sweep. A generation still
-// attached under the same login (bridgev2 always disconnects first) is detached first.
-func (h *Hub) attach(key any, lk LoginKey, sess session) *login {
+// Attach makes sess lk's current generation, for the new client of lk, a login of owner, which must not be
+// connected yet, and sweeps the memberships the previous run of this login left (in the
+// background, holding the login's gate, at most SweepTimeout). key identifies the
+// generation for Detach (the glue passes its client). A generation still attached under
+// the same login (bridgev2 always disconnects first) is detached first. The network's
+// code calls it and then hands its incoming calls to Offer. Nil on a nil Hub.
+func (h *Hub) Attach(key any, lk LoginKey, owner id.UserID, sess Session) *Login {
+	if h == nil {
+		return nil
+	}
 	h.mu.Lock()
 	old := h.current[lk]
 	if old == nil {
@@ -86,20 +101,23 @@ func (h *Hub) attach(key any, lk LoginKey, sess session) *login {
 		old.log.Warn().Msg("attaching a login that is still attached: detaching the old generation first")
 		h.detach(old)
 	}
-	l := &login{key: key, login: lk, sess: sess, log: h.loginLog(lk)}
+	l := &login{key: key, login: lk, owner: owner, sess: sess, log: h.LoginLog(lk), changed: make(chan struct{}, 1)}
 	l.ctx, l.cancel = context.WithCancel(context.Background())
 	l.gate.Admit() // for the sweep, which releases it
 	l.sweeping = true
 	l.wg.Add(1)
 	h.mu.Lock()
 	h.logins[key], h.current[lk] = l, l
+	if sess, ok := sess.(Switched); ok { // under h.mu: before a Detach waits for l.wg
+		l.wg.Go(func() { h.tellSwitched(l, sess) })
+	}
 	h.mu.Unlock()
 	go h.sweep(l)
 	return l
 }
 
 // Detach ends the calls of the login generation key, for the glue's Disconnect hook:
-// the call's context is cancelled, so the core hangs up WhatsApp first, then leaves the
+// the call's context is cancelled, so the core hangs up the far side first, then leaves the
 // Matrix call and posts the end notice. It waits at most DetachTimeout (bridgev2 gives
 // the whole Disconnect 5 s); a membership whose leave is cut off is cleared by its
 // delayed leave. An unknown or already detached key is a no-op.
@@ -141,6 +159,7 @@ func (h *Hub) detach(l *login) {
 // now would join on the very state key being emptied. A failure costs one notice per room: a
 // group call leaves up to 32 memberships in one.
 func (h *Hub) sweep(l *login) {
+	defer guard.Recover(l.log, nil)
 	defer l.wg.Done()
 	defer func() {
 		h.mu.Lock()
@@ -176,44 +195,11 @@ func (h *Hub) sweep(l *login) {
 			log.Warn().Err(err).Msg("clearing a call membership left over from the last run failed")
 			if !noticed[m.Room] {
 				noticed[m.Room] = true
-				h.botNotice(context.WithoutCancel(ctx), m.Room, noticeSweepFailed(err.Error()), log)
+				h.botNotice(context.WithoutCancel(ctx), m.Room, h.net.noticeSweepFailed(err.Error()), log)
 			}
 		case cleared:
 			log.Info().Msg("cleared a call membership left over from the last run")
 		}
 		h.unmark(l, m.ID)
 	}
-}
-
-// waSession is a *wa.Session as a session.
-type waSession struct{ s *wa.Session }
-
-func (w waSession) Connected() bool { return w.s.WA.IsConnected() && w.s.WA.IsLoggedIn() }
-
-func (w waSession) Dial(ctx context.Context, peer types.JID, video bool, log zerolog.Logger) (bridge.OutboundLeg, error) {
-	leg, err := w.s.Dial(ctx, peer, video, log)
-	if err != nil {
-		return nil, err // not leg: a typed nil would read as a leg
-	}
-	return leg, nil
-}
-
-func (w waSession) GroupCallTargets(ctx context.Context, group types.JID) ([]types.JID, error) {
-	return w.s.GroupCallTargets(ctx, group)
-}
-
-func (w waSession) DialGroup(ctx context.Context, group types.JID, targets []types.JID,
-	log zerolog.Logger) (bridge.OutboundLeg, error) {
-	leg, err := w.s.DialGroup(ctx, group, targets, log)
-	if err != nil {
-		return nil, err // as Dial's
-	}
-	return leg, nil
-}
-
-func (w waSession) Label(ctx context.Context, peer types.JID) string { return w.s.Label(ctx, peer, "") }
-
-// LogJID names the contact (the account, not the device) as wa.Session.LogJID does.
-func (w waSession) LogJID(ctx context.Context, peer types.JID) string {
-	return w.s.LogJID(ctx, peer.ToNonAD())
 }

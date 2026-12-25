@@ -11,6 +11,7 @@ import (
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
+	"wa-rtc-bridge/pkg/guard"
 	"wa-rtc-bridge/pkg/lk"
 	"wa-rtc-bridge/pkg/logid"
 	"wa-rtc-bridge/pkg/matrix/rtc"
@@ -112,7 +113,6 @@ func OutgoingVideo(intent rtc.Intent) VideoMode {
 type CallOptions struct {
 	Peer           string        // the far side for the notices, e.g. "Alice (+49…)"
 	RingTimeout    time.Duration // default MaxRingTimeout; also the notification lifetime
-	DialTimeout    time.Duration // outbound: how long the far side rings; default DefaultDialTimeout
 	SilenceWarn    time.Duration // default 10 s
 	NoMediaTimeout time.Duration // default 30 s
 	MaxDuration    time.Duration // default MaxCallDuration
@@ -164,7 +164,6 @@ func (o *CallOptions) defaults() {
 		}
 	}
 	set(&o.RingTimeout, MaxRingTimeout)
-	set(&o.DialTimeout, DefaultDialTimeout)
 	set(&o.SilenceWarn, 10*time.Second)
 	set(&o.NoMediaTimeout, 30*time.Second)
 	set(&o.MaxDuration, MaxCallDuration)
@@ -262,6 +261,7 @@ type callState struct {
 	farDone  <-chan struct{} // far's Done; nil while there is no leg
 	ready    <-chan struct{} // far's Ready; nil while there is no leg and once seen
 	accepted <-chan struct{} // outbound's accept; nil inbound and once seen
+	sounded  bool            // the far side's first sound in our Matrix track is logged
 
 	notification id.EventID                // our ring, "" if none was sent
 	members      map[string]rtc.CallMember // others' call.member state: state key → the newest event seen
@@ -370,18 +370,29 @@ func (r *callState) run(start string, events <-chan *event.Event, setup func() b
 	if !r.o.NoStartNotice {
 		r.notice(r.ctx, "start", start)
 	}
-	if setup() {
-		r.loop(events)
-	}
-	// Every way out of setup and loop has decided the result.
+	r.guarded(func() {
+		if setup() {
+			r.loop(events)
+		}
+	})
+	// Every way out of setup and loop has decided the result, a panic too.
 	if r.o.BeforeTeardown != nil {
-		r.o.BeforeTeardown(r.out)
+		r.guarded(func() { r.o.BeforeTeardown(r.out) })
 	}
 	r.teardown()
-	kind, text := r.dir.endNotice()
-	r.notice(context.WithoutCancel(r.ctx), kind, text)
-	r.over()
+	r.guarded(func() {
+		kind, text := r.dir.endNotice()
+		r.notice(context.WithoutCancel(r.ctx), kind, text)
+	})
+	r.guarded(r.over)
 	return r.out
+}
+
+// guarded runs f, whose panic ends the call as failed, unless it has a result: whatever
+// panics, both legs are still hung up (SD82).
+func (r *callState) guarded(f func()) {
+	defer guard.Recover(r.log, func() { r.end(Failed, guard.ErrPanic.Error(), guard.ErrPanic) })
+	f()
 }
 
 // over logs the call over line, the call log (m5-plan §10): the result, the latencies
@@ -420,7 +431,8 @@ func (r *callState) over() {
 		Int("rejoins", t.rejoins)
 	if p := t.tiles; p != (TileStats{}) {
 		e.Int("tiles_opened", p.Opened).Int("tiles_most", p.Most).Int("tiles_failed", p.Failed).
-			Int("tiles_lost", p.Lost).Int("tiles_no_ghost", p.NoGhost).Int("tiles_own_hides", t.hides)
+			Int("tiles_lost", p.Lost).Int("tiles_no_ghost", p.NoGhost).Int("tiles_own_hides", t.hides).
+			Int("tiles_cameras", p.Cameras).Int("tiles_cameras_waited", p.Waited)
 	}
 	v := t.video
 	e.Bool("lk_camera_published", v.lkPublished).Bool("lk_camera_bound", v.lkBound)
@@ -835,6 +847,7 @@ func (r *callState) stats(now time.Time) Stats {
 	}
 	if r.call != nil {
 		s.Matrix = r.call.Stats()
+		r.firstSound(s.Matrix.FirstSound)
 	}
 	for _, t := range s.Matrix.LK.Tracks {
 		r.totals.lkPackets += t.Packets
@@ -851,22 +864,36 @@ func (r *callState) stats(now time.Time) Stats {
 	return s
 }
 
+// firstSound logs once when the far side's first sound went into our Matrix track: with the
+// far leg's own lines it shows on which side of the bridge a call's start went missing.
+func (r *callState) firstSound(at time.Time) {
+	if r.sounded || !r.answered() || at.IsZero() {
+		return
+	}
+	r.sounded = true
+	r.log.Info().Float64("after_answer_s", at.Sub(r.out.Answered).Seconds()).Float64("after_join_s", at.Sub(r.out.FirstJoin).Seconds()).
+		Bool("track_bound", !r.out.Bound.IsZero() && r.out.Bound.Before(at)).
+		Msg("first sound from " + r.o.Network.Name + " written to our Matrix track")
+}
+
 // teardown ends what the result says must end: an answered WhatsApp leg is hung up,
 // an unanswered one is the direction's business (leave). The Matrix call is always
 // hung up, also after LiveKit disconnected by itself, so the membership is left.
 func (r *callState) teardown() {
 	reason := r.out.Reason
-	switch {
-	case r.far == nil:
-	case !r.answered():
-		r.dir.leave(reason)
-	default:
-		r.hangupFar(reason)
-	}
+	r.guarded(func() {
+		switch {
+		case r.far == nil:
+		case !r.answered():
+			r.dir.leave(reason)
+		default:
+			r.hangupFar(reason)
+		}
+	})
 	if r.call != nil {
-		r.call.Hangup(reason)
+		r.guarded(func() { r.call.Hangup(reason) })
 	}
-	r.stats(time.Now())
+	r.guarded(func() { r.stats(time.Now()) })
 }
 
 // hangupFar hangs up the far leg unless it has ended already.
