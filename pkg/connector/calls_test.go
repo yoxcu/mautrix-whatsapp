@@ -29,6 +29,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/rs/zerolog"
 	up "go.mau.fi/util/configupgrade"
@@ -753,6 +754,54 @@ func TestResolverInbound(t *testing.T) {
 	}
 	if _, err := r.Inbound(ctx, "nobody", f.group); err == nil || errors.Is(err, portal.ErrNoPortal) {
 		t.Errorf("a login that is not loaded is %v", err)
+	}
+}
+
+// TestCallNoticeAsksThisLogin: two logins get the same group call, one of them bridges it.
+// handleWACallStart posts no notice for that one and posts the other's. With the bridge
+// shutting down, a notice cannot be queued, which is what it then returns.
+func TestCallNoticeAsksThisLogin(t *testing.T) {
+	f := newResolverFixture(t, portal.Config{Enabled: true})
+	f.wa.Config.CallStartNotices = true
+	f.wa.Bridge.Config.SplitPortals = true
+	ctx, shutdown := context.WithCancel(context.Background())
+	shutdown()
+	f.wa.Bridge.BackgroundCtx = ctx
+
+	// The hub's record of an admitted call (Hub.bridged), which its own tests check.
+	records := reflect.ValueOf(f.wa.calls).Elem().FieldByName("bridged")
+	records = reflect.NewAt(records.Type(), unsafe.Pointer(records.UnsafeAddr())).Elem()
+	exported := func(v reflect.Value, name string) reflect.Value {
+		field := v.FieldByName(name)
+		return reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem()
+	}
+	key, record := reflect.New(records.Type().Key()).Elem(), reflect.New(records.Type().Elem().Elem())
+	exported(key, "login").SetString(string(f.bob))
+	exported(key, "callID").SetString("CALL1")
+	exported(record.Elem(), "at").Set(reflect.ValueOf(time.Now()))
+	records.SetMapIndex(key, record)
+
+	group, caller := types.NewJID("120363000000000003", types.GroupServer), types.NewJID("100000000000009", types.HiddenUserServer)
+	logins := 0
+	for _, ul := range f.wa.Bridge.GetAllCachedUserLogins() {
+		w, ok := ul.Client.(*WhatsAppClient)
+		if !ok {
+			t.Fatalf("%s has no client", ul.UserMXID)
+		}
+		logins++
+		for _, call := range []string{"CALL1", "CALL2"} {
+			quiet := w.handleWACallStart(context.Background(), group, caller, types.EmptyJID, call, "", time.Now())
+			if want := ul.ID == f.bob && call == "CALL1"; quiet != want {
+				t.Errorf("%s, %s: no notice %v, want %v", ul.UserMXID, call, quiet, want)
+			}
+		}
+		w.Disconnect()
+	}
+	if logins != 2 {
+		t.Errorf("%d logins, want bob's and alice's", logins)
+	}
+	if got := len(f.logs.lines(t, "Failed to get portal to handle remote event")); got != 3 {
+		t.Errorf("%d notices were tried, want 3", got)
 	}
 }
 
