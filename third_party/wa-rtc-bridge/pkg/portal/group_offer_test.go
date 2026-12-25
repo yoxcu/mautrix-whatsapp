@@ -214,7 +214,7 @@ func TestGroupOfferNoAnswer(t *testing.T) {
 		why   bridge.NotRung // "": it rings
 	}{
 		{"you are in the call", inCall, bridge.AlreadyInCall},
-		{"your client may rejoin", late(true), notRungLost},
+		{"your client may rejoin", late(true), notRungRejoin},
 		{"the call cannot be read", func(e *env) {
 			e.hs.setHold(func(r hsReq) {
 				if r.Method == http.MethodGet && r.Path == "v3/rooms/"+string(roomG)+"/state" {
@@ -222,6 +222,13 @@ func TestGroupOfferNoAnswer(t *testing.T) {
 				}
 			})
 		}, notRungUnreadable},
+		{"you left it a moment ago", func(e *env) { e.ownerLeaves(roomG) }, notRungRejoin},
+		{"you left longer ago", func(e *env) {
+			e.h.t.lateRejoin = time.Millisecond
+			e.ownerLeaves(roomG)
+			time.Sleep(5 * time.Millisecond)
+		}, ""},
+		{"carol left", func(e *env) { e.h.OnEvent(context.Background(), member(roomG, carol, "CDEV", false, 0)) }, ""},
 		{"a late answer may come", late(false), ""},
 		{"carol is in the call", func(e *env) { e.joins(roomG, carol, "CDEV") }, ""},
 	} {
@@ -289,6 +296,103 @@ func TestGroupOfferAgain(t *testing.T) {
 	e.l.gate.Release()
 	if e.h.Bridged(loginA, "CALL1") {
 		t.Error("an offer that is not bridged keeps the old record")
+	}
+}
+
+// Hanging up in the call is no loss: the next call rings at once, also after a second leave
+// event. A leave after the call ended may be one.
+func TestGroupOfferAfterYouLeft(t *testing.T) {
+	e := newGroupEnv(t, groupCalls(true), false)
+	e.incoming(e.l, "CALL1", groupG, false)
+	e.waitRings(t, 1)
+	e.ownerJoins(roomG)
+	e.ownerLeaves(roomG)
+	e.botNotices(t, 1)
+	e.ownerLeaves(roomG)
+
+	leg := e.incoming(e.l, "CALL2", groupG, false)
+	e.waitRings(t, 2)
+	e.ownerJoins(roomG)
+	waitFor(t, "the answer", func() bool { return slices.Contains(leg.calls(), "answer") })
+	leg.end("group_call_ended")
+	e.botNotices(t, 2)
+	e.ownerLeaves(roomG)
+
+	leg = e.incoming(e.l, "CALL3", groupG, false)
+	if got := e.botNotices(t, 3)[2]; got != useYourPhone+string(notRungRejoin) {
+		t.Errorf("notice %q", got)
+	}
+	e.ownerJoins(roomG) // the rejoin
+	if got := leg.calls(); e.rings() != 2 || slices.Contains(got, "answer") {
+		t.Errorf("%d rings, the leg got %q", e.rings(), got)
+	}
+}
+
+// Once the ring is over the call is not live any more, though our side takes a while to
+// leave the room: offered again meanwhile it is not bridged, so mautrix-whatsapp says
+// something. An answered one stays ours to the end.
+func TestGroupOfferAgainDuringTheTeardown(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		peer     types.JID
+		answered bool
+	}{{"unanswered", groupG, false}, {"answered", groupG, true}, {"a contact's", peerA, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newGroupEnv(t, groupCalls(true), false)
+			room := roomG
+			if tc.peer == peerA {
+				room = roomA
+			}
+			hanging, release := make(chan struct{}), make(chan struct{})
+			e.hangup = func() { close(hanging); <-release }
+			leg := e.incoming(e.l, "CALL1", tc.peer, false)
+			rung(t, e.ghostJoined(t))
+			if tc.answered {
+				e.ownerJoins(room)
+				waitFor(t, "the answer", func() bool { return slices.Contains(leg.calls(), "answer") })
+			}
+			leg.end("group_call_ended")
+			<-hanging
+			if !e.h.Bridged(loginA, "CALL1") {
+				t.Error("the ended call got mautrix-whatsapp's notice too")
+			}
+			e.incoming(e.l, "CALL1", tc.peer, false)
+			if got := e.h.Bridged(loginA, "CALL1"); got != tc.answered {
+				t.Errorf("offered again: bridged %v, want %v", got, tc.answered)
+			}
+			close(release)
+			e.waitCallOver(room)
+		})
+	}
+}
+
+// You join the room's Element call while the ring's request is under way: no answer. A room
+// that cannot be rung ends the call at once, with a word, and frees the login.
+func TestGroupOfferRingRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fails bool
+		why   bridge.NotRung
+	}{{"a join meanwhile", false, bridge.AlreadyInCall}, {"it fails", true, bridge.RingFailed}} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newGroupEnv(t, groupCalls(true), false)
+			e.hs.setHold(func(r hsReq) {
+				if r.Method != http.MethodPut || !strings.Contains(r.Path, rtc.NotificationType) {
+					return
+				}
+				if tc.fails {
+					panic(http.ErrAbortHandler)
+				}
+				e.h.OnEvent(context.Background(), member(roomG, owner, "DEV", true, 0))
+			})
+			leg := e.incoming(e.l, "CALL1", groupG, false)
+			if got := e.botNotices(t, 1)[0]; got != useYourPhone+string(tc.why)+". "+groupLeaveHint {
+				t.Errorf("notice %q", got)
+			}
+			if got := leg.calls(); !slices.Equal(got, []string{"drop"}) {
+				t.Errorf("the leg got %q", got)
+			}
+		})
 	}
 }
 

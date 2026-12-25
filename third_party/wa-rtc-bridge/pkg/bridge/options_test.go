@@ -386,7 +386,7 @@ func TestMatrixErrorsMasked(t *testing.T) {
 		set  func(r *run)
 	}{
 		{"posting the notice failed", func(r *run) { r.room.noticeErr = refused }},
-		{"ringing the room failed; waiting for a joiner until the ring timeout", func(r *run) { r.call.ringErr = refused }},
+		{"ringing the room failed", func(r *run) { r.call.ringErr = refused }},
 		{"reading who is in the call failed; waiting for joins", func(r *run) { r.call.presentErr = refused }},
 		{"", func(r *run) { r.room.joinErr = refused }},
 		{"", func(r *run) { r.call.connectErr = refused }},

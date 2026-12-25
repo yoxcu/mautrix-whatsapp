@@ -221,6 +221,18 @@ func (h *Hub) callerJoined(room Room, since time.Time) bool {
 	return false
 }
 
+// callerLeft reports whether a membership of one of the group portal room's callers ended
+// after since, while no call of ours ran there. h.mu must be held.
+func (h *Hub) callerLeft(room Room, since time.Time) bool {
+	callers := room.callers()
+	for _, m := range h.members[room.ID] {
+		if m.left.After(since) && callers(m.sender) {
+			return true
+		}
+	}
+	return false
+}
+
 // groupTargets are `!wa call`'s checks in the group portal room that ask WhatsApp or the
 // homeserver, after CallCommand's local ones (D65's list, then commandRefusal's: the room's
 // call, a late answer, the setting, the login on l connected, the sweep); none of them

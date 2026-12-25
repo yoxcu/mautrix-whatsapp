@@ -1,7 +1,7 @@
 # Vendored meowcaller
 
 - Upstream: https://github.com/purpshell/meowcaller at `c48c3e2a243c672c942cbf0c941d14161720d540` (MIT, see LICENSE).
-- Vendored from the source clone at `4660189ea56bc3d16652836e838a89f00799d99b`, upstream plus our commits on its `wa-rtc-bridge-answer` branch:
+- Vendored from the source clone at `be10f8466bb2c8ee426b9b8d2e45e9e2444935ee`, upstream plus our commits on its `wa-rtc-bridge-answer` branch:
   - `b614031` Video: RTP timestamp on participant frames, RequestPeerKeyframe
   - `2394f30` Video: a state stanza without device_orientation reports -1
   - `43ca298` M8 S1a: an unanswered incoming group call starts no media and no rekey
@@ -31,6 +31,8 @@
   - `ed2c524` Call.SetMediaPaused: stop and resume all media we send
   - `3f87ef8` signaling: one reader for a group call's relay, device identity in enc_rekey
   - `4660189` engine: answer a group call that others started
+  - `addadc8` group keys: one device's encryption holds up no other, and we key a call only as its member
+  - `be10f84` group media: a relay replaced during the first dial does not end the call
 - Changes: imports `github.com/polymorfa/hypermeow` → `go.mau.fi/whatsmeow` (v0.0.0-20261026125351-1fbae988179a);
   examples, audio/malgo, docs, datasheets and diag browser tooling dropped.
 - Regenerate with `scripts/vendor-meowcaller.sh`; do not edit by hand. Fixes (PRs #26/#43/#49)

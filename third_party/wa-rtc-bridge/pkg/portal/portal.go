@@ -302,6 +302,9 @@ type seenMember struct {
 	ts     int64 // origin_server_ts (ms)
 	sender id.UserID
 	at     time.Time // when the hub got it: D50's check at the admission (m8-plan)
+	// left is when the hub saw it end, if no call of ours ran in the room then: the
+	// outcome of one that did says whether its human hung up (Hub.belongsUntil).
+	left time.Time
 }
 
 // roomState is what a room has going on: a call, and the pending decline of an outgoing

@@ -45,8 +45,8 @@ type callKey struct {
 // bridgedCall is what is kept of an incoming call that was bridged (Hub.bridged).
 type bridgedCall struct {
 	at     time.Time // when it was admitted
-	live   bool      // it still runs here; guarded by Hub.mu, as at
-	notice string    // the last notice about it (portalRoom.Notice), by the call's goroutine while live
+	live   bool      // it still rings or is answered here; guarded by Hub.mu, as at
+	notice string    // the last notice about it (portalRoom.Notice), by the call's goroutine until callOver
 }
 
 // offer decides an incoming call synchronously, inside meowcaller's handler and so
@@ -54,8 +54,8 @@ type bridgedCall struct {
 // is recorded for Bridged before this returns. Not bridged: no portal, a group call that
 // groupOfferRefusal refuses, the owner's call setting off (or unreadable), a refusing gate
 // (busy, the startup sweep), a detached login. WhatsApp may offer a call again after we
-// stopped ringing: if that offer is not bridged, the call is forgotten, so it gets the
-// notice.
+// stopped ringing: if that offer is not bridged, also because our side of the first ring is
+// still ending, the call is forgotten, so it gets the notice.
 func (h *Hub) offer(l *login, o offer) {
 	log := h.log.With().Str("direction", "inbound").Str("call_id", o.callID).
 		Str("peer_jid", l.sess.LogJID(l.ctx, o.chat)).Logger()
@@ -141,8 +141,8 @@ func (h *Hub) groupOfferRefusal(room Room, video bool) string {
 
 // runInbound runs an admitted incoming call as the room's identity. In a group portal only
 // a join after the ring is the answer (portalRoom.mayRing, RingFirst), and a call we stop
-// ringing for is dropped: WhatsApp may offer it again, and that is a new ring. A contact's
-// call stays known until WhatsApp ends it (D7).
+// ringing for is dropped at once: WhatsApp may offer it again, and that is a new ring. A
+// contact's call stays known to meowcaller until WhatsApp ends it (D7).
 func (h *Hub) runInbound(l *login, room Room, c *activeCall, leg inboundLeg, video bridge.VideoMode, log zerolog.Logger) {
 	defer l.wg.Done()
 	pr := &portalRoom{h: h, l: l, room: room, log: log, offer: c.offer}
@@ -151,10 +151,18 @@ func (h *Hub) runInbound(l *login, room Room, c *activeCall, leg inboundLeg, vid
 	defer pr.unmarkCall()
 	o := h.callOptions(room.label(l.ctx, l.sess), video, log)
 	o.RingFirst = room.group()
-	out = bridge.RunInbound(l.ctx, leg, pr, c.events, o)
-	if room.group() && out.Answered.IsZero() {
-		leg.EndLocally("no longer offered here")
+	o.BeforeTeardown = func(out bridge.Outcome) {
+		if !out.Answered.IsZero() {
+			return
+		}
+		h.mu.Lock()
+		c.offer.live = false
+		h.mu.Unlock()
+		if room.group() {
+			leg.EndLocally("no longer offered here")
+		}
 	}
+	out = bridge.RunInbound(l.ctx, leg, pr, c.events, o)
 }
 
 // callOptions are the core's options of a call in either direction.
@@ -432,15 +440,18 @@ func (r *portalRoom) JoinCall(ctx context.Context, video bridge.VideoMode) (brid
 
 // mayRing is nil, or the bridge.NotRung of an incoming group call: a join that is no answer
 // to its ring would open your microphone to the group (D76). You are in the room's Element
-// call already, or that cannot be read; or your connection was lost in the last call here,
-// and your client may rejoin by itself (D75). The core looks again right before the ring
-// (bridge.CallOptions.RingFirst).
+// call already, or that cannot be read; or your client may rejoin it by itself: your
+// connection was lost in the last call here (D75), or you left the Element call after that
+// one, which looks the same whether you or your network did it. The core looks again right
+// before the ring (bridge.CallOptions.RingFirst).
 func (r *portalRoom) mayRing(ctx context.Context) error {
+	now := time.Now()
 	r.h.mu.Lock()
 	late := r.h.late[r.room.ID]
+	rejoin := late.rejoin && late.open(now) || r.h.callerLeft(r.room, now.Add(-r.h.t.lateRejoin))
 	r.h.mu.Unlock()
-	if late.rejoin && late.open(time.Now()) {
-		return notRungLost
+	if rejoin {
+		return notRungRejoin
 	}
 	switch in, _, err := r.h.callerInCall(ctx, r.room, r.log); {
 	case err != nil:
@@ -453,8 +464,8 @@ func (r *portalRoom) mayRing(ctx context.Context) error {
 
 // mayRing's other reasons.
 const (
-	notRungLost bridge.NotRung = "your connection was lost in the last call here, and Element may still rejoin it " +
-		"by itself"
+	notRungRejoin bridge.NotRung = "you left this room's Element call, or lost the connection to it, less than a " +
+		"minute ago, and Element may still rejoin it by itself"
 	notRungUnreadable bridge.NotRung = "this room's Element call could not be read"
 )
 

@@ -192,6 +192,7 @@ type fakeCall struct {
 	ringErr    error
 	connectErr error
 	connect    func(ctx context.Context) // runs inside ConnectMedia, if set
+	ring       func()                    // runs inside Ring, if set
 	codec      media.VideoCodec          // ConnectMedia's
 	noMembers  bool                      // Ring finds nobody to ring
 	service    []id.UserID               // not For
@@ -264,6 +265,9 @@ func (c *fakeCall) ConnectMedia(ctx context.Context, codec media.VideoCodec) err
 }
 func (c *fakeCall) Ring(_ context.Context, lifetime time.Duration) (id.EventID, error) {
 	c.step("ring")
+	if c.ring != nil {
+		c.ring()
+	}
 	c.rang <- lifetime
 	if c.ringErr != nil || c.noMembers {
 		return "", c.ringErr
@@ -1042,8 +1046,8 @@ func TestMinSec(t *testing.T) {
 
 // With RingFirst (an incoming group call, D76) only a join after our ring is the answer.
 // Someone in the Matrix call before that, by the snapshot or by an event that came while we
-// joined, ends the call unrung and unanswered, with a notice that says so; so does a join
-// after a ring that failed, and a room that refuses to be rung.
+// joined or while the ring was under way, ends the call unanswered, with a notice that says
+// so; so do, at once, a ring that failed or found nobody, and a room that refuses to be rung.
 func TestRingFirst(t *testing.T) {
 	present := map[string]rtc.CallMember{key1: {Sender: alice, Active: true}}
 	const refused = "Incoming WhatsApp call from Alice (+491). Use the WhatsApp app to answer: "
@@ -1063,8 +1067,11 @@ func TestRingFirst(t *testing.T) {
 			r.room.join = func(context.Context) { r.events <- left(alice, key1) }
 		}, rings: true, after: true},
 		{name: "answers the ring", setup: func(*run) {}, rings: true, after: true},
-		{name: "joins without a ring", setup: func(r *run) { r.call.ringErr = errors.New("no") }, rings: true, after: true,
-			why: AlreadyInCall},
+		{name: "joins while the ring is under way", setup: func(r *run) {
+			r.call.ring = func() { r.events <- joined(alice, key1) }
+		}, rings: true, why: AlreadyInCall},
+		{name: "the ring fails", setup: func(r *run) { r.call.ringErr = errors.New("no") }, rings: true, why: RingFailed},
+		{name: "nobody to ring", setup: func(r *run) { r.call.noMembers = true }, rings: true, why: RingFailed},
 		{name: "the room refuses", setup: func(r *run) { r.room.joinErr = fmt.Errorf("portal: %w", NotRung("so there")) },
 			why: "so there"},
 	} {
@@ -1088,11 +1095,17 @@ func TestRingFirst(t *testing.T) {
 			}
 			got := r.wait(t)
 			check(t, got, Missed, string(tc.why))
+			if took := got.Ended.Sub(got.Joining); took > time.Second {
+				t.Errorf("ended after %s", took)
+			}
 			if steps := r.call.setup(); !tc.rings && len(steps) != 0 {
 				t.Errorf("before the ring: %q", steps)
 			}
-			if slices.Contains(r.wa.calls(), "answer") || !got.Rang.IsZero() {
-				t.Errorf("the leg got %q, rang %v", r.wa.calls(), got.Rang)
+			if slices.Contains(r.wa.calls(), "answer") {
+				t.Errorf("the leg got %q", r.wa.calls())
+			}
+			if rang := tc.rings && tc.why != RingFailed; got.Rang.IsZero() == rang {
+				t.Errorf("rang %v, want %v", got.Rang, rang)
 			}
 			if n := r.room.posted(); n[len(n)-1] != refused+string(tc.why) {
 				t.Errorf("notices %q", n)

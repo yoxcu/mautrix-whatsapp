@@ -239,12 +239,7 @@ func (e *e2eEnv) testOfferUnanswered(t *testing.T, x *e2eHub, callID, want strin
 func (e *e2eEnv) testOfferRungOut(t *testing.T, x *e2eHub) {
 	g := e.rooms["G"]
 	x.h.t.ring, x.h.t.lateAnswer = 5*time.Second, LateAnswerWindow // read by the call's goroutine, started after this
-	defer func() {
-		x.h.t.ring, x.h.t.lateAnswer = bridge.MaxRingTimeout, e2eLateAnswer
-		x.h.mu.Lock()
-		delete(x.h.late, g.ID)
-		x.h.mu.Unlock()
-	}()
+	defer func() { x.h.t.ring, x.h.t.lateAnswer = bridge.MaxRingTimeout, e2eLateAnswer }()
 	e.testOfferUnanswered(t, x, "E2E-O-OUT", "Missed WhatsApp call from ", []string{"drop"},
 		func(*tilesRun, e2eRing) {}) // waits for the end
 	late := time.Now()
@@ -260,12 +255,13 @@ func (e *e2eEnv) testOfferRungOut(t *testing.T, x *e2eHub) {
 	if j := e.memberJoins(t, g.ID, e.botID, late); len(j) != 0 || x.sess.dials.Load() != 0 {
 		t.Error("the late answer started something")
 	}
+	x.aMinuteOn(t, e, g.ID)
 	time.Sleep(e2ePause)
 }
 
 // testOfferAgain: a call that rang out is offered again: a new ring, which bob answers. Then
 // the WhatsApp call ends: bot and tiles leave, bob stays in Element's call, so the next call
-// does not ring.
+// does not ring. Nor does the one after bob leaves: his client may be back by itself.
 func (e *e2eEnv) testOfferAgain(t *testing.T, x *e2eHub) {
 	g := e.rooms["G"]
 	x.h.t.ring = 3 * time.Second
@@ -293,8 +289,43 @@ func (e *e2eEnv) testOfferAgain(t *testing.T, x *e2eHub) {
 	start := time.Now()
 	x.offerLeg(t, "E2E-O-INCALL", e2eGroupJID, false, next)
 	e.notRung(t, x, start, next, bridge.AlreadyInCall)
+
 	r.bob.leave()
+	x.noneIn(t, e, g.ID)
 	time.Sleep(e2ePause)
+	next, start = e.offerLeg(3, 1), time.Now()
+	x.offerLeg(t, "E2E-O-LEFT", e2eGroupJID, false, next)
+	e.notRung(t, x, start, next, notRungRejoin)
+	x.aMinuteOn(t, e, g.ID)
+	time.Sleep(e2ePause)
+}
+
+// noneIn waits until the hub knows that bob is out of room's Element call.
+func (x *e2eHub) noneIn(t *testing.T, e *e2eEnv, room id.RoomID) {
+	t.Helper()
+	e2eWaitFor(t, "bob's leave", 20*time.Second, func() bool {
+		x.h.mu.Lock()
+		defer x.h.mu.Unlock()
+		for _, m := range x.h.members[room] {
+			if m.active && m.sender == e.human.UserID {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// aMinuteOn has the hub forget what keeps it from ringing room for a while after bob left it.
+func (x *e2eHub) aMinuteOn(t *testing.T, e *e2eEnv, room id.RoomID) {
+	t.Helper()
+	x.noneIn(t, e, room)
+	x.h.mu.Lock()
+	defer x.h.mu.Unlock()
+	delete(x.h.late, room)
+	for key, m := range x.h.members[room] {
+		m.left = time.Time{}
+		x.h.members[room][key] = m
+	}
 }
 
 // notRung checks that the call offered at start on leg does not ring: the bot says why without
@@ -412,10 +443,8 @@ func (e *e2eEnv) testOfferLost(t *testing.T, x *e2eHub) {
 	next := e.offerLeg(3, 1)
 	start := time.Now()
 	x.offerLeg(t, "E2E-O-AFTERLOSS", e2eGroupJID, false, next)
-	e.notRung(t, x, start, next, notRungLost)
-	x.h.mu.Lock()
-	delete(x.h.late, g.ID)
-	x.h.mu.Unlock()
+	e.notRung(t, x, start, next, notRungRejoin)
+	x.aMinuteOn(t, e, g.ID)
 	time.Sleep(e2ePause)
 }
 
@@ -457,6 +486,8 @@ func (e *e2eEnv) testOfferKilled(t *testing.T) {
 	r.leg.end("test over")
 	x.h.Detach(x.l.key)
 	r.bob.leave()
+	time.Sleep(time.Second) // the hub that has just started knows bob only by this leave
+	x2.aMinuteOn(t, e, e.rooms["G"].ID)
 	time.Sleep(e2ePause)
 
 	r = e.offerCall(t, x2, "E2E-O-KILL", 3, 3)

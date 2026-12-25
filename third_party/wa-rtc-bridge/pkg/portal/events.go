@@ -86,12 +86,20 @@ func (h *Hub) onCallMember(ctx context.Context, evt *event.Event) {
 	old, known := keys[key]
 	// An event older than the newest seen for its key (a replay) changes nothing.
 	stale := known && evt.Timestamp < old.ts
-	if !stale {
-		keys[key] = seenMember{active: isActive, ts: evt.Timestamp, sender: evt.Sender, at: now}
-	}
-	h.forward(evt)
 	rs := h.rooms[evt.RoomID]
 	inCall := rs != nil && rs.call != nil
+	if !stale {
+		m := seenMember{active: isActive, ts: evt.Timestamp, sender: evt.Sender, at: now}
+		switch {
+		case isActive:
+		case known && !old.active:
+			m.left = old.left
+		case !inCall:
+			m.left = now
+		}
+		keys[key] = m
+	}
+	h.forward(evt)
 	h.mu.Unlock()
 
 	if !isActive || evt.Sender == h.d.Bot {

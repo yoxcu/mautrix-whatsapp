@@ -30,8 +30,11 @@ type NotRung string
 
 func (n NotRung) Error() string { return string(n) }
 
-// AlreadyInCall is CallOptions.RingFirst's.
-const AlreadyInCall NotRung = "you are in this room's Element call"
+// CallOptions.RingFirst's.
+const (
+	AlreadyInCall NotRung = "you are in this room's Element call"
+	RingFailed    NotRung = "this room could not be rung"
+)
 
 // InboundLeg is an incoming far-side call (*wa.Leg implements it for WhatsApp).
 type InboundLeg interface {
@@ -61,7 +64,7 @@ func RunInbound(ctx context.Context, leg InboundLeg, room MatrixRoom, events <-c
 		}
 		Connect(leg, in.call)
 		in.snapshot()
-		return !in.callerGone(0) && (!in.o.RingFirst || in.nobodyYet(events)) && in.start()
+		return !in.callerGone(0) && (!in.o.RingFirst || in.nobodyYet(events)) && in.start(events)
 	})
 }
 
@@ -103,9 +106,9 @@ func (in *inbound) callerGone(wait time.Duration) bool {
 }
 
 // firstJoin answers WhatsApp for the first human in the call; with RingFirst not before our
-// ring went out, nor if it never did.
+// ring went out.
 func (in *inbound) firstJoin(now time.Time) {
-	if in.o.RingFirst && in.notification == "" {
+	if in.o.RingFirst && in.out.Rang.IsZero() {
 		in.setupFailed(AlreadyInCall)
 		return
 	}

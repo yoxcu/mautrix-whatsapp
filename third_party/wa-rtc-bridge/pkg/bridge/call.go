@@ -134,7 +134,7 @@ type CallOptions struct {
 	// RingFirst (inbound only): only a join after our ring went out is the answer. Whoever
 	// is in the Matrix call before that ends the incoming call as NotRung: a client that
 	// never left the room's call, or rejoined by itself, must not open its microphone to
-	// the caller (D76).
+	// the caller (D76). So does a ring that failed: nothing could answer the call then.
 	RingFirst bool
 	// NoRing (outbound only) never rings the room: the call was started by a member's
 	// own call.member, so nobody in the call at the join means they already left, which
@@ -522,10 +522,12 @@ func (r *callState) notHuman(user id.UserID) bool {
 // then hands such a human to the direction's firstJoin. Ringing first saves the
 // seconds LiveKit takes (cold: ~4 s on morty); a human who joins meanwhile waits in
 // events until the media is up. It reports whether the call goes on.
-func (r *callState) start() bool {
+func (r *callState) start(events <-chan *event.Event) bool {
 	n := r.inCall()
 	if n == 0 {
-		r.ring()
+		if r.ring(events); r.out.Result != "" {
+			return false
+		}
 	} else {
 		r.log.Info().Int("members", n).Msg("someone is already in the call: not ringing")
 	}
@@ -539,21 +541,29 @@ func (r *callState) start() bool {
 	return r.out.Result == ""
 }
 
-// ring rings the room and starts the ring timeout.
-func (r *callState) ring() {
+// ring rings the room and starts the ring timeout. With RingFirst it decides the result if
+// there is no ring, or if someone joined while its request was under way.
+func (r *callState) ring(events <-chan *event.Event) {
 	notification, err := r.call.Ring(r.ctx, r.o.RingTimeout)
 	err = logid.MaskError(err)
 	switch {
 	case err != nil:
-		r.log.Warn().Err(err).Msg("ringing the room failed; waiting for a joiner until the ring timeout")
+		r.log.Warn().Err(err).Msg("ringing the room failed")
 		if r.ctx.Err() == nil { // not a shutdown
 			r.out.RingErr = fmt.Errorf("ringing the room: %w", err)
 		}
 	case notification == "":
 		r.out.RingErr = errors.New("nobody else in the room to ring")
 	default:
-		r.notification, r.out.Rang = notification, time.Now()
+		r.notification = notification
+		if r.o.RingFirst {
+			r.catchUp(events) // a join among them is no answer: firstJoin sees no Rang yet
+		}
+		r.out.Rang = time.Now()
 		r.log.Info().Stringer("event_id", notification).Msg("rang the room")
+	}
+	if r.o.RingFirst && notification == "" {
+		r.setupFailed(RingFailed)
 	}
 	r.waitC = time.After(r.o.RingTimeout)
 }

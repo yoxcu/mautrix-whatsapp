@@ -45,7 +45,7 @@ func RunOutbound(ctx context.Context, dial Dialer, room MatrixRoom, events <-cha
 			out.end(CallerGone, "nobody in the Matrix call at the join", nil)
 			return false
 		}
-		return out.start()
+		return out.start(events)
 	})
 }
 
