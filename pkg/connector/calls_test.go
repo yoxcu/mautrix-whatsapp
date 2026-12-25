@@ -697,6 +697,68 @@ func TestResolverOutbound(t *testing.T) {
 	}
 }
 
+// loggedIn is a login's client while WhatsApp accepts it.
+type loggedIn struct{ bridgev2.NetworkAPI }
+
+func (loggedIn) IsLoggedIn() bool { return true }
+
+// TestResolverPreferredLogin: of two logins of the sender in a group portal, the call takes
+// the one that the sender's messages take; with none logged in still one of them, so that the
+// hub says "not connected".
+func TestResolverPreferredLogin(t *testing.T) {
+	f := newResolverFixture(t, portal.Config{})
+	ctx := context.Background()
+	r := callResolver{wa: f.wa, mc: f.wa.Bridge.Matrix.(*matrix.Connector)}
+	user, err := f.wa.Bridge.GetExistingUserByMXID(ctx, bob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := user.NewLogin(ctx, newLogin(t, f.wa, "491510000005").UserLogin, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := f.wa.Bridge.GetCachedUserLoginByID(f.bob)
+	p, err := f.wa.Bridge.GetPortalByMXID(ctx, "!group:example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.wa.Bridge.DB.UserPortal.Put(ctx, database.UserPortalFor(second.UserLogin, p.PortalKey)); err != nil {
+		t.Fatal(err)
+	}
+	clients := map[*bridgev2.UserLogin]bridgev2.NetworkAPI{first: first.Client, second: second.Client}
+	for _, tc := range []struct {
+		name      string
+		loggedIn  []*bridgev2.UserLogin
+		preferred *bridgev2.UserLogin
+		want      []*bridgev2.UserLogin
+	}{
+		{"none logged in", nil, second, []*bridgev2.UserLogin{first, second}},
+		{"the first logged in", []*bridgev2.UserLogin{first}, second, []*bridgev2.UserLogin{first}},
+		{"the second logged in", []*bridgev2.UserLogin{second}, first, []*bridgev2.UserLogin{second}},
+		{"both, the first preferred", []*bridgev2.UserLogin{first, second}, first, []*bridgev2.UserLogin{first}},
+		{"both, the second preferred", []*bridgev2.UserLogin{first, second}, second, []*bridgev2.UserLogin{second}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for ul, client := range clients {
+				ul.Client = client
+				if slices.Contains(tc.loggedIn, ul) {
+					ul.Client = loggedIn{client}
+				}
+			}
+			if err := f.wa.Bridge.DB.UserPortal.MarkAsPreferred(ctx, tc.preferred.UserLogin, p.PortalKey); err != nil {
+				t.Fatal(err)
+			}
+			room, key, err := r.Outbound(ctx, p.MXID, bob)
+			if err != nil || room == nil || room.Owner != bob {
+				t.Fatalf("Outbound = %+v, %v", room, err)
+			}
+			if !slices.ContainsFunc(tc.want, func(ul *bridgev2.UserLogin) bool { return key == portal.LoginKey(ul.ID) }) {
+				t.Errorf("login %q", key)
+			}
+		})
+	}
+}
+
 // TestResolverInbound: an offer's chat is the caller's DM portal or, for a group call (D76),
 // the group's portal, the login's own with split_portals, with Outbound's refusals for the
 // login's user. A chat without a portal, or with one that is no group, is ErrNoPortal: the

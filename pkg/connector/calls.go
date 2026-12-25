@@ -318,9 +318,10 @@ func (r callResolver) Outbound(ctx context.Context, roomID id.RoomID, sender id.
 // group is p as a group portal sender may call from, with sender's login (m8-plan D60),
 // or nil: no Matrix room, or not a WhatsApp group (a community's space, a newsletter, the
 // status broadcast). One read of the logins in p, from the bridge DB, decides both
-// refusals: none of sender's is portal.ErrNoLogin (two of sender's: the first wins, as in
-// bridgev2's FindPreferredLogin), and then another Matrix user's login or a relay in p
-// is portal.ErrSharedPortal (D47). The login need not be connected, nor loaded in
+// refusals: none of sender's is portal.ErrNoLogin, and then another Matrix user's login or
+// a relay in p is portal.ErrSharedPortal (D47). Of several of sender's it is the one that
+// bridgev2 sends sender's messages with (FindPreferredLogin), or the first if none is
+// logged in. The login need not be connected, nor loaded in
 // bridgev2's cache (a start, a re-login): the hub says "not connected" for it, after
 // D65's list, and a not-loaded login is the empty key, which the hub has none for. The
 // Room's Ghost is empty: the bot is a group call's identity (D45).
@@ -339,6 +340,7 @@ func (r callResolver) group(ctx context.Context, p *bridgev2.Portal, sender id.U
 		return nil, "", err
 	}
 	var own *database.UserLogin
+	several := false
 	// RelayLoginID, not Relay: Relay is nil while the relay's login is not loaded.
 	shared := p.RelayLoginID != ""
 	for _, l := range logins {
@@ -346,6 +348,8 @@ func (r callResolver) group(ctx context.Context, p *bridgev2.Portal, sender id.U
 			shared = true
 		} else if own == nil {
 			own = l
+		} else {
+			several = true
 		}
 	}
 	switch {
@@ -353,6 +357,17 @@ func (r callResolver) group(ctx context.Context, p *bridgev2.Portal, sender id.U
 		return nil, "", portal.ErrNoLogin
 	case shared:
 		return nil, "", portal.ErrSharedPortal
+	case several:
+		user, err := r.wa.Bridge.GetUserByMXID(ctx, sender)
+		if err != nil {
+			return nil, "", err
+		}
+		preferred, _, err := p.FindPreferredLogin(ctx, user, false)
+		if err == nil {
+			own = preferred.UserLogin
+		} else if !errors.Is(err, bridgev2.ErrNotLoggedIn) {
+			return nil, "", err
+		}
 	}
 	room := &portal.Room{ID: p.MXID, Owner: own.UserMXID, Peer: chat.String(), Group: true, Name: p.Name}
 	ul := r.wa.Bridge.GetCachedUserLoginByID(own.ID)
