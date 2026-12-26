@@ -18,7 +18,7 @@ package connector
 
 // The glue between mautrix-whatsapp and wa-rtc-bridge's call layer (pkg/portal), which
 // bridges 1:1 WhatsApp voice and video calls into the DM portals and, from a group
-// portal's `call` command, WhatsApp group calls (m8-plan D43-D65), whose people join
+// portal's call button (D83) or `call` command, WhatsApp group calls (m8-plan D43-D65), whose people join
 // as their ghosts (m8b-plan), and rings a group portal for one that someone else starts
 // (D76); pkg/waportal is WhatsApp's half of it. Everything here is
 // reached from the one-line hooks tagged "wa-rtc-bridge" in the upstream files; with
@@ -102,7 +102,7 @@ func (wa *WhatsAppConnector) initCalls() {
 		mc.EventProcessor.On(t, wa.onCallEvent)
 	}
 	// Only with calls enabled: off is upstream, which has no such commands.
-	wa.Bridge.Commands.(*commands.Processor).AddHandlers(cmdCalls, cmdCall)
+	wa.Bridge.Commands.(*commands.Processor).AddHandlers(cmdCalls, cmdCall, cmdRing)
 	wa.Bridge.Log.Info().Msg("calls enabled")
 }
 
@@ -143,6 +143,20 @@ var cmdCall = &commands.FullHandler{
 		Section:     HelpSectionCalls,
 		Description: waportal.Network.CallCommandHelp(),
 		Args:        waportal.Network.CallCommandArgs(),
+	},
+}
+
+// cmdRing rings someone of the group portal's running call again (D78): who may and where is
+// the hub's, as for cmdCall; it always has a reply.
+var cmdRing = &commands.FullHandler{
+	Func: func(ce *commands.Event) {
+		ce.Reply(ce.Bridge.Network.(*WhatsAppConnector).calls.RingCommand(ce.Ctx, ce.RoomID, ce.User.MXID, ce.Args))
+	},
+	Name: portal.RingCommandName,
+	Help: commands.HelpMeta{
+		Section:     HelpSectionCalls,
+		Description: waportal.Network.RingCommandHelp(),
+		Args:        portal.RingCommandArgs,
 	},
 }
 

@@ -292,7 +292,9 @@ func TestCallsHelp(t *testing.T) {
 		"rings the contact, or in a group chat its members (where group calls are switched on for you). `video` " +
 		"calls a group with your camera (where group video is switched on). For a video call to a contact, use the video call button.\n" +
 		"**calls** [off/voice/video] - Show or change how your WhatsApp calls are bridged: off, voice or " +
-		"video (the default).\n\n"
+		"video (the default).\n" +
+		"**ring** [_name_] - During a WhatsApp group call: ring someone again who is not in it. Without a name: the only " +
+		"one, or a list.\n\n"
 	for _, enabled := range []bool{false, true} {
 		wa, _, _ := testConnector(t, portal.Config{Enabled: enabled}, false)
 		u := testUser(wa)
@@ -994,5 +996,22 @@ func TestGroupCallCommandGlue(t *testing.T) {
 				t.Errorf("reply %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestRingCommand: `!wa ring` reaches the hub, by its registered name, and its reply is sent
+// (D78); pkg/portal's tests cover the rest.
+func TestRingCommand(t *testing.T) {
+	f := newResolverFixture(t, portal.Config{Enabled: true, GroupCalls: portal.GroupCalls{Users: []id.UserID{bob}}})
+	bot := &fakeBot{}
+	log := zerolog.Nop()
+	for _, room := range []id.RoomID{"!group:example.com", "!nowhere:example.com"} {
+		cmdRing.Run(&commands.Event{Bot: bot, Bridge: f.wa.Bridge, User: testUser(f.wa), Ctx: context.Background(), RoomID: room,
+			OrigRoomID: room, Command: portal.RingCommandName, Args: []string{"Anna"}, Log: &log})
+	}
+	want := []string{format.RenderMarkdown("No WhatsApp group call is running here that you are in and someone has answered.", true, false).Body,
+		format.RenderMarkdown("`!wa ring` works only in a WhatsApp chat's room (a group's)", true, false).Body}
+	if !slices.Equal(bot.replies, want) {
+		t.Errorf("replies\n%q\nwant\n%q", bot.replies, want)
 	}
 }
