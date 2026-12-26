@@ -243,14 +243,23 @@ func (p *people) end() {
 		return
 	}
 	p.over = true
-	late := 0
 	for _, who := range p.list {
 		p.connect(who, false)
-		late += who.voice.dropped()
 	}
 	if p.heard > 0 {
-		p.log.Info().Int("people", p.heard).Int("late_packets", late).Msg("whatsapp group call audio")
+		p.log.Info().Int("people", p.heard).Msg("whatsapp group call audio")
 	}
+}
+
+// dropped is how many of everyone's packets came late or repeated.
+func (p *people) dropped() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	late := 0
+	for _, who := range p.list {
+		late += who.voice.dropped()
+	}
+	return late
 }
 
 // connect records whether who is connected; p.mu must be held. Whoever left leaves no

@@ -1,7 +1,7 @@
 # Vendored meowcaller
 
 - Upstream: https://github.com/purpshell/meowcaller at `c48c3e2a243c672c942cbf0c941d14161720d540` (MIT, see LICENSE).
-- Vendored from the source clone at `83c592a0d10e01b79a0c9376a58c18674140a6c1`, upstream plus our commits on its `wa-rtc-bridge-red` branch:
+- Vendored from the source clone at `68ac08bd98cff6b3317f942463e651f5917a5565`, upstream plus our commits on its `wa-rtc-bridge-red` branch:
   - `b614031` Video: RTP timestamp on participant frames, RequestPeerKeyframe
   - `2394f30` Video: a state stanza without device_orientation reports -1
   - `43ca298` M8 S1a: an unanswered incoming group call starts no media and no rekey
@@ -43,6 +43,7 @@
   - `3a545a5` engine: a group offer that only invites us does not ring; declining one always sends the reject
   - `23d2ce5` mlow: play the main frame of SplitRed payloads, silence only for pauses
   - `83c592a` group media: the payload type, not the payload, says that audio has the RED layer
+  - `68ac08b` group media: a malformed RED payload is reported once, with its first byte
 - Changes: imports `github.com/polymorfa/hypermeow` → `go.mau.fi/whatsmeow` (v0.0.0-20261026125351-1fbae988179a);
   examples, audio/malgo, docs, datasheets and diag browser tooling dropped.
 - Regenerate with `scripts/vendor-meowcaller.sh`; do not edit by hand. Fixes (PRs #26/#43/#49)

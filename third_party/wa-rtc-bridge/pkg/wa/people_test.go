@@ -221,7 +221,10 @@ func TestPeopleLatePackets(t *testing.T) {
 		t.Errorf("after the restart: %d samples, peak %v", rx.In, rx.Peak)
 	}
 	pt.l.finish("over")
-	if l := infoLines(t, &pt.logs, "whatsapp group call audio"); len(l) != 1 || l[0]["people"] != 1.0 || l[0]["late_packets"] != 2.0 {
+	if l := infoLines(t, &pt.logs, "whatsapp group call audio"); len(l) != 1 || l[0]["people"] != 1.0 {
+		t.Errorf("audio line %v", l)
+	}
+	if l := infoLines(t, &pt.logs, "whatsapp call ended"); len(l) != 1 || l[0]["late_packets"] != 2.0 {
 		t.Errorf("end line %v", l)
 	}
 }

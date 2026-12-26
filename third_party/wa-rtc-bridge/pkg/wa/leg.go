@@ -398,10 +398,12 @@ func (l *Leg) finish(reason string) {
 	l.stopIdle()
 	onDone := l.onDone
 	l.mu.Unlock()
-	l.log.Info().Str("reason", reason).Msg("whatsapp call ended")
+	late := l.rx.dropped()
 	if l.people != nil {
 		l.people.end()
+		late += l.people.dropped()
 	}
+	l.log.Info().Str("reason", reason).Int("late_packets", late).Msg("whatsapp call ended")
 	if onDone != nil {
 		onDone()
 	}
