@@ -204,8 +204,8 @@ func TestGroupCallCommandOneMember(t *testing.T) {
 	e.groupLogClean(t)
 }
 
-// A DM call has the mode it was given and no tiles; a group call is a video call or has no
-// video of yours, and its tiles have the mode it was given if group video is on.
+// A DM call has the mode it was given and no tiles; a group call has video only if group
+// video is on: then it is a video call or has no video of yours, and its tiles have the mode.
 func TestVideoModes(t *testing.T) {
 	dm, g := Room{Ghost: ghostA, Peer: peerA}, Room{Peer: groupG, Group: true}
 	for _, on := range []bool{false, true} {
@@ -215,11 +215,11 @@ func TestVideoModes(t *testing.T) {
 				t.Errorf("DM, %v: %v, people %v", m, yours, people)
 			}
 			wantYours, wantPeople := bridge.VideoNone, bridge.VideoNone
-			if m == bridge.VideoCall {
-				wantYours = m
-			}
 			if on {
 				wantPeople = m
+			}
+			if on && m == bridge.VideoCall {
+				wantYours = m
 			}
 			if yours, people := h.videoModes(g, m); yours != wantYours || people != wantPeople {
 				t.Errorf("group, video %v, %v: %v, people %v", on, m, yours, people)
@@ -336,8 +336,7 @@ func TestGroupCallCommandRefused(t *testing.T) {
 			setup: func(e *env) { e.sess.targets = many }},
 		{name: "multi off", kind: "multi_off", reply: replyMultiOff.text, cfg: new(groupCalls(false)), reads: 1},
 		{name: "you are in the call", kind: "in_element_call", reads: 1,
-			reply: "You are in this room's Element call. To call this WhatsApp group, leave the Element call, then " +
-				"send `!wa call`.", setup: inCall},
+			reply: replyInElementCall("!wa").text, setup: inCall},
 		{name: "call state unreadable", kind: "call_state_unreadable", reply: replyCallState.text, reads: 1,
 			setup: func(e *env) {
 				e.h.d.NewClient = func(u id.UserID) *mautrix.Client {
@@ -431,18 +430,21 @@ func TestGroupCallCommandOthersInCall(t *testing.T) {
 
 // D50 holds at the admission too: your membership that arrives while the command reads
 // the room's state (after the read saw none) refuses the command, which would otherwise
-// take it for the answer and ring every member without a ring of yours.
+// take it for the answer. It is a renewed one here, as a new one calls by itself (D83).
 func TestGroupCallCommandJoinDuringRead(t *testing.T) {
 	e := newGroupEnv(t, groupCalls(true), false)
 	var once sync.Once
 	e.hs.setHold(func(r hsReq) {
 		if r.Method == http.MethodGet && r.User == bot && r.Path == "v3/rooms/"+string(roomG)+"/state" {
 			// The event, not the state: the read does not see it.
-			once.Do(func() { e.h.OnEvent(t.Context(), member(roomG, owner, "DEV", true, 0)) })
+			once.Do(func() {
+				evt := member(roomG, owner, "DEV", true, 0)
+				evt.Content.Raw["created_ts"] = time.Now().Add(-time.Hour).UnixMilli()
+				e.h.OnEvent(t.Context(), evt)
+			})
 		}
 	})
-	want := "You are in this room's Element call. To call this WhatsApp group, leave the Element call, then send " +
-		"`!wa call`."
+	want := replyInElementCall("!wa").text
 	if reply := e.call(roomG, owner); reply != want {
 		t.Fatalf("reply %q", reply)
 	}
@@ -475,92 +477,222 @@ func TestGroupCallCommandJoinDuringRead(t *testing.T) {
 	e.waitCallOver(roomG)
 }
 
-// Your call membership in a group portal never dials (m8-plan D49): one hint per
-// membership, none for a refresh, none for another user or without group calls for you;
-// with your calls off the calls-off notice, and nothing while the setting is unreadable;
-// a late answer to our ring gets "no longer rings here" with the hint's instruction; a DM portal
-// still dials.
-func TestGroupCallMember(t *testing.T) {
-	hint := "Element's call button starts a call in Matrix only. To call this WhatsApp group, leave the Element " +
-		"call, then send `!wa call`."
-	t.Run("hint", func(t *testing.T) {
-		e := newGroupEnv(t, groupCalls(false), false)
-		e.joins(roomG, carol, "CDEV")
-		e.ownerJoins(roomG)
-		waitFor(t, "the hint", func() bool { return len(e.hs.notices(roomG, bot)) == 1 })
-		e.h.OnEvent(t.Context(), member(roomG, owner, "DEV", true, 0)) // a refresh
-		e.noDial(t)
-		if got := e.hs.notices(roomG, bot); !slices.Equal(got, []string{hint}) {
-			t.Errorf("bot notices %q", got)
-		}
-		if line := e.logs.line("call membership in a group portal: not calling"); line["notice"] != "group_hint" {
-			t.Errorf("line %v", line)
-		}
-		e.ownerLeaves(roomG)
-		e.ownerJoins(roomG) // a new membership
-		waitFor(t, "the second hint", func() bool { return len(e.hs.notices(roomG, bot)) == 2 })
-		if n := e.sess.rosterReads.Load(); n != 0 {
-			t.Errorf("read the roster %d times", n)
-		}
-		e.ownerJoins(roomA) // a DM portal's trigger
-		e.dialled(t).end("hung up by the peer")
-		e.waitCallOver(roomA)
-		e.groupLogClean(t)
-	})
+// Element's call button in a group portal calls the group at once (D83): nobody rings here,
+// no workaround pulse, and the dial is a video call with group video on, whichever button it
+// was, unless your setting is voice. The bot's notice at the end says to leave.
+func TestGroupButton(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		cfg   Config
-		setup func(e *env)
+		name, setting string
+		video         bool
+		intent        rtc.Intent
+		members       int
+		mode, people  bridge.VideoMode
 	}{
-		{"not listed", Config{}, nil},
-		{"shared", groupCalls(true), func(e *env) { e.res.groupErr = ErrSharedPortal }},
-		{"no login", groupCalls(true), func(e *env) { e.res.groupErr = ErrNoLogin }},
-		{"setting unreadable", groupCalls(true), func(e *env) { e.kv.set(waNet.settingKey(owner), "loud") }},
+		{"video", "", true, rtc.IntentVideo, len(membersG), bridge.VideoCall, bridge.VideoCall},
+		{"the voice button", "video", true, rtc.IntentAudio, len(membersG), bridge.VideoCall, bridge.VideoCall},
+		{"one member", "video", true, "", 1, bridge.VideoCall, bridge.VideoCall},
+		{"the voice setting", "voice", true, rtc.IntentVideo, len(membersG), bridge.VideoNone, bridge.VideoNone},
+		{"group video off", "video", false, rtc.IntentVideo, len(membersG), bridge.VideoNone, bridge.VideoNone},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := newGroupEnv(t, tc.cfg, false)
+			cfg := groupCalls(true)
+			cfg.RingRecipientWorkaround, cfg.GroupCalls.Video = true, tc.video
+			e := newGroupEnv(t, cfg, true)
+			e.sess.targets = membersG[:tc.members]
+			if tc.setting != "" {
+				e.kv.set(waNet.settingKey(owner), tc.setting)
+			}
+			evt := e.ownerCalls(roomG, tc.intent)
+			c := e.ghostJoined(t)
+			if c.cli.UserID != bot || c.mode != tc.mode || c.peopleVideo != tc.people || !c.For(owner) || c.For(carol) {
+				t.Errorf("joined as %s with %v, the tiles with %v", c.cli.UserID, c.mode, c.peopleVideo)
+			}
+			leg := e.dialled(t)
+			if leg.group != groupG || !slices.Equal(leg.targets, membersG[:tc.members]) || leg.video != (tc.mode == bridge.VideoCall) {
+				t.Errorf("dialled %v %v video %v", leg.group, leg.targets, leg.video)
+			}
+			if reply := e.call(roomG, owner); reply != replyInCall.text {
+				t.Errorf("a command meanwhile: %q", reply)
+			}
+			e.h.OnEvent(t.Context(), member(roomG, owner, "DEV", true, 0)) // a refresh
+			e.joins(roomG, owner, "DEV2")                                  // a second device
+			e.h.OnEvent(t.Context(), notification(roomG, owner, evt.ID))
+			leg.accept()
+			time.Sleep(100 * time.Millisecond)
+			leg.end("hung up by the peer")
+			e.waitCallOver(roomG)
+			if n, reads := e.sess.dials.Load(), e.sess.rosterReads.Load(); n != 1 || reads != 1 || e.rings() != 0 || len(e.calls) != 0 {
+				t.Errorf("%d dials, %d roster reads, %d rings, %d more joins; want 1, 1, 0, 0", n, reads, e.rings(), len(e.calls))
+			}
+			if got := e.hs.notices(roomG, bot); len(got) != 1 || !strings.HasSuffix(got[0], ". "+groupLeaveHint) {
+				t.Errorf("bot notices %q", got)
+			}
+			line := e.logs.line("outbound trigger: calling the group on WhatsApp")
+			if line["video_mode"] != tc.mode.String() || line["people_video_mode"] != tc.people.String() {
+				t.Errorf("line %v", line)
+			}
+			e.groupLogClean(t)
+		})
+	}
+}
+
+// What the button does not call for: nobody is dialled, nothing joins, the room and the
+// gate are free after it, and what you did on purpose gets the bot's notice.
+func TestGroupButtonRefused(t *testing.T) {
+	joinsWith := func(change func(evt *event.Event)) func(e *env) {
+		return func(e *env) {
+			evt := member(roomG, owner, "DEV", true, 0)
+			change(evt)
+			e.h.OnEvent(t.Context(), evt)
+		}
+	}
+	late := func(rejoin bool) func(e *env) {
+		return func(e *env) {
+			e.h.mu.Lock()
+			e.h.late[roomG] = lateJoin{until: time.Now().Add(time.Minute), rejoin: rejoin}
+			e.h.mu.Unlock()
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		cfg   *Config // nil: groupCalls(true)
+		setup func(e *env)
+		joins func(e *env) // nil: ownerJoins
+		want  string       // the bot's notice, "" for none
+	}{
+		{name: "not listed", cfg: &Config{}},
+		{name: "shared, not listed", cfg: &Config{}, setup: func(e *env) { e.res.groupErr = ErrSharedPortal }},
+		{name: "shared", setup: func(e *env) { e.res.groupErr = ErrSharedPortal }, want: replyShared.text},
+		{name: "no login", setup: func(e *env) { e.res.groupErr = ErrNoLogin }},
+		{name: "carol", joins: func(e *env) { e.joins(roomG, carol, "CDEV") }},
+		{name: "the bot", joins: func(e *env) { e.joins(roomG, bot, BotDevice) }},
+		{name: "a ghost", joins: func(e *env) { e.joins(roomG, ghostA, GhostDevice) }},
+		{name: "a replay", joins: joinsWith(func(evt *event.Event) { evt.Timestamp -= time.Minute.Milliseconds() })},
+		{name: "renewed after a restart", joins: joinsWith(func(evt *event.Event) {
+			evt.Content.Raw["created_ts"] = time.Now().Add(-time.Hour).UnixMilli()
+		})},
+		{name: "calls off", setup: func(e *env) { e.kv.set(waNet.settingKey(owner), "off") }, want: noticeCallsOff("!wa").text},
+		{name: "setting unreadable", setup: func(e *env) { e.kv.set(waNet.settingKey(owner), "loud") }, want: noticeSettingUnreadable.text},
+		{name: "not connected", setup: func(e *env) { e.sess.disconnected.Store(true) }, want: noticeNotConnected.text},
+		{name: "busy", setup: func(e *env) {
+			e.ownerJoins(roomA)
+			e.dialled(e.t)
+			<-e.calls
+		}, want: noticeBusy.text},
+		{name: "late answer", setup: late(false), want: noticeGroupCallEnded("!wa").text},
+		{name: "rejoin after a lost connection", setup: late(true), want: noticeGroupCallEnded("!wa").text},
+		{name: "a rejoin of the same device", setup: func(e *env) {
+			e.h.OnEvent(t.Context(), member(roomG, owner, "DEV", true, time.Hour)) // from before the start
+			e.ownerLeaves(roomG)
+		}, want: noticeRejoined("!wa").text},
+		{name: "another device left just now", setup: func(e *env) {
+			e.h.OnEvent(t.Context(), member(roomG, owner, "DEV2", true, time.Hour))
+			e.h.OnEvent(t.Context(), member(roomG, owner, "DEV2", false, 0))
+		}, want: noticeRejoined("!wa").text},
+		{name: "a rejoin with calls off", setup: func(e *env) {
+			e.kv.set(waNet.settingKey(owner), "off")
+			e.h.OnEvent(t.Context(), member(roomG, owner, "DEV", true, time.Hour))
+			e.ownerLeaves(roomG)
+		}, want: noticeCallsOff("!wa").text},
+		{name: "another device is there", setup: func(e *env) {
+			evt := member(roomG, owner, "DEV2", true, 0)
+			e.hs.mu.Lock()
+			e.hs.setState(roomG, rtc.CallMemberType, *evt.StateKey, owner, evt.Content.Raw)
+			e.hs.mu.Unlock()
+		}, want: replyInElementCall("!wa").text},
+		{name: "roster unreadable", setup: func(e *env) { e.sess.targetsErr = errors.New("iq timed out") }, want: replyRoster.text},
+		{name: "no members", setup: func(e *env) { e.sess.targets = nil }, want: replyNoMembers.text},
+		{name: "multi off", cfg: new(groupCalls(false)), want: replyMultiOff.text},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := groupCalls(true)
+			if tc.cfg != nil {
+				cfg = *tc.cfg
+			}
+			e := newGroupEnv(t, cfg, false)
 			if tc.setup != nil {
 				tc.setup(e)
 			}
-			e.ownerJoins(roomG)
-			e.noDial(t)
-			if got := e.hs.notices(roomG, bot); len(got) != 0 {
-				t.Errorf("bot notices %q", got)
+			dials := e.sess.dials.Load()
+			if tc.joins != nil {
+				tc.joins(e)
+			} else {
+				e.ownerJoins(roomG)
 			}
-			if e.logs.line("looking up the portal failed: not calling") != nil {
-				t.Error("a refusal logged as a failed lookup")
+			if tc.want != "" {
+				waitFor(t, "the bot's notice", func() bool { return len(e.hs.notices(roomG, bot)) == 1 })
 			}
-			if tc.name == "setting unreadable" && e.logs.line("reading the call setting failed: not calling") == nil {
-				t.Error("no Warn for the failed setting read")
+			time.Sleep(100 * time.Millisecond)
+			e.waitCallOver(roomG)
+			if got := e.hs.notices(roomG, bot); tc.want == "" && len(got) != 0 || tc.want != "" && !slices.Equal(got, []string{tc.want}) {
+				t.Errorf("bot notices %q, want %q", got, tc.want)
+			}
+			if n := e.sess.dials.Load() - dials; n != 0 || len(e.calls) != 0 {
+				t.Errorf("%d dials, %d joins", n, len(e.calls))
+			}
+			if tc.name != "busy" {
+				if ok, why := e.l.gate.Admit(); !ok {
+					t.Errorf("the gate is closed: %s", why)
+				}
+				e.l.gate.Release()
+			}
+			if e.logs.String() != "" {
+				e.groupLogClean(t)
 			}
 		})
 	}
-	t.Run("calls off", func(t *testing.T) {
-		e := newGroupEnv(t, groupCalls(true), false)
-		e.kv.set(waNet.settingKey(owner), "off")
+}
+
+// The events go on while the button's roster is read: your leave meanwhile calls nobody.
+func TestGroupButtonLeftDuringRead(t *testing.T) {
+	e := newGroupEnv(t, groupCalls(true), false)
+	reading, goOn := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	e.hs.setHold(func(r hsReq) {
+		if r.Method == http.MethodGet && r.User == bot && r.Path == "v3/rooms/"+string(roomG)+"/state" {
+			once.Do(func() { close(reading); <-goOn })
+		}
+	})
+	e.ownerJoins(roomG) // returns while the read is held
+	<-reading
+	if !e.inCall(roomG) {
+		t.Error("the room is not taken while the roster is read")
+	}
+	e.ownerLeaves(roomG)
+	close(goOn)
+	e.waitCallOver(roomG)
+	if n := e.sess.dials.Load(); n != 0 {
+		t.Errorf("dialled %d times", n)
+	}
+}
+
+// Whoever hangs up a running call may call the group again at once: only a leave without a
+// call of ours counts for the minute (D83).
+func TestGroupButtonAgain(t *testing.T) {
+	e := newGroupEnv(t, groupCalls(true), false)
+	for range 2 {
 		e.ownerJoins(roomG)
-		waitFor(t, "the bot's notice", func() bool { return len(e.hs.notices(roomG, bot)) == 1 })
-		if got := e.hs.notices(roomG, bot); got[0] != noticeCallsOff("!wa").text {
-			t.Errorf("bot notices %q", got)
-		}
-		e.noDial(t)
-	})
-	t.Run("late answer", func(t *testing.T) {
-		e := newGroupEnv(t, groupCalls(true), false)
-		e.h.t.ring = 200 * time.Millisecond
-		e.call(roomG, owner)
 		e.ghostJoined(t)
+		e.dialled(t).accept()
+		e.ownerLeaves(roomG)
 		e.waitCallOver(roomG)
-		e.ownerJoins(roomG) // a late answer to the bot's ring
-		waitFor(t, "the bot's notice", func() bool { return len(e.hs.notices(roomG, bot)) == 2 })
-		got := e.hs.notices(roomG, bot)
-		late := "This WhatsApp call no longer rings here. To call this WhatsApp group, leave the Element call, then send " +
-			"`!wa call`."
-		if !strings.HasPrefix(got[0], "Call to "+groupName+" cancelled") || got[1] != late {
-			t.Errorf("bot notices %q", got)
-		}
-		e.noDial(t)
-	})
+	}
+}
+
+// A late answer to our ring calls nobody (D83).
+func TestGroupLateAnswer(t *testing.T) {
+	e := newGroupEnv(t, groupCalls(true), false)
+	e.h.t.ring = 200 * time.Millisecond
+	e.call(roomG, owner)
+	e.ghostJoined(t)
+	e.waitCallOver(roomG)
+	e.ownerJoins(roomG)
+	waitFor(t, "the bot's notice", func() bool { return len(e.hs.notices(roomG, bot)) == 2 })
+	got := e.hs.notices(roomG, bot)
+	if !strings.HasPrefix(got[0], "Call to "+groupName+" cancelled") || got[1] != noticeGroupCallEnded("!wa").text {
+		t.Errorf("bot notices %q", got)
+	}
+	e.noDial(t)
 }
 
 // Hub.join, New's own, hands a group portal's callers to the call (m8-plan D46): the bot's

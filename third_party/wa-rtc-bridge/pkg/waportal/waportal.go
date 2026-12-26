@@ -49,10 +49,11 @@ func Attach(h *portal.Hub, key any, lk portal.LoginKey, owner id.UserID, cli *wh
 	return nil
 }
 
-// attach attaches s to h and hands its incoming calls over.
+// attach attaches s to h and hands its incoming calls and its reminders over.
 func attach(h *portal.Hub, key any, lk portal.LoginKey, owner id.UserID, s *wa.Session) *portal.Login {
 	l := h.Attach(key, lk, owner, session{s})
 	s.OnIncomingCall(func(o wa.Offer) { h.Offer(context.Background(), l, offer(s, o)) })
+	s.OnReminder(func(callID string, group types.JID) { h.Reminded(l, callID, group.String()) })
 	return l
 }
 
@@ -68,6 +69,7 @@ type session struct{ s *wa.Session }
 var (
 	_ portal.GroupSession = session{}
 	_ portal.LocalEnder   = (*wa.Leg)(nil) // a group call we stop ringing for may be offered again (D76)
+	_ portal.MemberRinger = (*wa.Leg)(nil) // D78
 )
 
 func (w session) Connected() bool { return w.s.WA.IsConnected() && w.s.WA.IsLoggedIn() }

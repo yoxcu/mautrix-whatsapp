@@ -554,7 +554,7 @@ func (st *sendTest) memberState(raw int) {
 func groupSendTest(t *testing.T, video bool) (*sendTest, *videoSink) {
 	st := newSendTest(t, video)
 	st.l.setGroup(testLID)
-	st.f.group = true
+	st.f.group, st.f.from = true, deviceOf(memberLID, 1)
 	sink := &videoSink{}
 	st.l.SendVideoTo(sink)
 	return st, sink
@@ -636,6 +636,52 @@ func TestGroupLegVideo(t *testing.T) {
 	st.l.videoFrame(st.clk.Now(), meowcaller.ParticipantVideoFrame{AccessUnit: mainClip(t)[0], Orientation: -1})
 	if got := sink.got(); len(got) != 0 {
 		t.Errorf("the members' cameras reached the call's own tile: %v", got)
+	}
+}
+
+// A group video call that takes no video of ours (the setting voice, or group video off)
+// says so with a 6 at its open, never with a 0, which turns a call to voice (D84).
+func TestGroupLegVideoRefused(t *testing.T) {
+	st, _ := groupSendTest(t, true)
+	st.l.RefuseVideo()
+	st.open()
+	st.frames(3)
+	for _, raw := range memberStates {
+		st.memberState(raw)
+	}
+	if got := st.stanzas(); !slices.Equal(got, []string{"stop video"}) || len(st.f.sent()) != 0 {
+		t.Errorf("stanzas %v and %d of our frames, want one 6 and none", got, len(st.f.sent()))
+	}
+}
+
+// Our camera is on and does not reach WhatsApp: one line says why, and one more when it is
+// for another reason. A wait that a call has anyway gets none.
+func TestOurCameraHeldIsLogged(t *testing.T) {
+	st, _ := groupSendTest(t, true)
+	lines := func() (n int) {
+		for line := range strings.Lines(st.logs.String()) {
+			if strings.Contains(line, "our camera does not reach WhatsApp") {
+				n++
+			}
+		}
+		return n
+	}
+	st.frames(100) // it rings
+	if err := st.l.Answer(); err != nil {
+		t.Fatal(err)
+	}
+	st.frames(40)
+	if n := lines(); n != 0 {
+		t.Fatalf("%d lines after 2 s without audio:\n%s", n, st.logs)
+	}
+	st.frames(60)
+	if n := lines(); n != 1 || !strings.Contains(st.logs.String(), "no audio of the call has arrived yet") {
+		t.Fatalf("%d lines after 5 s without audio, want 1:\n%s", n, st.logs)
+	}
+	st.l.mediaReady(st.clk.Now())
+	st.frames(100)
+	if n := lines(); n != 1 || len(st.f.sent()) == 0 {
+		t.Errorf("%d lines and %d frames once it runs", n, len(st.f.sent()))
 	}
 }
 

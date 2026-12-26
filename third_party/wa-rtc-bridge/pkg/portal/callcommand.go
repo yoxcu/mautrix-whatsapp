@@ -20,9 +20,9 @@ import (
 // `call`'s (bridgev2's commands.FullHandler Name and HelpMeta Args, Description, section
 // "Calls"), registered by the glue next to `calls`, so only when calls are enabled (m7-plan
 // D42). It is the voice call Element Web has no button for in a DM portal (the bot counts as
-// a third member there), and in a group portal the only way to call the group (m8-plan
-// D49), with the argument video as a video call (m8b-plan 4.1): the help says all three,
-// where the network has Groups.
+// a third member there), and in a group portal, whose button makes a video call where it may
+// (D83), the voice call to the group, or with the argument video a video call (m8b-plan 4.1):
+// the help says all three, where the network has Groups.
 const (
 	CallCommandName = "call"
 
@@ -56,7 +56,8 @@ func (n Network) replyInCall() notice {
 	return notice{"in_call", "A " + n.Name + " call is already ringing or running in this chat: answer or join it"}
 }
 
-// replyUsage and replyNotPortal name the command with prefix, as noticeCallsOff does.
+// replyUsage, replyNotPortal and replyNoLogin name the command with prefix, as
+// noticeCallsOff does; the last two are RingCommand's too.
 func (n Network) replyUsage(prefix string) notice {
 	return notice{"usage", "Usage: `" + strings.TrimSpace(prefix+" "+CallCommandName+" "+n.CallCommandArgs()) + "`"}
 }
@@ -67,12 +68,15 @@ func (n Network) replyVideoNoGroup(prefix string) notice {
 		"` works only in a " + n.Name + " group's room. For a video call to this contact, use the video call button."}
 }
 
-func (n Network) replyNotPortal(prefix string) notice {
+func (n Network) replyNotPortal(prefix, command string) notice {
 	chat := "a contact's"
-	if n.Groups {
+	switch {
+	case command == RingCommandName:
+		chat = "a group's"
+	case n.Groups:
 		chat = "a contact's or a group's"
 	}
-	return notice{"not_portal", "`" + prefix + " " + CallCommandName +
+	return notice{"not_portal", "`" + prefix + " " + command +
 		"` works only in a " + n.Name + " chat's room (" + chat + ")"}
 }
 
@@ -120,8 +124,8 @@ func (n Network) replyGroupVoiceRing(prefix string) string {
 		CommandName + " " + settingVoice.String() + "`)."
 }
 
-func (n Network) replyNoLogin(prefix string) notice {
-	return notice{"no_login", "`" + prefix + " " + CallCommandName + "` works only in a " + n.Name + " chat your account is in"}
+func (n Network) replyNoLogin(prefix, command string) notice {
+	return notice{"no_login", "`" + prefix + " " + command + "` works only in a " + n.Name + " chat your account is in"}
 }
 
 // replyTooLarge names the network's limit and the group's size (a count, no member).
@@ -132,10 +136,12 @@ func (n Network) replyTooLarge(size, limit int) notice {
 
 // groupCallHow is how to call the group from its portal once you are in the room's
 // Element call, which Element Call never leaves by itself there and which refuses the
-// command (D50): the one instruction of D49's hint, its late-answer notice and D50's
-// refusal (m8-plan §4.4 item 10). It names the command with prefix, as noticeCallsOff does.
+// command (D50): the one instruction of the late-answer notice, D50's refusal and
+// noticeRejoined, whose minute the button waits. It names the command with prefix, as
+// noticeCallsOff does.
 func (n Network) groupCallHow(prefix string) string {
-	return "To call this " + n.Name + " group, leave the Element call, then send `" + prefix + " " + CallCommandName + "`."
+	return "To call this " + n.Name + " group, leave the Element call, then start it again after a minute or send `" +
+		prefix + " " + CallCommandName + "`."
 }
 
 // replyInElementCall is D50's refusal.
@@ -182,30 +188,11 @@ func (h *Hub) CallCommand(ctx context.Context, room id.RoomID, sender id.UserID,
 	default:
 		return refuse(h.net.replyUsage(h.d.CommandPrefix))
 	}
-	rctx, cancel := context.WithTimeout(ctx, requestTimeout)
-	portal, login, err := h.d.Resolver.Outbound(rctx, room, sender)
-	cancel()
-	// D65 first, once, for every group portal: an unlisted user is not told that the portal
-	// is shared or has no login of theirs. In a group portal the Resolver's Owner is the
-	// sender (D60), so the check is keyed by the sender.
-	group := errors.Is(err, ErrSharedPortal) || errors.Is(err, ErrNoLogin) ||
-		(err == nil && portal != nil && portal.Group)
-	if group && !h.cfg.groupCalls(sender) {
-		return refuse(replyGroupsOff)
-	}
+	portal, login, refused := h.commandRoom(ctx, room, sender, CallCommandName, log)
 	switch {
-	case errors.Is(err, ErrSharedPortal):
-		return refuse(replyShared)
-	case errors.Is(err, ErrNoLogin):
-		return refuse(h.net.replyNoLogin(h.d.CommandPrefix))
-	case err != nil:
-		log.Warn().Err(err).Msg("looking up the portal failed")
-		return refuse(h.net.replyNotPortal(h.d.CommandPrefix))
-	case portal == nil:
-		return refuse(h.net.replyNotPortal(h.d.CommandPrefix))
-	case sender != portal.Owner:
-		return refuse(h.net.replyNotOwner())
-	case intent == rtc.IntentVideo && !group:
+	case refused.kind != "":
+		return refuse(refused)
+	case intent == rtc.IntentVideo && !portal.Group:
 		return refuse(h.net.replyVideoNoGroup(h.d.CommandPrefix))
 	case intent == rtc.IntentVideo && !h.cfg.GroupCalls.Video:
 		return refuse(replyGroupVideoOff(h.d.CommandPrefix))
@@ -224,7 +211,7 @@ func (h *Hub) CallCommand(ctx context.Context, room id.RoomID, sender id.UserID,
 		refusal := h.commandRefusal(*portal, l, s, settingErr, time.Time{}, false)
 		h.mu.Unlock()
 		if refusal.kind == "" {
-			targets, readAt, refusal = h.groupTargets(ctx, *portal, l, log)
+			targets, readAt, refusal = h.groupTargets(ctx, *portal, l, "", log)
 		}
 		if refusal.kind != "" {
 			return refuse(refusal)
@@ -262,6 +249,37 @@ func (h *Hub) CallCommand(ctx context.Context, room id.RoomID, sender id.UserID,
 	log.Info().Stringer("setting", s).Stringer("video_mode", mode).Msg(msg)
 	go h.runOutbound(l, *portal, c, nil, targets, mode, people, log)
 	return reply
+}
+
+// commandRoom is room as a portal and its login for command, which sender sent there, or why
+// they may not use it there.
+func (h *Hub) commandRoom(ctx context.Context, room id.RoomID, sender id.UserID, command string, log zerolog.Logger) (
+	*Room, LoginKey, notice) {
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	portal, login, err := h.d.Resolver.Outbound(ctx, room, sender)
+	// D65 first, once, for every group portal: an unlisted user is not told that the portal
+	// is shared or has no login of theirs. In a group portal the Resolver's Owner is the
+	// sender (D60), so the check is keyed by the sender.
+	group := errors.Is(err, ErrSharedPortal) || errors.Is(err, ErrNoLogin) ||
+		(err == nil && portal != nil && portal.Group)
+	refused := notice{}
+	switch {
+	case group && !h.cfg.groupCalls(sender):
+		refused = replyGroupsOff
+	case errors.Is(err, ErrSharedPortal):
+		refused = replyShared
+	case errors.Is(err, ErrNoLogin):
+		refused = h.net.replyNoLogin(h.d.CommandPrefix, command)
+	case err != nil:
+		log.Warn().Err(err).Msg("looking up the portal failed")
+		refused = h.net.replyNotPortal(h.d.CommandPrefix, command)
+	case portal == nil:
+		refused = h.net.replyNotPortal(h.d.CommandPrefix, command)
+	case sender != portal.Owner:
+		refused = h.net.replyNotOwner()
+	}
+	return portal, login, refused
 }
 
 // commandRefusal is why `!wa call` in room on l is refused: a call already in the room
@@ -310,19 +328,21 @@ func (h *Hub) callerLeft(room Room, since time.Time) bool {
 	return false
 }
 
-// groupTargets are `!wa call`'s checks in the group portal room that ask the network or the
-// homeserver, after CallCommand's local ones (D65's list, then commandRefusal's: the room's
+// groupTargets are the checks of a call from Matrix in the group portal room that ask the network or the
+// homeserver, after the local ones (D65's list, then commandRefusal's or the trigger's: the room's
 // call, a late answer, the setting, the login on l connected, the sweep); none of them
 // may ring: the members a call would ring (one roster read; D51's bounds, and D65's
 // multi for a group call, GroupSession.IsGroupCall), then D50: none of the room's callers in its Element call
-// (one state read), whose membership would answer the ring at once. It returns the
+// (one state read), whose membership would answer the ring at once; own is the state key of
+// the membership that started the call instead, "" for the command: another device of yours
+// there means that this one only joins it. It returns the
 // members and when the state read began (the admission refuses a caller's membership the
 // hub got since), or the refusal.
-func (h *Hub) groupTargets(ctx context.Context, room Room, l *login, log zerolog.Logger) ([]string, time.Time,
+func (h *Hub) groupTargets(ctx context.Context, room Room, l *login, own string, log zerolog.Logger) ([]string, time.Time,
 	notice) {
 	sess, ok := l.sess.(GroupSession)
 	if !ok { // the glue gave a group portal for a network without group calls
-		return nil, time.Time{}, h.net.replyNotPortal(h.d.CommandPrefix)
+		return nil, time.Time{}, h.net.replyNotPortal(h.d.CommandPrefix, CallCommandName)
 	}
 	rctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	targets, err := sess.GroupCallTargets(rctx, room.Peer)
@@ -339,7 +359,7 @@ func (h *Hub) groupTargets(ctx context.Context, room Room, l *login, log zerolog
 	case sess.IsGroupCall(targets) && !h.cfg.GroupCalls.Multi: // DialGroup's split (D51)
 		return nil, time.Time{}, replyMultiOff
 	}
-	switch in, readAt, err := h.callerInCall(ctx, room, log); {
+	switch in, readAt, err := h.callerInCall(ctx, room, own, log); {
 	case err != nil:
 		return nil, time.Time{}, replyCallState
 	case in:
@@ -350,9 +370,9 @@ func (h *Hub) groupTargets(ctx context.Context, room Room, l *login, log zerolog
 }
 
 // callerInCall reports whether one of the group portal room's callers is in its Element call
-// (D50; one state read, begun at readAt): before a ring of ours, which their membership
-// would answer at once. It logs a failed read.
-func (h *Hub) callerInCall(ctx context.Context, room Room, log zerolog.Logger) (in bool, readAt time.Time, err error) {
+// other than with the membership own (D50; one state read, begun at readAt): before a ring of
+// ours, which their membership would answer at once. It logs a failed read.
+func (h *Hub) callerInCall(ctx context.Context, room Room, own string, log zerolog.Logger) (in bool, readAt time.Time, err error) {
 	readAt = time.Now()
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
@@ -362,8 +382,8 @@ func (h *Hub) callerInCall(ctx context.Context, room Room, log zerolog.Logger) (
 		return false, readAt, err
 	}
 	callers := room.callers()
-	for _, m := range present {
-		in = in || m.Active && callers(m.Sender)
+	for key, m := range present {
+		in = in || key != own && m.Active && callers(m.Sender)
 	}
 	return in, readAt, nil
 }

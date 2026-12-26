@@ -75,7 +75,7 @@ func TestE2EGroup(t *testing.T) {
 	// E1 first: until its groupLevels are written, Synapse refuses bob's call.member in G.
 	t.Run("E1-E3, E11: !wa call, alice's join dials nothing, bob's answer dials the group, audio, ending",
 		func(t *testing.T) { e.testGroupCall(t, x) })
-	t.Run("E5: bob's call.member in G: one hint, none for a refresh", func(t *testing.T) { e.testGroupHint(t, x) })
+	t.Run("E5: bob's call.member in G calls the group, a refresh does not", func(t *testing.T) { e.testGroupButton(t, x) })
 	t.Run("E4: !wa call refused while bob is in G's call, not for alice's", func(t *testing.T) { e.testGroupInCall(t, x) })
 	t.Run("E5: a late answer gets no longer rings here", func(t *testing.T) { e.testGroupLateAnswer(t, x) })
 	t.Run("E10: the far side ends; the next !wa call is refused", func(t *testing.T) { e.testGroupFarEnd(t, x) })
@@ -436,49 +436,50 @@ func (e *e2eEnv) recordingOf(t *testing.T, dir, who string) []float32 {
 	return rec
 }
 
-// testGroupHint (E5): bob's call.member in G with no call dials nothing and gets the bot's
-// hint once; a refresh (the same key, a later expiry) gets none.
-func (e *e2eEnv) testGroupHint(t *testing.T, x *e2eHub) {
+// testGroupButton (E5, D83): bob's call.member in G with no call dials the group at once,
+// without a ring; a refresh (the same key, a later expiry) changes nothing.
+func (e *e2eEnv) testGroupButton(t *testing.T, x *e2eHub) {
 	g := e.rooms["G"]
 	start := time.Now()
 	n := x.sess.dials.Load()
 	key, _ := e.rawJoin(t, g.ID)
-	e2eWaitFor(t, "the hint", 10*time.Second, func() bool { return len(e.notices(t, g.ID, e.botID, start)) > 0 })
+	leg := x.sess.dialled(t, 15*time.Second)
 	svc, err := rtc.ServiceURL(t.Context(), e.human)
 	if err != nil {
 		t.Fatal(err)
 	}
 	refresh := rtc.MemberContent(e.human.UserID, "E2ERAW", svc, g.ID, rtc.IntentAudio)
-	refresh["expires"] = refresh["expires"].(int64) + 60_000
+	refresh["expires"], refresh["created_ts"] = refresh["expires"].(int64)+60_000, start.UnixMilli()
 	if _, err := e.human.SendStateEvent(t.Context(), g.ID, rtc.CallMemberEventType, key, refresh); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(3 * time.Second)
-	if got, want := e.notices(t, g.ID, e.botID, start), noticeGroupHint("!wa").text; !slices.Equal(got, []string{want}) {
-		t.Errorf("bot notices %q, want one hint %q", got, want)
-	}
-	if line := e.lastLine(t, "call membership in a group portal: not calling"); line["notice"] != "group_hint" {
-		t.Errorf("the membership's line %v", line)
-	}
-	if d := x.sess.dials.Load() - n; d != 0 {
+	if d := x.sess.dials.Load() - n; d != 1 {
 		t.Errorf("dialled %d times", d)
 	}
-	if r, j := e.ringsIn(t, g.ID, start), e.memberJoins(t, g.ID, e.botID, start); len(r) != 0 || len(j) != 0 {
-		t.Errorf("%d rings, %d joins of the bot's; want none", len(r), len(j))
+	if r := e.ringsIn(t, g.ID, start); len(r) != 0 {
+		t.Errorf("%d rings, want none", len(r))
 	}
+	leg.end("rejected")
+	x.idle(t, g.ID, 15*time.Second)
+	e.checkGroupEnd(t, g.ID, start, e2eGroupName+" declined the WhatsApp call")
 	e.rawLeave(t, g.ID, key)
+	x.aMinuteOn(t, e, g.ID)
 	time.Sleep(e2ePause)
 }
 
-// testGroupInCall (E4): with bob in G's Element call, `!wa call` is refused with D50's text
-// and nothing rings; with only alice in it, it is not refused, the ring is bob's alone,
+// testGroupInCall (E4): with bob in G's Element call after a call that ended, `!wa call` is
+// refused with D50's text and
+// nothing rings; with only alice in it, it is not refused, the ring is bob's alone,
 // her membership does not answer, and bob's decline ends the call as cancelled.
 func (e *e2eEnv) testGroupInCall(t *testing.T, x *e2eHub) {
 	g := e.rooms["G"]
+	key, _ := e.rawJoin(t, g.ID)
+	x.sess.dialled(t, 15*time.Second).end("rejected")
+	x.idle(t, g.ID, 15*time.Second)
+	time.Sleep(e2ePause)
 	start := time.Now()
 	n := x.sess.dials.Load()
-	key, _ := e.rawJoin(t, g.ID)
-	e2eWaitFor(t, "the hint", 10*time.Second, func() bool { return len(e.notices(t, g.ID, e.botID, start)) > 0 })
 	if got, want := x.h.CallCommand(t.Context(), g.ID, e.human.UserID, nil), replyInElementCall("!wa").text; got != want {
 		t.Errorf("CallCommand with bob in the call = %q, want %q", got, want)
 	}
@@ -519,7 +520,7 @@ func (e *e2eEnv) testGroupInCall(t *testing.T, x *e2eHub) {
 }
 
 // testGroupLateAnswer (E5): `!wa call`'s ring runs out; bob's call.member inside the
-// late-answer window gets the group's "no longer rings here" instead of the hint; nothing dials.
+// late-answer window gets the group's "no longer rings here"; nothing dials.
 func (e *e2eEnv) testGroupLateAnswer(t *testing.T, x *e2eHub) {
 	g := e.rooms["G"]
 	x.h.t.ring, x.h.t.lateAnswer = 5*time.Second, LateAnswerWindow // read by the call's goroutine, started after this

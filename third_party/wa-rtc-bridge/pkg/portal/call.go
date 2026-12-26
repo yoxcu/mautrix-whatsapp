@@ -68,7 +68,7 @@ func (h *Hub) Offer(ctx context.Context, l *Login, o Offer) {
 		return
 	}
 	log = log.With().Stringer("room_id", room.ID).Logger()
-	if why := h.groupOfferRefusal(*room, o.Video); why != "" {
+	if why := h.groupOfferRefusal(*room); why != "" {
 		log.Info().Str("why", why).Msg(notBridged)
 		return
 	}
@@ -125,6 +125,7 @@ func (h *Hub) Offer(ctx context.Context, l *Login, o Offer) {
 		l.wg.Done()
 	}()
 	leg = o.NewLeg(log)
+	h.setRinger(c, leg)
 	go h.runInbound(l, *room, c, leg, video, people, log)
 }
 
@@ -133,8 +134,9 @@ const notBridged = "not bridged; it keeps ringing on the phones"
 
 // groupOfferRefusal is why a group call that someone else started does not ring in room
 // (D76), "" if nothing here speaks against it, or room is a DM portal. A call offered as a
-// group call has two or more other members, so it needs D65's multi as well.
-func (h *Hub) groupOfferRefusal(room Room, video bool) string {
+// group call has two or more other members, so it needs D65's multi as well. One started as a
+// video call is bridged as one or, as videoModes has it, as a voice call (D84).
+func (h *Hub) groupOfferRefusal(room Room) string {
 	switch {
 	case !room.Group:
 		return ""
@@ -142,8 +144,6 @@ func (h *Hub) groupOfferRefusal(room Room, video bool) string {
 		return "group calls are not switched on for this account"
 	case !h.cfg.GroupCalls.Multi:
 		return "calls to groups with more than one other member are not switched on"
-	case video:
-		return "a group video call"
 	}
 	return ""
 }
@@ -245,7 +245,9 @@ func (h *Hub) callRefusal(room id.RoomID, l *login, s callSetting, settingErr er
 // onCallMember) with the owner's call setting s, or refuses it with the bot's notice
 // (outboundRefusal; settingErr: the setting could not be read). Either way it opens the
 // room's pending decline, before the next event: Element Call sends its ring
-// notification right after the membership.
+// notification right after the membership. In a group portal it calls the group, as a video
+// call wherever `!wa call video` may, whichever button it was (D83); but not while your
+// client may have rejoined by itself, as mayRing has it for a call that others start.
 func (h *Hub) trigger(ctx context.Context, evt *event.Event, room Room, login LoginKey, s callSetting,
 	settingErr error) {
 	log := h.log.With().Str("direction", "outbound").Str("start", "membership").Stringer("room_id", room.ID).
@@ -257,22 +259,29 @@ func (h *Hub) trigger(ctx context.Context, evt *event.Event, room Room, login Lo
 		return
 	}
 	l := h.current[login]
-	refusal := h.outboundRefusal(room.ID, l, s, settingErr)
+	var refusal notice
+	switch now := time.Now(); {
+	case room.Group && h.late[room.ID].open(now):
+		refusal = h.net.noticeGroupCallEnded(h.d.CommandPrefix)
+	case room.Group && h.callerLeft(room, now.Add(-h.t.lateRejoin)):
+		if refusal = h.callRefusal(room.ID, l, s, settingErr); refusal.kind == "" {
+			refusal = h.net.noticeRejoined(h.d.CommandPrefix)
+		}
+	default:
+		refusal = h.outboundRefusal(room.ID, l, s, settingErr)
+	}
 	if rs.pending != nil {
 		h.endPending(rs.pending)
 		rs = h.room(room.ID)
 	}
-	p := &pending{room: room.ID, trigger: evt.ID, owner: room.Owner}
+	p := &pending{room: room.ID, trigger: evt.ID, key: *evt.StateKey, owner: room.Owner}
 	rs.pending = p
 	if refusal.kind != "" {
 		h.mu.Unlock()
 		if l != nil {
 			log = log.With().Str("peer_jid", l.sess.LogPeer(ctx, room.Peer)).Logger()
 		}
-		log.Info().Str("why", refusal.kind).Msg("outbound trigger refused: declining for the bot and the ghost")
-		ident, _ := h.identity(room)
-		h.requestDecline(ctx, p, false, h.d.Bot, ident)
-		go h.botNotice(context.WithoutCancel(ctx), room.ID, refusal, log)
+		h.refuseTrigger(ctx, room, p, refusal, log)
 		return
 	}
 	c := &activeCall{events: make(chan *event.Event, eventBuffer)}
@@ -280,9 +289,29 @@ func (h *Hub) trigger(ctx context.Context, evt *event.Event, room Room, login Lo
 	l.wg.Add(1)
 	h.mu.Unlock()
 	log = log.With().Str("peer_jid", l.sess.LogPeer(ctx, room.Peer)).Logger()
-	video := s.limit(bridge.OutgoingVideo(rtc.MemberIntent(evt))) // D32: Element's button decides
-	log.Info().Stringer("setting", s).Stringer("video_mode", video).Msg("outbound trigger: calling the contact on " + h.net.Name)
-	go h.runOutbound(l, room, c, p, nil, video, bridge.VideoNone, log)
+	intent, whom := rtc.MemberIntent(evt), "contact" // D32: Element's button decides
+	if room.Group {
+		intent, whom = rtc.IntentVideo, "group"
+	}
+	video, people := h.videoModes(room, s.limit(bridge.OutgoingVideo(intent)))
+	if room.Group {
+		log = log.With().Stringer("people_video_mode", people).Logger()
+	}
+	log.Info().Stringer("setting", s).Stringer("video_mode", video).
+		Msg("outbound trigger: calling the " + whom + " on " + h.net.Name)
+	go h.runOutbound(l, room, c, p, nil, video, people, log)
+}
+
+// refuseTrigger answers p's trigger with refusal: Element's ring is declined for the bot and
+// the room's identity, and the bot says why.
+func (h *Hub) refuseTrigger(ctx context.Context, room Room, p *pending, refusal notice, log zerolog.Logger) {
+	log.Info().Str("why", refusal.kind).Msg("outbound trigger refused: declining for the bot and the ghost")
+	users := []id.UserID{h.d.Bot}
+	if ident, _ := h.identity(room); ident != h.d.Bot {
+		users = append(users, ident)
+	}
+	h.requestDecline(ctx, p, false, users...)
+	go h.botNotice(context.WithoutCancel(ctx), room.ID, refusal, log)
 }
 
 // runOutbound runs an admitted outgoing call as the room's identity (the ghost; the bot in
@@ -292,7 +321,9 @@ func (h *Hub) trigger(ctx context.Context, evt *event.Event, room Room, login Lo
 // the identity rings the room, the first human to join (in a group portal: the owner,
 // m8-plan D46) is the answer, and an unanswered ring opens the late-answer window. In a
 // group portal the answer dials targets, the members `!wa call` read (D51), and the
-// members' tiles join with people as their mode.
+// members' tiles join with people as their mode; a trigger there has its targets read here,
+// off the events' goroutine, and may still be refused. It needs no workaround: Element Call
+// waits for nobody there, and the pulse would share the bot's own membership.
 func (h *Hub) runOutbound(l *login, room Room, c *activeCall, p *pending, targets []string, video, people bridge.VideoMode,
 	log zerolog.Logger) {
 	defer guard.Recover(log, nil)
@@ -300,6 +331,14 @@ func (h *Hub) runOutbound(l *login, room Room, c *activeCall, p *pending, target
 	var out bridge.Outcome
 	defer func() { h.callOver(l, room, c, p, h.belongsUntil(out)) }()
 	ctx := l.ctx
+	if room.Group && p != nil {
+		var refusal notice
+		if targets, _, refusal = h.groupTargets(ctx, room, l, p.key, log); refusal.kind != "" {
+			h.refuseTrigger(ctx, room, p, refusal, log)
+			return
+		}
+		log = log.With().Int("members", len(targets)).Logger()
+	}
 	var pulses sync.WaitGroup
 	pctx, stopPulse := context.WithCancel(ctx)
 	defer pulses.Wait() // before the gate opens: the next call's pulse has the same state key
@@ -308,7 +347,7 @@ func (h *Hub) runOutbound(l *login, room Room, c *activeCall, p *pending, target
 	o.NoRing = p != nil
 	pr := &portalRoom{h: h, l: l, room: room, people: people, log: log}
 	defer pr.unmarkCall() // before pulses.Wait, which may take the pulse's whole length
-	if h.cfg.RingRecipientWorkaround && p != nil {
+	if h.cfg.RingRecipientWorkaround && p != nil && !room.Group {
 		o.OnAnswered = func() {
 			pulses.Go(func() { h.pulse(pctx, l, room, log) })
 		}
@@ -331,7 +370,11 @@ func (h *Hub) runOutbound(l *login, room Room, c *activeCall, p *pending, target
 	}
 	dial := func(ctx context.Context, video bool) (bridge.OutboundLeg, error) {
 		if room.Group {
-			return l.sess.(GroupSession).DialGroup(ctx, room.Peer, targets, video, log) // groupTargets checked the session
+			leg, err := l.sess.(GroupSession).DialGroup(ctx, room.Peer, targets, video, log) // groupTargets checked the session
+			if err == nil {
+				h.setRinger(c, leg)
+			}
+			return leg, err
 		}
 		return l.sess.Dial(ctx, room.Peer, video, func(callID string) {
 			h.mu.Lock()
@@ -411,7 +454,7 @@ var _ bridge.MatrixRoom = (*portalRoom)(nil)
 
 // Notice posts the core's end notice (the portal's calls have no start notice). In a group
 // portal it says to leave the Element call, which Element Call never does by itself there
-// and which would make the next `!wa call` refuse (m8-plan D55, D50); not if we never
+// and which makes the next `!wa call` refuse and the call button do nothing (m8-plan D55, D50); not if we never
 // joined that call, so nobody was rung there. An incoming call that is offered again does not
 // repeat its last notice.
 func (r *portalRoom) Notice(ctx context.Context, text string) error {
@@ -474,7 +517,7 @@ func (r *portalRoom) mayRing(ctx context.Context) error {
 	if rejoin {
 		return notRungRejoin
 	}
-	switch in, _, err := r.h.callerInCall(ctx, r.room, r.log); {
+	switch in, _, err := r.h.callerInCall(ctx, r.room, "", r.log); {
 	case err != nil:
 		return notRungUnreadable
 	case in:

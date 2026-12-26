@@ -34,6 +34,9 @@ const (
 	// drops (V3: SendVideoWithDuration does not block on the network, so it fills only
 	// if our own goroutine stalls, D41).
 	sendQueue = 8
+	// heldLimit is how long our camera may be on without reaching WhatsApp before the log
+	// says why: above every wait of a call that works.
+	heldLimit = 3 * time.Second
 )
 
 // D27's durations for SendVideoWithDuration, which sets the RTP step after the frame.
@@ -94,7 +97,7 @@ type step struct {
 	why       string        // the stanza's reason, for its log line
 	request   bool          // call VideoIn's requestKeyframe
 	arm, stop bool          // (re)start the idle timer at sendIdle, or stop it
-	info      string        // an Info line: our camera not sent in a voice call (once per call), the answer to our 11
+	info      string        // an Info line: our camera does not reach WhatsApp, the answer to our 11
 }
 
 // sender is the state of the Leg's send half (D29, D30), a pure type: the Leg calls it
@@ -139,6 +142,8 @@ type sender struct {
 	onFailed    time.Time // our last 1 or 11 that failed: a frame keyframeRetry later tries again; zero = none
 	prevRTP     uint32    // the previous handed frame's RTP time ...
 	prevHanded  bool      // ... if the previous frame was handed: the next duration is the delta
+	held        string    // why our camera's frames do not reach WhatsApp now; "" = they do, or it is off
+	heldFrom    time.Time // since when; zero = logged
 	voiceLogged bool
 	errLogged   bool               // a frame meowcaller refused
 	onLogged    bool               // a failed 1 or 11
@@ -236,9 +241,13 @@ func (s *sender) frame(now time.Time, key bool, rtp uint32, full bool) step {
 	st := step{arm: s.open() && s.video && !s.latch}
 	retry := now.Sub(s.onFailed) < keyframeRetry // after a failed 1 or 11
 	var dropped *int
+	held := "" // why, if it is not as it should be
 	switch {
 	case !s.open():
 		dropped = &s.st.DroppedBeforeAnswer
+		if s.answered {
+			held = "no audio of the call has arrived yet"
+		}
 	case s.latch:
 		dropped = &s.st.DroppedOff
 	case !s.video && (s.refused || s.noUpgrade || s.grouped): // D21's voice, a declined 11, the phone's 0, a group call
@@ -263,16 +272,22 @@ func (s *sender) frame(now time.Time, key bool, rtp uint32, full bool) step {
 	case s.announced == turningOn:
 		dropped = &s.st.DroppedGated
 	case s.needIDR && !key:
-		dropped = &s.st.DroppedWaitIDR
+		dropped, held = &s.st.DroppedWaitIDR, "it needs a key frame of its source"
 		st.request = now.Sub(s.lastRequest) >= keyframeRetry
 		if st.request {
 			s.ask(now)
 		}
 	case full: // the P frames after it would reference a frame the phone never got
-		dropped = &s.st.DroppedQueue
+		dropped, held = &s.st.DroppedQueue, "the queue to WhatsApp is full"
 		s.needIDR = true
 		st.request = true
 		s.ask(now)
+	}
+	if dropped == &s.st.DroppedGated {
+		held = "WhatsApp was not told yet that it is on"
+	}
+	if s.stuck(now, held) {
+		st.info = "our camera does not reach WhatsApp: " + held
 	}
 	if dropped != nil {
 		*dropped++
@@ -292,6 +307,19 @@ func (s *sender) frame(now time.Time, key bool, rtp uint32, full bool) step {
 		}
 	}
 	return st
+}
+
+// stuck notes why a frame at now does not reach WhatsApp ("": it does, or our camera is off)
+// and reports, once, that the same reason has held for heldLimit.
+func (s *sender) stuck(now time.Time, why string) bool {
+	if why != s.held {
+		s.held, s.heldFrom = why, now
+	}
+	if why == "" || s.heldFrom.IsZero() || now.Sub(s.heldFrom) < heldLimit {
+		return false
+	}
+	s.heldFrom = time.Time{}
+	return true
 }
 
 // handed is meowcaller's answer to a handed frame; it reports whether to log the error
@@ -323,11 +351,12 @@ func (s *sender) requested(now time.Time) {
 	}
 }
 
-// peerKeyframe is meowcaller's OnVideoKeyframeRequest: the phone's PLI/FIR, or its own
-// after the phone's 4. meowcaller already waits for an IDR.
-func (s *sender) peerKeyframe(now time.Time) step {
+// peerKeyframe is meowcaller's OnVideoKeyframeRequest: a phone's PLI/FIR, someone who joined
+// a group call, or its own after the phone's 4 or a loss of ours. held: meowcaller drops our
+// video until the IDR, and so do we; else it goes on until then, as the others decode it (D85).
+func (s *sender) peerKeyframe(now time.Time, held bool) step {
 	s.st.KeyframeRequests++
-	s.needIDR = true
+	s.needIDR = s.needIDR || held
 	s.requested(now)
 	return step{request: true}
 }
@@ -546,7 +575,8 @@ func (l *Leg) hand(au []byte, key bool, d time.Duration) {
 // peerKeyframe is meowcaller's OnVideoKeyframeRequest, on its media goroutine or
 // whatsmeow's: it only sets the sender's flag and asks the source.
 func (l *Leg) peerKeyframe(now time.Time) {
-	l.sendEvent(func(s *sender) step { return s.peerKeyframe(now) })
+	held := l.call.VideoWaitsForKeyframe()
+	l.sendEvent(func(s *sender) step { return s.peerKeyframe(now, held) })
 }
 
 // idleFired is the idle timer's function.

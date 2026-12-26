@@ -1,6 +1,7 @@
 package wa
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"sync"
@@ -94,8 +95,12 @@ type control interface {
 	StartVideo() error
 	RequestPeerKeyframe() error
 	RequestParticipantKeyframe(ssrc uint32) error
+	VideoWaitsForKeyframe() bool
 	SendVideoWithDuration(accessUnit []byte, duration time.Duration) error
 	OnParticipantAudio(fn func(meowcaller.ParticipantAudioFrame))
+	GroupState() (meowcaller.GroupCallState, bool)
+	State() meowcaller.CallPhase
+	RingParticipant(ctx context.Context, target string) error
 	SetMediaPaused(paused bool)
 }
 

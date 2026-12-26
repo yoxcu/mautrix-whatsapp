@@ -1,6 +1,7 @@
 package wa
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"github.com/purpshell/meowcaller"
 	"github.com/purpshell/meowcaller/rtp"
 	"github.com/rs/zerolog"
+	"go.mau.fi/whatsmeow/types"
 
 	"wa-rtc-bridge/pkg/bridge"
 	"wa-rtc-bridge/pkg/media"
@@ -72,6 +74,7 @@ type fakeCall struct {
 	onState     func(meowcaller.VideoState) // the Leg's OnVideoState
 	sendErr     error
 	video       bool          // IsVideo
+	from        types.JID     // whose state peer and peer4 pass on; empty: nobody's
 	group       bool          // of more than the peer and us (mc's multiParty)
 	acceptErr   error         // AcceptVideo's
 	acceptBlock chan struct{} // non-nil: AcceptVideo waits until it is closed
@@ -79,6 +82,9 @@ type fakeCall struct {
 	enableErr   error         // SetVideoEnabled(true)'s, read under mu
 	startErr    error         // StartVideo's, read under mu
 	keyframeErr error         // RequestPeerKeyframe's
+	roster      meowcaller.GroupCallState
+	phase       meowcaller.CallPhase
+	ringErr     error         // RingParticipant's
 	block       chan struct{} // non-nil: SendVideoWithDuration waits until it is closed
 	endIn       chan struct{} // non-nil: EndLocally closes it on entry, then waits for endBlock
 	endBlock    chan struct{}
@@ -143,6 +149,14 @@ func (f *fakeCall) OnParticipantAudio(fn func(meowcaller.ParticipantAudioFrame))
 
 // SetMediaPaused loses our video while paused, and asks at the end for the IDR an open
 // sender then waits for (mc's mediaResumed).
+func (f *fakeCall) GroupState() (meowcaller.GroupCallState, bool) {
+	return f.roster, f.roster.Participants != nil
+}
+func (f *fakeCall) State() meowcaller.CallPhase { return f.phase }
+func (f *fakeCall) RingParticipant(_ context.Context, target string) error {
+	f.record("ring " + target)
+	return f.ringErr
+}
 func (f *fakeCall) SetMediaPaused(paused bool) {
 	f.mu.Lock()
 	ask := f.paused && !paused && f.active && !f.sendGated && f.keyframeRequired
@@ -250,19 +264,20 @@ func (f *fakeCall) disable() { // f.mu held
 	f.active, f.sendGated, f.keyframeRequired = false, false, true
 }
 
-// pli is the phone's PLI for our video.
-func (f *fakeCall) pli() {
+// pli is a phone's PLI for our video: it stops nothing (mc's runMedia).
+func (f *fakeCall) pli() { f.onKeyframe() }
+
+func (f *fakeCall) VideoWaitsForKeyframe() bool {
 	f.mu.Lock()
-	f.keyframeRequired = true
-	f.mu.Unlock()
-	f.onKeyframe()
+	defer f.mu.Unlock()
+	return f.keyframeRequired
 }
 
 // peer4 is the phone's state 4: meowcaller announces our camera on itself and asks for
 // a key frame, then passes the state on. In a group call it only passes a member's on.
 func (f *fakeCall) peer4() {
 	if f.group {
-		f.onState(meowcaller.VideoState{Raw: 4})
+		f.onState(meowcaller.VideoState{Raw: 4, Sender: f.from, Orientation: -1})
 		return
 	}
 	f.record("their 4: meowcaller's 1")
@@ -295,7 +310,7 @@ func (f *fakeCall) peer(raw int) {
 	if raw == 1 && gated && f.localVideo {
 		f.onKeyframe()
 	}
-	f.onState(meowcaller.VideoState{Raw: raw, Upgrade: raw == 3 || raw == 11})
+	f.onState(meowcaller.VideoState{Raw: raw, Upgrade: raw == 3 || raw == 11, Sender: f.from})
 }
 
 func (f *fakeCall) finish(call, reason string) error {

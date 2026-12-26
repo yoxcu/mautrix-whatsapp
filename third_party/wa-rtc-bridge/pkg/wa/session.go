@@ -42,6 +42,7 @@ type Session struct {
 	log   zerolog.Logger
 	// signalling is the level of the offer and accept lines; see SetSignallingLevel.
 	signalling zerolog.Level
+	reminded   func(callID string, group types.JID) // OnReminder's
 
 	mu     sync.Mutex
 	offers map[string]offered   // call ID → what its offer said, until OnIncomingCall consumes it
@@ -132,7 +133,7 @@ func (s *Session) SetSignallingLevel(level zerolog.Level) { s.signalling = level
 // caller's LID↔PN mapping, ends an incoming call that another device of our account
 // answered (acceptedElsewhere), and logs the call stanzas meowcaller does not explain:
 // which device accepted, rejected or ended a call, an offer's ended-shaped attributes and
-// its group roster's counts, a group call's notice, and the rest by kind. Devices and
+// its group roster's counts, a group call's notice and its reminder, and the rest by kind. Devices and
 // creators are named by LogJID, groups masked (m8-plan D56); never a roster's numbers.
 func (s *Session) preHandle(evt any) {
 	ctx := s.WA.BackgroundEventCtx
@@ -192,10 +193,86 @@ func (s *Session) preHandle(evt any) {
 		}
 		child := &kids[0]
 		ag, cag := e.Node.AttrGetter(), child.AttrGetter()
-		s.stanzaLine(ctx, child.Tag, types.BasicCallMeta{From: ag.OptionalJIDOrEmpty("from"),
+		meta := types.BasicCallMeta{From: ag.OptionalJIDOrEmpty("from"), Timestamp: ag.OptionalUnixTime("t"),
 			CallCreator: cag.OptionalJIDOrEmpty("call-creator"), CallID: cag.OptionalString("call-id"),
-			GroupJID: cag.OptionalJIDOrEmpty("group-jid")}, child)
+			GroupJID: cag.OptionalJIDOrEmpty("group-jid")}
+		if child.Tag == "reminder" {
+			s.reminder(ctx, meta, e.Node, child)
+			return
+		}
+		s.stanzaLine(ctx, child.Tag, meta, child)
 	}
+}
+
+// OnReminder registers fn for a <reminder> about a running group call that our account is
+// not in (D79), on whatsmeow's event goroutine: it must not block. Call it before connecting.
+func (s *Session) OnReminder(fn func(callID string, group types.JID)) { s.reminded = fn }
+
+// reminder handles the call stanza node's <reminder> child, probably a member's wave (D79).
+// What it means and who sent it is not proven, so its line shows the shape of the whole stanza.
+// A stanza without a group is matched with the call's last offer.
+func (s *Session) reminder(ctx context.Context, m types.BasicCallMeta, node, child *waBinary.Node) {
+	if groupOf(m, child).IsEmpty() {
+		s.mu.Lock()
+		m.GroupJID = s.offers[m.CallID].group
+		s.mu.Unlock()
+	}
+	self := ""
+	if info, ok := groupInfo(child); ok {
+		for _, u := range info.GetChildrenByTag("user") {
+			if own, _ := s.ownDevice(u.AttrGetter().OptionalJIDOrEmpty("jid")); own {
+				self = u.AttrGetter().OptionalString("state")
+			}
+		}
+	}
+	var age time.Duration
+	if !m.Timestamp.IsZero() {
+		age = time.Since(m.Timestamp)
+	}
+	ignored, group := "", groupOf(m, child)
+	switch {
+	case m.CallID == "" || group.IsEmpty():
+		ignored = "it names no call of a group"
+	case self == "connected":
+		ignored = "our account is in the call"
+	case age > MaxOfferAge:
+		ignored = "stale (replayed after being offline)"
+	}
+	ev := s.callLine(ctx, s.log.Info(), m, child, true).Float64("age_s", age.Seconds()).Str("self", self).
+		Str("ignored", ignored).Str("stanza", s.shape(ctx, node))
+	stanzaDetails(ev, child).Msg("whatsapp call reminder")
+	if ignored == "" && s.reminded != nil {
+		s.reminded(m.CallID, group)
+	}
+}
+
+// plainAttrs are the attributes whose value shape shows: a word or number of the protocol.
+var plainAttrs = []string{"action", "connected-limit", "count", "joinable", "kind", "media", "reason", "state",
+	"transaction-id", "type"}
+
+// shape is n's tags and attributes, without a roster's users or any content: a JID by LogJID, one
+// of plainAttrs through MaskText, of any other value (it may be a name) only that it is there.
+func (s *Session) shape(ctx context.Context, n *waBinary.Node) string {
+	parts := make([]string, 0, len(n.Attrs))
+	for name, v := range n.Attrs {
+		switch v := v.(type) {
+		case types.JID:
+			name += "=" + s.LogJID(ctx, v)
+		case string:
+			if slices.Contains(plainAttrs, name) {
+				name += "=" + MaskText(v)
+			}
+		}
+		parts = append(parts, name)
+	}
+	slices.Sort(parts)
+	kids := n.GetChildren()
+	for i := range kids {
+		if kids[i].Tag != "user" {
+			parts = append(parts, s.shape(ctx, &kids[i]))
+		}
+	}
+	return "<" + strings.Join(append([]string{n.Tag}, parts...), " ") + ">"
 }
 
 // callLine adds what every call stanza line names: the call ID, the sending device and,

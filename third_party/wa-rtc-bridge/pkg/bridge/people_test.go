@@ -34,6 +34,7 @@ type crowd struct {
 
 	mu       sync.Mutex
 	in       []Person
+	people   int                                                 // made by person
 	asked    int                                                 // Connected calls
 	joins    map[string][]time.Time                              // each join's time
 	calls    map[string]*crowdCall                               // the last join's
@@ -49,6 +50,7 @@ type crowd struct {
 type crowdPerson struct {
 	c     *crowd
 	name  string
+	n     int
 	voice *media.Mixer
 	cam   media.VideoSwitch // where SendVideoTo's frames go
 	asked atomic.Int32      // RequestKeyframe calls
@@ -57,6 +59,7 @@ type crowdPerson struct {
 func (p *crowdPerson) SendVideoTo(sink media.VideoSink) { p.cam.Set(sink) }
 func (p *crowdPerson) RequestKeyframe()                 { p.asked.Add(1) }
 func (p *crowdPerson) ID() string                       { return p.name }
+func (p *crowdPerson) Number() int                      { return p.n }
 func (p *crowdPerson) Take() media.Source               { p.c.add(p.name + " take"); return p.voice }
 func (p *crowdPerson) Return()                          { p.c.add(p.name + " return") }
 
@@ -127,7 +130,8 @@ func (c *crowd) wake() {
 }
 
 func (c *crowd) person(name string) *crowdPerson {
-	return &crowdPerson{c: c, name: name, voice: media.NewMixer()}
+	c.people++
+	return &crowdPerson{c: c, name: name, n: c.people, voice: media.NewMixer()}
 }
 
 // enter and leave change who is connected and let the loop run.

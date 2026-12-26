@@ -88,6 +88,7 @@ type e2ePeople struct {
 type e2ePerson struct {
 	p     *e2ePeople
 	id    string
+	n     int // from 1
 	voice *media.Clip
 	here  atomic.Bool // in the call
 	leave func()      // out of p.out; nil while taken
@@ -103,7 +104,7 @@ func newE2EPeople() *e2ePeople {
 }
 
 func (p *e2ePeople) person(id string, voice []float32) *e2ePerson {
-	x := &e2ePerson{p: p, id: id, voice: media.NewClip(voice, true), Source: e2evideo.NewSource(nil)}
+	x := &e2ePerson{p: p, id: id, n: len(p.all) + 1, voice: media.NewClip(voice, true), Source: e2evideo.NewSource(nil)}
 	x.leave = p.out.Add(x)
 	return x
 }
@@ -151,6 +152,8 @@ func (p *e2ePeople) Connected() []bridge.Person {
 func (p *e2ePeople) Changed() <-chan struct{} { return p.changed }
 
 func (x *e2ePerson) ID() string { return x.id }
+
+func (x *e2ePerson) Number() int { return x.n }
 
 func (x *e2ePerson) Take() media.Source {
 	x.p.mu.Lock()

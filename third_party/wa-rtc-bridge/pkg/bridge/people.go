@@ -35,6 +35,9 @@ type Person interface {
 	// ID is stable for the call; the room maps it to a ghost. It may carry a phone
 	// number: never log it.
 	ID() string
+	// Number is stable for the call too and names them in the log, the leg's lines and the
+	// tiles' alike.
+	Number() int
 	Take() media.Source // out of the leg's AudioOut; the caller is now the one puller
 	// Return puts the voice back into AudioOut, once the caller no longer pulls Take's
 	// source; a person who has left has none to put back.
@@ -146,9 +149,7 @@ type tiles struct {
 	over     chan struct{} // closed when the last tile is gone, after stop
 	ops      chan func()   // what loop runs next
 
-	all  map[Person]*tile // loop only: who is connected, or was within tileGrace, or has a tile
-	seen int              // loop only: people so far, for the log
-
+	all  map[Person]*tile   // loop only: who is connected, or was within tileGrace, or has a tile
 	away map[id.UserID]bool // loop only: who left the room since, and is not back
 
 	moving  bool      // loop only: own hides or comes back
@@ -260,8 +261,7 @@ func (t *tiles) pass(now time.Time, stopped bool) {
 	for _, who := range connected {
 		in[who] = true
 		if t.all[who] == nil {
-			t.seen++
-			t.all[who] = &tile{who: who, since: now, log: t.log.With().Int("person", t.seen).Logger()}
+			t.all[who] = &tile{who: who, since: now, log: t.log.With().Int("person", who.Number()).Logger()}
 		}
 	}
 	opening := 0

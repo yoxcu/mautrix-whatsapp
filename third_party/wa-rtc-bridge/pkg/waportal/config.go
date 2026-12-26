@@ -16,9 +16,9 @@ calls:
     # noticed (about 45 s after the loss). true = from 2 s after the loss the contact gets no audio and video, their
     # phone shows "Reconnecting" and hangs up by itself about 33 s after the loss; false = they hear silence.
     hold_pause_media: true
-    # WhatsApp group calls from group portals: "!wa call" in a group portal rings you, and your answer calls the
-    # group on WhatsApp as a voice call. With multi, a voice call that someone else starts in the group rings you
-    # there too; while it rings (up to 90 s), another incoming call rings on your phone only. Not in group portals
+    # WhatsApp group calls from group portals: Element's call button in a group portal calls the group on WhatsApp;
+    # "!wa call" rings you there first, and your answer calls the group as a voice call. With multi, a call that
+    # someone else starts in the group rings you there too; while it rings (up to 90 s), another incoming call rings on your phone only. Not in group portals
     # shared with another Matrix user's login or with a relay.
     group_calls:
         # The Matrix users whose logins have group calls, e.g. ["@you:example.com"]. Empty = nobody: group
@@ -26,10 +26,11 @@ calls:
         # for good (its power levels), which enables Element's call buttons in it.
         users: []
         # false = only groups with one other member, called 1:1. true = groups with up to 31 other members too:
-        # "!wa call" rings every member's phone, and calls that others start ring here.
+        # the call button and "!wa call" ring every member's phone, and calls that others start ring here.
         multi: false
-        # true = "!wa call video" calls a group as a WhatsApp video call, with your camera, and every group call shows
-        # the members' cameras on their tiles, at most 6 at once. Not tried with real WhatsApp groups yet.
-        # false = the command refuses it and rings nobody, and nobody's camera is shown. "!wa call" never sends yours.
+        # true = the call button and "!wa call video" call a group as a WhatsApp video call, with your camera, one
+        # that others start as a video call is one here too, and every group call shows the members' cameras on their
+        # tiles, at most 6 at once. false = all of them are voice calls, nobody's camera is shown, and
+        # "!wa call video" is refused. "!wa call" never sends your camera.
         video: false
 `

@@ -76,15 +76,15 @@ var (
 	noticeCallEnded         = waNet.noticeCallEnded()
 	noticeSettingUnreadable = waNet.noticeSettingUnreadable()
 	noticeCallsOff          = waNet.noticeCallsOff
-	noticeGroupHint         = waNet.noticeGroupHint
+	noticeRejoined          = waNet.noticeRejoined
 	noticeGroupCallEnded    = waNet.noticeGroupCallEnded
+	replyInElementCall      = waNet.replyInElementCall
 	replyNotOwner           = waNet.replyNotOwner()
 	replyInCall             = waNet.replyInCall()
 	replyNoMembers          = waNet.replyNoMembers()
 	replyRoster             = waNet.replyRoster()
 	replyGroupRing          = waNet.replyGroupRing()
 	replyGroupVideoRing     = waNet.replyGroupVideoRing()
-	replyInElementCall      = waNet.replyInElementCall
 )
 
 // hsReq is one request the fake homeserver answered.
@@ -608,6 +608,8 @@ type fakeLeg struct {
 	log      []string // "answer", "reject", "drop", "hangup <reason>"
 	hungUpAt time.Time
 	reason   string
+	in, away []string // Members'
+	ringErr  error    // RingMember's
 }
 
 func newFakeLeg() *fakeLeg {
@@ -647,6 +649,17 @@ func (l *fakeLeg) PauseMedia(paused bool) {
 	} else {
 		l.record("resume")
 	}
+}
+
+func (l *fakeLeg) Members() (in, out []string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.in, l.away
+}
+
+func (l *fakeLeg) RingMember(_ context.Context, person string) error {
+	l.record("ring " + person)
+	return l.ringErr
 }
 
 func (l *fakeLeg) Play(media.Source)         {}

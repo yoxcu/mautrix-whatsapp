@@ -188,6 +188,22 @@ func TestGroupOfferThroughAttach(t *testing.T) {
 	}
 }
 
+// A reminder reaches the hub with its group as the peer (D79); it is no call: nothing is bridged.
+func TestReminderThroughAttach(t *testing.T) {
+	d, logs, s := &deps{}, &syncBuffer{}, newRealSession(t)
+	h := portal.New(Network, portal.Config{Enabled: true}, portal.Deps{Bot: "@bot:hs", Resolver: d, KV: d}, zerolog.New(logs))
+	attach(h, "k", "login", "@alice:hs", s.Session)
+	defer h.Detach("k")
+	s.WA.DangerousInternals().HandleCallEvent(t.Context(), &waBinary.Node{Tag: "call",
+		Attrs: waBinary.Attrs{"from": types.NewJID("CALL1", "call"), "id": "S1", "t": strconv.FormatInt(time.Now().Unix(), 10)},
+		Content: []waBinary.Node{{Tag: "reminder", Attrs: waBinary.Attrs{"call-id": "CALL1"},
+			Content: []waBinary.Node{{Tag: "group_info", Attrs: waBinary.Attrs{"group-jid": group}}}}}})
+	waitFor(t, "the hub's answer", func() bool { return logs.count("group call reminder: no notice") == 1 }) // nobody is listed
+	if got := d.asked(); !slices.Equal(got, []string{group.String()}) || h.Bridged("login", "CALL1") {
+		t.Errorf("the hub looked up %q, bridged %v", got, h.Bridged("login", "CALL1"))
+	}
+}
+
 // The leg of such an offer sends the one accept at the answer, and leaving the one terminate;
 // when they come is the hub's (portal's TestGroupOffer).
 func TestGroupOfferLeg(t *testing.T) {

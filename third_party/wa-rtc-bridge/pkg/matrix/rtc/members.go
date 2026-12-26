@@ -55,6 +55,15 @@ func ActiveMember(evt *event.Event, now time.Time) bool {
 	return now.UnixMilli() < since+expires
 }
 
+// ResentMember reports whether a call.member event only renews a membership that its client
+// already had: js-sdk writes created_ts then, and leaves it out when it joins.
+func ResentMember(evt *event.Event) bool {
+	var content struct {
+		CreatedTS *int64 `json:"created_ts"`
+	}
+	return evt.Type.Type == CallMemberType && decodeContent(evt, &content) == nil && content.CreatedTS != nil
+}
+
 // MemberIntent is a call.member event's m.call.intent, "" if it has none (or is no
 // call.member): Element Call's call buttons send "video" or "audio" (m7-plan D32).
 func MemberIntent(evt *event.Event) Intent {

@@ -3,9 +3,10 @@
 // MatrixRTC events and the bot command `call` (m7-plan D42) into bridge.RunInbound and
 // bridge.RunOutbound calls, with the contact's ghost as the call identity and the bridge
 // bot for refusals and the Element Call ring-recipient workaround. In a group portal
-// (m8-plan D43-D65) only `call` starts a call to the group, and one that someone else starts
-// there rings (D76): with the bot as the call identity, for the Matrix users the config
-// names; each person in it whose ghost is in the room also joins, as that ghost (m8b-plan).
+// (m8-plan D43-D65) the call button and `call` start a call to the group (D83), and one that
+// someone else starts there rings (D76): with the bot as the call identity, for the Matrix
+// users the config names; each person in it whose ghost is in the room also joins, as that
+// ghost (m8b-plan).
 // It imports no network's code (SD72: pkg/waportal is WhatsApp's half) and not
 // bridgev2: the fork's glue reaches bridgev2 through a Resolver and a KV store, converts
 // the login ID to a LoginKey and registers the commands.
@@ -198,9 +199,9 @@ func (h *Hub) identity(r Room) (id.UserID, id.DeviceID) {
 }
 
 // videoModes are the VideoModes of a call in room, in either direction, that the owner's
-// setting allows as m. A group call is a video call or has no video of yours (m8-plan D48,
-// m8b-plan 4.1); the members' cameras are on their own tiles, whose mode is people, if
-// GroupCalls.Video allows them. In a DM portal nobody has a tile.
+// setting allows as m. A group call has video only if GroupCalls.Video allows it: it is a
+// video call or has no video of yours (m8-plan D48, m8b-plan 4.1), and the members' cameras
+// are on their own tiles, whose mode is people. In a DM portal nobody has a tile.
 func (h *Hub) videoModes(room Room, m bridge.VideoMode) (yours, people bridge.VideoMode) {
 	yours, people = bridge.VideoNone, bridge.VideoNone
 	if !room.Group {
@@ -208,9 +209,9 @@ func (h *Hub) videoModes(room Room, m bridge.VideoMode) (yours, people bridge.Vi
 	}
 	if h.cfg.GroupCalls.Video {
 		people = m
-	}
-	if m == bridge.VideoCall {
-		yours = m
+		if m == bridge.VideoCall {
+			yours = m
+		}
 	}
 	return yours, people
 }
@@ -292,6 +293,7 @@ type Hub struct {
 	rooms   map[id.RoomID]*roomState            // rooms with a call or a pending decline
 	members map[id.RoomID]map[string]seenMember // call.member state keys seen, for the trigger's transition
 	bridged map[bridgedKey]*bridgedCall         // the calls Bridged knows
+	reminds map[bridgedKey]time.Time            // when a call's last reminder got its notice (Reminded)
 	late    map[id.RoomID]lateJoin              // rooms where your next membership may still belong to the last call
 	devices map[id.UserID]bool                  // users whose call device exists (this process created it)
 	sticky  map[id.RoomID]bool                  // rooms whose Matrix 2.0 membership was warned about
@@ -318,7 +320,7 @@ type seenMember struct {
 	ts     int64 // origin_server_ts (ms)
 	sender id.UserID
 	at     time.Time // when the hub got it: D50's check at the admission (m8-plan)
-	// left is when the hub saw it end, if no call of ours ran in the room then: the
+	// left is when the hub last saw it end, if no call of ours ran in the room then: the
 	// outcome of one that did says whether its human hung up (Hub.belongsUntil).
 	left time.Time
 }
@@ -334,6 +336,7 @@ type roomState struct {
 type activeCall struct {
 	events chan *event.Event
 	record *bridgedCall // its record in Hub.bridged, nil if none; guarded by Hub.mu
+	ringer MemberRinger // its leg, once there is one, if that can ring its people again; guarded by Hub.mu
 }
 
 // bridgedKey names a bridged call. The login is part of it: two logins of one bridge may
@@ -375,7 +378,8 @@ func New(net Network, cfg Config, d Deps, log zerolog.Logger) *Hub {
 		t: timing{TriggerMaxAge, PendingDeclineWait, SweepTimeout, DetachTimeout, RecordMaxAge, LateAnswerWindow,
 			LateRejoinWindow, bridge.MaxRingTimeout, bridge.DefaultHold, settingRetry},
 		logins: map[any]*login{}, current: map[LoginKey]*login{}, rooms: map[id.RoomID]*roomState{},
-		members: map[id.RoomID]map[string]seenMember{}, bridged: map[bridgedKey]*bridgedCall{}, late: map[id.RoomID]lateJoin{},
+		members: map[id.RoomID]map[string]seenMember{}, bridged: map[bridgedKey]*bridgedCall{},
+		reminds: map[bridgedKey]time.Time{}, late: map[id.RoomID]lateJoin{},
 		devices: map[id.UserID]bool{}, sticky: map[id.RoomID]bool{}}
 	h.join = func(ctx context.Context, cli *mautrix.Client, room id.RoomID, o joinOptions, log zerolog.Logger) (
 		bridge.MatrixCall, error) {

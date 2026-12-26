@@ -881,12 +881,24 @@ func TestSenderRows(t *testing.T) {
 	// the IDR wait meowcaller's keyframe callback began (before the 4) is measured.
 	s = open()
 	s.announced = announcedOff
-	s.peerKeyframe(t0)
+	s.peerKeyframe(t0, true)
 	if st := s.peerState(t0, 4); st.stanza != noStanza || s.announced != announcedOn {
 		t.Errorf("4 while off and live: %+v, %d", st, s.announced)
 	}
 	if s.frame(t0.Add(300*time.Millisecond), true, 0, false); s.st.MaxKeyframeWait != 300*time.Millisecond {
 		t.Errorf("wait after the 4: %s", s.st.MaxKeyframeWait)
+	}
+	// A key frame a phone asked for: the frames before it still go out, but for a wait of
+	// our own (D85).
+	s = open()
+	for _, held := range []bool{false, true, false} {
+		waits := held || s.needIDR
+		if st := s.peerKeyframe(t0, held); !st.request {
+			t.Error("the source was not asked")
+		}
+		if st := s.frame(t0, false, 0, false); st.hand == waits {
+			t.Errorf("asked, held %v: the next frame is handed: %v", held, st.hand)
+		}
 	}
 	// SetVideoActive(true) without a latch changes nothing; with one only clears it.
 	s = open()
@@ -964,7 +976,7 @@ func TestSenderRows(t *testing.T) {
 	if st := s.frame(t0, false, 0, false); st.hand || st.stanza != noStanza {
 		t.Errorf("glare, after the accept: %+v", st)
 	}
-	s.peerKeyframe(t0)
+	s.peerKeyframe(t0, true)
 	if st := s.peerState(t0, 1); s.announced != announcedOn || !st.arm || s.st.CameraUpgradeAccepted != 1 {
 		t.Errorf("glare, the phone's 1: %+v, %d", st, s.announced)
 	}

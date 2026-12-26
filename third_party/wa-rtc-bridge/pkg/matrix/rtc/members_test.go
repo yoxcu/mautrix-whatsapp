@@ -110,6 +110,22 @@ func TestCallMembers(t *testing.T) {
 	}
 }
 
+// created_ts tells a renewed membership from a new one.
+func TestResentMember(t *testing.T) {
+	for _, tc := range []struct {
+		content string
+		want    bool
+	}{
+		{ecMember(`"expires":14400000,`), false},
+		{ecMember(fmt.Sprintf(`"expires":28800000,"created_ts":%d,`, t0)), true},
+		{`{}`, false},
+	} {
+		if got := ResentMember(syncEvent(t, memberEvent("_@alice:hs_ALICEDEV_m.call", "@alice:hs", tc.content))); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.content, got, tc.want)
+		}
+	}
+}
+
 // MemberIntent reads m.call.intent of a call.member, whatever it says; none is "".
 func TestMemberIntent(t *testing.T) {
 	key := "_@bob:hs_DEV_m.call"

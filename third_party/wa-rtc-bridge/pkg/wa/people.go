@@ -1,11 +1,13 @@
 package wa
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"time"
 
 	"github.com/purpshell/meowcaller"
+	"github.com/purpshell/meowcaller/signaling"
 	"github.com/rs/zerolog"
 	"go.mau.fi/whatsmeow/types"
 
@@ -43,6 +45,7 @@ type person struct {
 	*camera
 	p         *people
 	id        string
+	number    int  // in list, from 1: names them in the log
 	self      bool // our own account on another device: not a person of the call, and not heard
 	connected bool
 	heard     bool
@@ -51,6 +54,10 @@ type person struct {
 
 	filming types.JID // the device whose frames the camera shows
 	filmed  time.Time // its last frame
+	other   bool      // another device's frames were dropped: logged
+	// held is how each of their devices is held, by its number: the last orientation its
+	// stanzas gave. The camera's is the filming device's.
+	held map[uint16]int
 }
 
 var (
@@ -86,6 +93,8 @@ func (p *people) Connected() []bridge.Person {
 func (p *people) Changed() <-chan struct{} { return p.changed }
 
 func (who *person) ID() string { return who.id }
+
+func (who *person) Number() int { return who.number }
 
 func (who *person) Take() media.Source {
 	who.p.mu.Lock()
@@ -128,7 +137,9 @@ func (p *people) account(jids ...types.JID) *person {
 		}
 	}
 	if who == nil {
-		who = &person{p: p, camera: newCamera(p.request, p.log), voice: newVoice(p.rx)}
+		n := len(p.list) + 1
+		who = &person{p: p, number: n, camera: newCamera(p.request, p.log.With().Int("person", n).Logger()),
+			voice: newVoice(p.rx), held: map[uint16]int{}}
 		if len(names) > 0 {
 			who.id = names[0].String() // the LID, if one is known
 		}
@@ -170,27 +181,80 @@ func (p *people) packet(f meowcaller.ParticipantAudioFrame) {
 // video is meowcaller's OnParticipantVideoFrame of a group call, on its relay goroutine: f
 // to its sender's camera. A camera is one device's at a time: another's frames are dropped
 // until it has been off, by when bridge's cameras have ended the first's showing: the
-// other's starts at a key frame. No
-// stanza says a camera's state or orientation here (videoState): its frames do.
+// other's starts at a key frame.
 func (p *people) video(now time.Time, f meowcaller.ParticipantVideoFrame) {
-	if who := p.films(now, f); who != nil {
-		who.camera.frame(now, f)
+	who, taken := p.films(now, f)
+	if who == nil {
+		return
 	}
+	if taken { // the first device's off must not hide the other's picture
+		who.camera.out.SetVideoActive(true)
+	}
+	who.camera.frame(now, f)
 }
 
-// films is who f shows, nil if it goes nowhere.
-func (p *people) films(now time.Time, f meowcaller.ParticipantVideoFrame) *person {
+// films is who f shows, nil if it goes nowhere; taken: from now on instead of another device.
+func (p *people) films(now time.Time, f meowcaller.ParticipantVideoFrame) (who *person, taken bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.over {
-		return nil
+		return nil, false
 	}
-	who := p.account(f.Sender)
-	if who.self || f.Device != who.filming && now.Sub(who.filmed) <= media.CameraIdle {
-		return nil
+	who = p.account(f.Sender)
+	if who.self {
+		return nil, false
+	}
+	if f.Device != who.filming {
+		if who.shows(now) {
+			if !who.other {
+				who.other = true
+				who.camera.log.Info().Msg("a person sends the cameras of two devices: only the first is shown")
+			}
+			return nil, false
+		}
+		taken = !who.filming.IsEmpty()
+		o, ok := who.held[f.Device.Device]
+		if !ok {
+			o = -1
+		}
+		who.camera.turn(o)
 	}
 	who.filming, who.filmed = f.Device, now
-	return who
+	return who, taken
+}
+
+// shows reports whether the camera shows a device at now; p.mu must be held.
+func (who *person) shows(now time.Time) bool {
+	return !who.filmed.IsZero() && now.Sub(who.filmed) <= media.CameraIdle
+}
+
+// state is a video stanza of a group call at now: how its sender's device is held and
+// whether its camera is on (D82). It goes to that person's camera alone, also before their
+// first frame; a device that is not the one shown only leaves how it is held. It returns
+// their number, 0 for a stanza that names nobody of the call's: nobody's camera changes then.
+func (p *people) state(now time.Time, s meowcaller.VideoState) int {
+	p.mu.Lock()
+	if p.over || s.Sender.IsEmpty() {
+		p.mu.Unlock()
+		return 0
+	}
+	who := p.account(s.Sender)
+	if who.self {
+		p.mu.Unlock()
+		return 0
+	}
+	if s.Orientation >= 0 {
+		who.held[s.Sender.Device] = s.Orientation
+	}
+	shown := s.Sender.Device == who.filming.Device || !who.shows(now)
+	p.mu.Unlock()
+	if shown { // the switch's sink may take its time: not under p.mu
+		who.camera.state(s)
+		if s.Raw == signaling.VideoStateEnabled {
+			who.camera.expect(noPicture)
+		}
+	}
+	return who.number
 }
 
 // addVideo adds the counters of everyone's camera since the previous call to rx.
@@ -245,6 +309,7 @@ func (p *people) end() {
 	p.over = true
 	for _, who := range p.list {
 		p.connect(who, false)
+		who.camera.end()
 	}
 	if p.heard > 0 {
 		p.log.Info().Int("people", p.heard).Msg("whatsapp group call audio")
@@ -315,4 +380,33 @@ func (l *Leg) setPeople(lid func(types.JID) types.JID) {
 		}
 		return l.call.RequestParticipantKeyframe(ssrc)
 	}, l.log)
+}
+
+// Members are the people of a running group call's latest roster (portal.MemberRinger), us
+// left out, by Person's ID: who is connected, as meowcaller's RingParticipant takes it, and
+// who is not. Nobody before the first voice reached us: until then meowcaller rings nobody.
+func (l *Leg) Members() (in, out []string) {
+	st, ok := l.call.GroupState()
+	if !l.group || !ok || l.call.State() != meowcaller.CallPhaseActive {
+		return nil, nil
+	}
+	p := l.people
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, m := range st.Participants {
+		switch {
+		case m.Self:
+		case m.State == "connected":
+			in = append(in, p.account(m.JID, m.PN).id)
+		default:
+			out = append(out, p.account(m.JID, m.PN).id)
+		}
+	}
+	return in, out
+}
+
+// RingMember rings person, one of Members' who are out, again: one offer of this call to all
+// their devices. The error is masked as Dial's.
+func (l *Leg) RingMember(ctx context.Context, person string) error {
+	return MaskError(l.call.RingParticipant(ctx, person))
 }

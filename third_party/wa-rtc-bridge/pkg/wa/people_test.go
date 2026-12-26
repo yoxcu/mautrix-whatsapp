@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/purpshell/meowcaller"
@@ -472,7 +473,7 @@ func TestPeopleCameras(t *testing.T) {
 			Orientation: turned, AccessUnit: au})
 		at = at.Add(100 * time.Millisecond)
 	}
-	pt.l.videoState(meowcaller.VideoState{Raw: 0, Orientation: 4}) // someone's camera off, landscape right
+	pt.l.videoState(meowcaller.VideoState{Raw: 0, Orientation: 4}) // nobody knows whose camera is off, landscape right
 	phone, desktop := deviceOf(peerLID, 1), deviceOf(peerLID, 5)
 	frame(phone, 11, 1, clip[0])
 	frame(deviceOf(memberPN, 1), 22, -1, clip[1])
@@ -490,7 +491,7 @@ func TestPeopleCameras(t *testing.T) {
 		t.Errorf("asked %v", got)
 	}
 	rx, _ := pt.l.VideoStats()
-	if rx.Frames != 3 || rx.KeyFrames != 1 || rx.KeyframeRequests != 2 || rx.States != 1 || rx.StanzaOrientation != -1 || rx.Orientation != 0 {
+	if rx.Frames != 3 || rx.KeyFrames != 1 || rx.KeyframeRequests != 2 || rx.States != 0 || rx.StanzaOrientation != -1 || rx.Orientation != 0 {
 		t.Errorf("counted %+v", rx)
 	}
 	if rx, _ = pt.l.VideoStats(); rx.Frames != 0 || rx.KeyframeRequests != 0 || rx.First.IsZero() {
@@ -504,8 +505,8 @@ func TestPeopleCameras(t *testing.T) {
 	at = at.Add(media.CameraIdle)
 	frame(desktop, 12, 1, clip[0])
 	frame(phone, 11, 1, clip[1])
-	if got := peer.got()[n:]; !slices.Equal(got, []string{"frame", "key frame"}) {
-		t.Errorf("with two devices: %v, want the phone's P frame, then the other's key frame", got)
+	if got := peer.got()[n:]; !slices.Equal(got, []string{"frame", "on", "key frame"}) {
+		t.Errorf("with two devices: %v, want the phone's P frame, then the other's key frame, shown even if the phone said off", got)
 	}
 	people[0].RequestKeyframe()
 	if got := pt.f.got(); got[len(got)-1] != "keyframe of 12" {
@@ -523,5 +524,118 @@ func TestPeopleCameras(t *testing.T) {
 	frame(phone, 11, 1, clip[0])
 	if rx, _ := pt.l.VideoStats(); rx.Frames != 3 {
 		t.Errorf("%d frames counted, want 3: not our own account's, none after the end", rx.Frames)
+	}
+}
+
+// A member's video stanza is about their camera alone (D82): how it is held, also when it
+// comes before their first frame, and that it goes off and on, at once. One that names nobody
+// changes nobody's, nor does one of our own account, nor another device's than the one shown.
+func TestMemberCameraState(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pt := newPeopleTest(t)
+		clip := mainClip(t)
+		us := participant(ownLID.ToNonAD(), ownJID.ToNonAD(), "connected", 3)
+		us.Self = true
+		pt.roster(us, participant(peerLID, peerPN, "connected", 1), participant(memberLID, memberPN, "connected", 2))
+		state := func(sender types.JID, raw, orientation int) {
+			pt.l.videoState(meowcaller.VideoState{Sender: sender, Raw: raw, Orientation: orientation})
+		}
+		frame := func(device types.JID, ssrc uint32) {
+			pt.l.videoFrame(time.Now(), meowcaller.ParticipantVideoFrame{Sender: device.ToNonAD(), Device: device, SSRC: ssrc,
+				Orientation: -1, AccessUnit: clip[0]})
+			time.Sleep(100 * time.Millisecond)
+		}
+		phone, desktop, member := deviceOf(peerLID, 1), deviceOf(peerLID, 5), deviceOf(memberLID, 1)
+		state(phone, 1, 4) // before the first frame, and before their tile
+		people := pt.l.People().Connected()
+		sinks := []*videoSink{{}, {}}
+		for i, who := range people {
+			who.SendVideoTo(sinks[i])
+		}
+		check := func(what string, i int, events []string, turned []int) {
+			t.Helper()
+			if got := sinks[i].got(); !slices.Equal(got, events) || !slices.Equal(sinks[i].turned(), turned) {
+				t.Errorf("%s: person %d's tile got %v, turned %v; want %v, %v", what, people[i].Number(), got, sinks[i].turned(), events, turned)
+			}
+			*sinks[i] = videoSink{}
+		}
+		frame(phone, 11)
+		frame(member, 22)
+		check("landscape right before the first frame", 0, []string{"key frame"}, []int{2})
+		check("the other", 1, []string{"key frame"}, []int{-1})
+
+		state(phone, 1, 1)
+		frame(phone, 11)
+		state(phone, 6, -1)
+		check("upright, then off", 0, []string{"on", "key frame", "off"}, []int{3})
+		state(phone, 1, -1)
+		frame(phone, 11)
+		check("on again, still upright", 0, []string{"on", "key frame"}, []int{3})
+		state(phone, 0, -1)
+		state(phone, 1, 2)
+		frame(phone, 11)
+		check("a 0, then landscape left", 0, []string{"off", "on", "key frame"}, []int{0})
+		state(deviceOf(memberPN, 1), 1, 1) // by number
+		frame(member, 22)
+		check("the other's own", 1, []string{"on", "key frame"}, []int{3})
+
+		state(types.EmptyJID, 6, 4)
+		state(deviceOf(ownLID.ToNonAD(), 7), 6, 4)
+		state(desktop, 6, 4) // their second device, which shows nothing
+		frame(phone, 11)
+		frame(member, 22)
+		check("states of nobody, us and another device", 0, []string{"key frame"}, []int{0})
+		check("the same", 1, []string{"key frame"}, []int{3})
+
+		// The second device takes over with its own orientation and state, the first's off or not.
+		state(phone, 6, -1)
+		state(desktop, 1, 1)
+		time.Sleep(media.CameraIdle)
+		frame(desktop, 12)
+		check("the second device", 0, []string{"off", "on", "key frame"}, []int{3})
+
+		if got := len(people[0].(*person).held); got != 2 {
+			t.Errorf("%d devices of the first person known", got)
+		}
+		f := &fixture{logs: &pt.logs}
+		for _, want := range []map[string]any{{"person": 2.0, "raw": 6.0}, {"person": 3.0, "raw": 1.0, "orientation": 1.0}, {"person": 0.0, "raw": 6.0}} {
+			if !infoLine(f.lines(t, "whatsapp peer video state"), want) {
+				t.Errorf("no state line with %v:\n%s", want, &pt.logs)
+			}
+		}
+	})
+}
+
+// A member's camera that is on and sends nothing we can show is one line in the log; one that
+// shows a picture, goes off again or meets the call's end is none.
+func TestMemberCameraMissingIsLogged(t *testing.T) {
+	for name, tc := range map[string]struct {
+		then func(pt *peopleTest, device types.JID)
+		want int
+	}{
+		"no picture": {func(*peopleTest, types.JID) {}, 1},
+		"a picture": {func(pt *peopleTest, device types.JID) {
+			pt.l.videoFrame(time.Now(), meowcaller.ParticipantVideoFrame{Sender: device.ToNonAD(), Device: device, SSRC: 1,
+				Orientation: -1, AccessUnit: mainClip(pt.T)[0]})
+		}, 0},
+		"off again": {func(pt *peopleTest, device types.JID) {
+			pt.l.videoState(meowcaller.VideoState{Sender: device, Raw: 6, Orientation: -1})
+		}, 0},
+		"the end": {func(pt *peopleTest, _ types.JID) { pt.l.finish("over") }, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pt := newPeopleTest(t)
+				device := deviceOf(peerLID, 1)
+				pt.roster(participant(peerLID, peerPN, "connected", 1))
+				pt.l.videoState(meowcaller.VideoState{Sender: device, Raw: 1, Orientation: 1})
+				time.Sleep(time.Second)
+				tc.then(pt, device)
+				time.Sleep(2 * noPicture)
+				if n := len((&fixture{logs: &pt.logs}).lines(t, "a camera is on but no picture of it arrives")); n != tc.want {
+					t.Errorf("%d lines, want %d:\n%s", n, tc.want, &pt.logs)
+				}
+			})
+		})
 	}
 }

@@ -12,18 +12,19 @@ import (
 )
 
 // The Leg's video (m6-plan §4.4): it receives the peer's H.264 access units and passes
-// them on to SendVideoTo's sink with the peer's camera state (a group call's to the tile of
-// whose camera it is), and it is the only sender
+// them on to SendVideoTo's sink with the peer's camera state (a group call's both to the tile
+// of whose camera it is), and it is the only sender
 // of our camera's stanzas (D18), which follow VideoIn's source (send.go, m7-plan D30).
 
 // RefuseVideo is the bridge's, before Answer or right after Dial: the call takes no
 // video, so the Leg sends state 0 at a video call's media start and after each switch to
 // video it accepts, after which the phone turns the call to voice (docs/m6.md block 1a),
-// and our camera is never sent. A call that turned into a group call gets no 0 (m8-plan
-// D59).
+// and our camera is never sent. A group call, also one a call turned into, gets no 0, which
+// might do that to everybody's (m8-plan D59): a 6 at most.
 func (l *Leg) RefuseVideo() {
 	l.smu.Lock()
 	l.snd.refuse()
+	l.snd.grouped = l.snd.grouped || l.group
 	l.smu.Unlock()
 }
 
@@ -37,7 +38,12 @@ type camera struct {
 	mu   sync.Mutex
 	rx   media.VideoRxStats // since the previous take
 	ssrc uint32             // the last frame's; 0 before the first
+	due  *time.Timer        // expect's; nil before the first
 }
+
+// noPicture is how long a camera that was turned on may show nothing before the log says so:
+// above the wait for a phone's periodic key frame.
+const noPicture = 6 * time.Second
 
 func newCamera(request func(ssrc uint32) error, log zerolog.Logger) *camera {
 	return &camera{log: log, request: request,
@@ -97,6 +103,63 @@ func (c *camera) frame(now time.Time, f meowcaller.ParticipantVideoFrame) {
 	}
 	// Under the switch's lock: the sink sees no frame after escalated's Seal.
 	c.out.WriteVideo(vf)
+}
+
+// state takes a stanza about the camera: its orientation, and whether it is on, which the
+// sink learns before any later frame: ahead of the IDR that follows a camera-on.
+func (c *camera) state(s meowcaller.VideoState) {
+	on, known := peerCameraOn(s.Raw)
+	c.mu.Lock()
+	c.rx.States++
+	c.rx.LastRaw = s.Raw
+	if s.Orientation >= 0 { // -1: this stanza carries none; keep the last real value
+		c.rx.StanzaOrientation = s.Orientation
+	}
+	if known && !on {
+		c.rx.CameraOff = true
+		c.expectNone()
+	}
+	c.mu.Unlock()
+	if known {
+		c.out.SetVideoActive(on)
+	}
+}
+
+// turn makes orientation the stanza's for the frames from now on; -1: none is known.
+func (c *camera) turn(orientation int) {
+	c.mu.Lock()
+	c.rx.StanzaOrientation = orientation
+	c.mu.Unlock()
+}
+
+// expect warns if the camera shows no frame within d.
+func (c *camera) expect(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.expectNone()
+	before := c.rx.Last
+	c.due = time.AfterFunc(d, func() {
+		c.mu.Lock()
+		none := c.rx.Last.Equal(before)
+		c.mu.Unlock()
+		if none {
+			c.log.Warn().Float64("after_s", d.Seconds()).Msg("a camera is on but no picture of it arrives")
+		}
+	})
+}
+
+// expectNone ends an expect; c.mu must be held.
+func (c *camera) expectNone() {
+	if c.due != nil {
+		c.due.Stop()
+	}
+}
+
+// end is the call's end: nothing is expected any more.
+func (c *camera) end() {
+	c.mu.Lock()
+	c.expectNone()
+	c.mu.Unlock()
 }
 
 // SendVideoTo is where the peer's camera goes (bridge.VideoSource). A group portal's call
@@ -170,40 +233,27 @@ func orientation(rtp, stanza int) int {
 }
 
 // videoState is meowcaller's OnVideoState, on whatsmeow's event goroutine, for each
-// <video> state stanza of the peer: it counts, hands the state to our camera's sender
-// (D30's rows for the phone's states), passes the camera state on and queues the
-// acceptance of a switch to video. It sends nothing itself. In a group call it only counts
-// (m8b-plan 4.1): no one member decides about our camera for all, and the stanza does not
-// say who sent it.
+// <video> state stanza of the peer: it hands the state to our camera's sender (D30's rows
+// for the phone's states), passes it on to their camera and queues the acceptance of a
+// switch to video. It sends nothing itself. In a group call it is about the sender's camera
+// alone (people.state): no one member decides about ours for all (m8b-plan 4.1).
 func (l *Leg) videoState(s meowcaller.VideoState) {
-	l.log.Info().Bool("active", s.Active).Bool("upgrade", s.Upgrade).Int("orientation", s.Orientation).
-		Int("raw", s.Raw).Msg("whatsapp peer video state")
-	on, known := peerCameraOn(s.Raw)
-	group := l.inGroupCall()
-	l.cam.mu.Lock()
-	l.cam.rx.States++
-	l.cam.rx.LastRaw = s.Raw
-	if group {
-		l.cam.mu.Unlock()
+	ev := l.log.Info().Bool("active", s.Active).Bool("upgrade", s.Upgrade).Int("orientation", s.Orientation).
+		Int("raw", s.Raw)
+	if l.group {
+		ev.Int("person", l.people.state(l.clk.Now(), s)).Msg("whatsapp peer video state")
 		return
 	}
-	if s.Orientation >= 0 { // -1: this stanza carries none; keep the last real value
-		l.cam.rx.StanzaOrientation = s.Orientation
+	ev.Msg("whatsapp peer video state")
+	if l.inGroupCall() { // turned into one: no video either way (escalated)
+		return
 	}
-	if known && !on {
-		l.cam.rx.CameraOff = true
-	}
-	l.cam.mu.Unlock()
 	// First our camera's sender: a source that turns its camera on at the peer's
 	// camera-on (wa-test's probe) must find the peer's switch pending, so that its frames
 	// wait for the accept and never ask for a switch of ours (D30's order trap).
 	now := l.clk.Now()
 	l.sendEvent(func(sn *sender) step { return sn.peerState(now, s.Raw) })
-	if known {
-		// Before any later frame: the sink sees the stanza's state ahead of the IDR that
-		// follows a camera-on.
-		l.cam.out.SetVideoActive(on)
-	}
+	l.cam.state(s)
 	if s.Upgrade {
 		l.stanzas.add(func() { l.acceptUpgrade(l.clk.Now()) })
 	}

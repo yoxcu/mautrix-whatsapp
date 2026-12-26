@@ -194,6 +194,7 @@ func (p onePerson) People() bridge.People      { return p }
 func (p onePerson) Connected() []bridge.Person { return []bridge.Person{p} }
 func (p onePerson) Changed() <-chan struct{}   { return nil }
 func (p onePerson) ID() string                 { return p.id }
+func (p onePerson) Number() int                { return 1 }
 func (p onePerson) Take() media.Source         { return media.NewMixer() }
 func (p onePerson) Return()                    {}
 

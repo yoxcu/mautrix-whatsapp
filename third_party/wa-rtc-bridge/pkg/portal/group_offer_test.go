@@ -94,6 +94,40 @@ func TestGroupOffer(t *testing.T) {
 	e.groupLogClean(t)
 }
 
+// A group call that others start as a video call rings as one where group video is on and the
+// setting is video, with your camera in it; else as a voice call without (D84).
+func TestGroupOfferVideo(t *testing.T) {
+	for _, tc := range []struct {
+		name, setting string
+		video         bool
+		want          bridge.VideoMode
+	}{
+		{"on", "video", true, bridge.VideoCall},
+		{"the voice setting", "voice", true, bridge.VideoNone},
+		{"group video off", "video", false, bridge.VideoNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := groupCalls(true)
+			cfg.GroupCalls.Video = tc.video
+			e := newGroupEnv(t, cfg, false)
+			e.kv.set(waNet.settingKey(owner), tc.setting)
+			leg := e.incoming(e.l, "CALL1", groupG, true)
+			if !e.h.Bridged(loginA, "CALL1") {
+				t.Fatal("not bridged")
+			}
+			if c := e.ghostJoined(t); c.mode != tc.want || c.peopleVideo != tc.want {
+				t.Errorf("joined with %v, the tiles with %v, want %v", c.mode, c.peopleVideo, tc.want)
+			}
+			e.waitRings(t, 1)
+			e.ownerJoins(roomG)
+			waitFor(t, "the answer", func() bool { return slices.Contains(leg.calls(), "answer") })
+			leg.end("hung up by the peer")
+			e.waitCallOver(roomG)
+			e.groupLogClean(t)
+		})
+	}
+}
+
 // The members' tiles show their cameras in a voice call that others start, as in a plain
 // `!wa call` (D73): not with the "calls voice" setting, nor while group video is off. Your
 // camera is never part of it.
@@ -140,7 +174,6 @@ func TestGroupOfferRefused(t *testing.T) {
 		{"another user's group calls", Config{GroupCalls: GroupCalls{Users: []id.UserID{carol}, Multi: true}}, false, nil,
 			"group calls are not switched on for this account"},
 		{"multi off", groupCalls(false), false, nil, "calls to groups with more than one other member are not switched on"},
-		{"video", groupCalls(true), true, nil, "a group video call"},
 		{"calls off", groupCalls(true), false, func(e *env) { e.kv.set(waNet.settingKey(owner), "off") },
 			"calls are off for this account"},
 		{"shared", groupCalls(true), false, func(e *env) { e.res.inboundErr = ErrSharedPortal }, ErrSharedPortal.Error()},

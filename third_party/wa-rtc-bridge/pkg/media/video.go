@@ -215,9 +215,12 @@ func (s *VideoRxStats) Count(f VideoFrame) {
 }
 
 // Add sums b, another camera's counters of the same call, into s: First, FirstKey and VideoOn
-// are the earlier, Last with its orientations the latest. A stanza's values are s's if it has
-// any: only one of a call's cameras gets stanzas.
+// are the earlier, Last with its orientations the latest. A stanza's values are the
+// latest too, of the cameras that got one.
 func (s *VideoRxStats) Add(b VideoRxStats) {
+	if b.LastRaw >= 0 && (s.LastRaw < 0 || b.Last.After(s.Last)) {
+		s.LastRaw, s.StanzaOrientation = b.LastRaw, b.StanzaOrientation
+	}
 	if b.Last.After(s.Last) {
 		s.Last, s.Orientation, s.RTPOrientation = b.Last, b.Orientation, b.RTPOrientation
 	}
@@ -229,9 +232,6 @@ func (s *VideoRxStats) Add(b VideoRxStats) {
 	s.VideoCall = s.VideoCall || b.VideoCall
 	s.Upgrades += b.Upgrades
 	s.States += b.States
-	if s.LastRaw < 0 {
-		s.LastRaw, s.StanzaOrientation = b.LastRaw, b.StanzaOrientation
-	}
 	s.CameraOff = s.CameraOff || b.CameraOff
 	s.KeyframeRequests += b.KeyframeRequests
 }

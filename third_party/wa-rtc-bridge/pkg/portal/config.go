@@ -29,8 +29,8 @@ type Config struct {
 }
 
 // GroupCalls is who has group calls in their group portals, and how far (m8-plan
-// D65): `call` there, the ring of a call that someone else starts (D76), the call button's
-// hint and the call power levels.
+// D65): the call button and `call` there (D83), the ring of a call that someone else starts
+// (D76) and the call power levels.
 type GroupCalls struct {
 	// Users are the Matrix users whose logins may; empty = none, and group portals behave
 	// as without calls.
@@ -39,8 +39,9 @@ type GroupCalls struct {
 	// calls others start in a group; false = only groups with one other member, called 1:1
 	// (D51), whose calls ring in the contact's chat.
 	Multi bool `yaml:"multi"`
-	// Video allows video to the groups Users and Multi allow: `call video`, a video call
-	// with your camera (m8b-plan 4.1), and the members' cameras on their tiles in every group
+	// Video allows video to the groups Users and Multi allow: the call button's call and
+	// `call video` are video calls with your camera (m8b-plan 4.1), as are those that others
+	// start as one (D84), and the members' cameras on their tiles in every group
 	// call (4.2); false = group calls are voice calls.
 	Video bool `yaml:"video"`
 }
