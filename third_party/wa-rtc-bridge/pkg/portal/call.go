@@ -479,7 +479,7 @@ func (r *portalRoom) Notice(ctx context.Context, text string) error {
 const groupLeaveHint = "If you are still in the Element call, leave it."
 
 // JoinCall makes the portal callable first (a portal created before the fork lacks
-// the power levels; a group portal has none before its first call, m8-plan D57), then
+// the power levels; a group portal also until its next info sync, m8-plan D57), then
 // joins as the identity's call device for the room's callers, so a failure of either
 // ends the call as failed with the identity's notice. For an incoming group call that may
 // not ring now (mayRing) it does neither, so the bot does not show up in your call.
@@ -517,7 +517,7 @@ func (r *portalRoom) mayRing(ctx context.Context) error {
 	if rejoin {
 		return notRungRejoin
 	}
-	switch in, _, err := r.h.callerInCall(ctx, r.room, "", r.log); {
+	switch in, _, _, err := r.h.usersInCall(ctx, r.room, "", r.log); {
 	case err != nil:
 		return notRungUnreadable
 	case in:

@@ -1,7 +1,7 @@
 # Vendored meowcaller
 
 - Upstream: https://github.com/purpshell/meowcaller at `c48c3e2a243c672c942cbf0c941d14161720d540` (MIT, see LICENSE).
-- Vendored from the source clone at `98cef538076adbb5dde97e091f2b8343edbb1375`, upstream plus our commits on its `wa-rtc-bridge-video` branch:
+- Vendored from the source clone at `bd390796b7bec34603f42016cd9f57c97635f4ce`, upstream plus our commits on its `wa-rtc-bridge-video` branch:
   - `b614031` Video: RTP timestamp on participant frames, RequestPeerKeyframe
   - `2394f30` Video: a state stanza without device_orientation reports -1
   - `43ca298` M8 S1a: an unanswered incoming group call starts no media and no rekey
@@ -48,6 +48,7 @@
   - `68ac08b` group media: a malformed RED payload is reported once, with its first byte
   - `aae8885` Merge branch 'wa-rtc-bridge-extras' into wa-rtc-bridge-video: ringing a member again
   - `98cef53` Group video: whose camera state it is, a video accept, and pictures that recover
+  - `bd39079` Group video: no receiver reports for a 1:1 call's camera, also after its roster
 - Changes: imports `github.com/polymorfa/hypermeow` → `go.mau.fi/whatsmeow` (v0.0.0-20261026125351-1fbae988179a);
   examples, audio/malgo, docs, datasheets and diag browser tooling dropped.
 - Regenerate with `scripts/vendor-meowcaller.sh`; do not edit by hand. Fixes (PRs #26/#43/#49)

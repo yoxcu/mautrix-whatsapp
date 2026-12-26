@@ -600,6 +600,8 @@ func TestGroupButtonRefused(t *testing.T) {
 			e.hs.setState(roomG, rtc.CallMemberType, *evt.StateKey, owner, evt.Content.Raw)
 			e.hs.mu.Unlock()
 		}, want: replyInElementCall("!wa").text},
+		{name: "somebody else is there", setup: func(e *env) { e.joins(roomG, carol, "CDEV") },
+			want: waNet.noticeJoinedOthers("!wa").text},
 		{name: "roster unreadable", setup: func(e *env) { e.sess.targetsErr = errors.New("iq timed out") }, want: replyRoster.text},
 		{name: "no members", setup: func(e *env) { e.sess.targets = nil }, want: replyNoMembers.text},
 		{name: "multi off", cfg: new(groupCalls(false)), want: replyMultiOff.text},

@@ -149,6 +149,14 @@ func (n Network) replyInElementCall(prefix string) notice {
 	return notice{"in_element_call", "You are in this room's Element call. " + n.groupCallHow(prefix)}
 }
 
+// noticeJoinedOthers refuses the call button in a group portal when it joined the Element call
+// of somebody else (D83), which `!wa call` does not mind (D50).
+func (n Network) noticeJoinedOthers(prefix string) notice {
+	return notice{"joined_others", "Someone else is in this room's Element call, so you joined that one and nobody was " +
+		"called on " + n.Name + ". To call this " + n.Name + " group, leave the Element call, then send `" +
+		prefix + " " + CallCommandName + "`."}
+}
+
 // CallCommand runs the bot command `call` that sender sent in room with its arguments,
 // and returns the reply for bridgev2's commands.Event.Reply, "" when the ring went out:
 // the ring is the answer, as the call button has no start notice. The contact's ghost
@@ -335,7 +343,7 @@ func (h *Hub) callerLeft(room Room, since time.Time) bool {
 // multi for a group call, GroupSession.IsGroupCall), then D50: none of the room's callers in its Element call
 // (one state read), whose membership would answer the ring at once; own is the state key of
 // the membership that started the call instead, "" for the command: another device of yours
-// there means that this one only joins it. It returns the
+// or another user there means that this one only joins it. It returns the
 // members and when the state read began (the admission refuses a caller's membership the
 // hub got since), or the refusal.
 func (h *Hub) groupTargets(ctx context.Context, room Room, l *login, own string, log zerolog.Logger) ([]string, time.Time,
@@ -359,31 +367,41 @@ func (h *Hub) groupTargets(ctx context.Context, room Room, l *login, own string,
 	case sess.IsGroupCall(targets) && !h.cfg.GroupCalls.Multi: // DialGroup's split (D51)
 		return nil, time.Time{}, replyMultiOff
 	}
-	switch in, readAt, err := h.callerInCall(ctx, room, own, log); {
+	switch in, others, readAt, err := h.usersInCall(ctx, room, own, log); {
 	case err != nil:
 		return nil, time.Time{}, replyCallState
 	case in:
 		return nil, time.Time{}, h.net.replyInElementCall(h.d.CommandPrefix)
+	case others && own != "":
+		return nil, time.Time{}, h.net.noticeJoinedOthers(h.d.CommandPrefix)
 	default:
 		return targets, readAt, notice{}
 	}
 }
 
-// callerInCall reports whether one of the group portal room's callers is in its Element call
+// usersInCall reports whether one of the group portal room's callers is in its Element call
 // other than with the membership own (D50; one state read, begun at readAt): before a ring of
-// ours, which their membership would answer at once. It logs a failed read.
-func (h *Hub) callerInCall(ctx context.Context, room Room, own string, log zerolog.Logger) (in bool, readAt time.Time, err error) {
+// ours, which their membership would answer at once; and whether others are, the bridge's
+// bot and ghosts left out. It logs a failed read.
+func (h *Hub) usersInCall(ctx context.Context, room Room, own string, log zerolog.Logger) (caller, others bool,
+	readAt time.Time, err error) {
 	readAt = time.Now()
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	present, err := rtc.CallMembers(ctx, h.d.NewClient(h.d.Bot), room.ID, readAt)
 	if err != nil {
 		log.Warn().Err(logid.MaskError(err)).Msg("reading the room's call memberships failed")
-		return false, readAt, err
+		return false, false, readAt, err
 	}
 	callers := room.callers()
 	for key, m := range present {
-		in = in || key != own && m.Active && callers(m.Sender)
+		switch {
+		case key == own || !m.Active:
+		case callers(m.Sender):
+			caller = true
+		case m.Sender != h.d.Bot && m.Identity != string(m.Sender)+":"+string(h.net.GhostDevice):
+			others = true
+		}
 	}
-	return in, readAt, nil
+	return caller, others, readAt, nil
 }

@@ -22,8 +22,9 @@ calls:
     # shared with another Matrix user's login or with a relay.
     group_calls:
         # The Matrix users whose logins have group calls, e.g. ["@you:example.com"]. Empty = nobody: group
-        # portals stay as they are. A group portal's first call allows call memberships and call declines there
-        # for good (its power levels), which enables Element's call buttons in it.
+        # portals stay as they are. The bridge allows call memberships and call declines in their group portals for
+        # good (power levels), which enables Element's call buttons: in a new portal at once, in an older one at its
+        # next sync ("!wa sync group" in it does it now) or first call.
         users: []
         # false = only groups with one other member, called 1:1. true = groups with up to 31 other members too:
         # the call button and "!wa call" ring every member's phone, and calls that others start ring here.

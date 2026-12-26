@@ -478,10 +478,10 @@ func TestPeopleCameras(t *testing.T) {
 	frame(phone, 11, 1, clip[0])
 	frame(deviceOf(memberPN, 1), 22, -1, clip[1])
 	frame(phone, 11, 0, clip[1])
-	if got := peer.got(); !slices.Equal(got, []string{"key frame", "frame"}) || !slices.Equal(peer.turned(), []int{3, 0}) {
+	if got := peer.got(); !slices.Equal(got, []string{"on", "key frame", "frame"}) || !slices.Equal(peer.turned(), []int{3, 0}) {
 		t.Errorf("the first person's sink got %v, turned %v", got, peer.turned())
 	}
-	if got := member.got(); !slices.Equal(got, []string{"frame"}) || !slices.Equal(member.turned(), []int{-1}) {
+	if got := member.got(); !slices.Equal(got, []string{"on", "frame"}) || !slices.Equal(member.turned(), []int{-1}) {
 		t.Errorf("the second person's sink got %v, turned %v", got, member.turned())
 	}
 	people[1].RequestKeyframe()
@@ -561,8 +561,8 @@ func TestMemberCameraState(t *testing.T) {
 		}
 		frame(phone, 11)
 		frame(member, 22)
-		check("landscape right before the first frame", 0, []string{"key frame"}, []int{2})
-		check("the other", 1, []string{"key frame"}, []int{-1})
+		check("landscape right before the first frame", 0, []string{"on", "key frame"}, []int{2})
+		check("the other", 1, []string{"on", "key frame"}, []int{-1})
 
 		state(phone, 1, 1)
 		frame(phone, 11)
@@ -594,7 +594,18 @@ func TestMemberCameraState(t *testing.T) {
 		frame(desktop, 12)
 		check("the second device", 0, []string{"off", "on", "key frame"}, []int{3})
 
-		if got := len(people[0].(*person).held); got != 2 {
+		// An off of the one that is not shown lasts only until the shown one films again, whose own
+		// off holds: the frames under way to us must not switch it on.
+		time.Sleep(media.CameraIdle)
+		state(phone, 6, -1)
+		frame(desktop, 12)
+		check("the first one's off in a pause of the second", 0, []string{"off", "on", "key frame"}, []int{3})
+		state(desktop, 6, -1)
+		time.Sleep(media.CameraIdle)
+		frame(desktop, 12)
+		check("its own off", 0, []string{"off", "key frame"}, []int{3})
+
+		if got := len(people[0].(*person).said); got != 2 {
 			t.Errorf("%d devices of the first person known", got)
 		}
 		f := &fixture{logs: &pt.logs}
@@ -604,6 +615,23 @@ func TestMemberCameraState(t *testing.T) {
 			}
 		}
 	})
+}
+
+// Somebody's second device that says off before their first one's first frame does not keep the
+// first one's camera off.
+func TestMemberCameraOffOnOtherDevice(t *testing.T) {
+	pt := newPeopleTest(t)
+	pt.roster(participant(peerLID, peerPN, "connected", 1))
+	sink := &videoSink{}
+	pt.l.People().Connected()[0].SendVideoTo(sink)
+	phone, desktop := deviceOf(peerLID, 1), deviceOf(peerLID, 5)
+	pt.l.videoState(meowcaller.VideoState{Sender: phone, Raw: 1, Orientation: 1})
+	pt.l.videoState(meowcaller.VideoState{Sender: desktop, Raw: 6, Orientation: -1})
+	pt.l.videoFrame(time.Now(), meowcaller.ParticipantVideoFrame{Sender: phone.ToNonAD(), Device: phone, SSRC: 11,
+		Orientation: -1, AccessUnit: mainClip(t)[0]})
+	if got := sink.got(); !slices.Equal(got, []string{"on", "off", "on", "key frame"}) || !slices.Equal(sink.turned(), []int{3}) {
+		t.Errorf("their tile got %v, turned %v", got, sink.turned())
+	}
 }
 
 // A member's camera that is on and sends nothing we can show is one line in the log; one that

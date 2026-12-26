@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -38,6 +39,7 @@ func TestNilHub(t *testing.T) {
 	h.Detach("k")
 	levels := map[event.Type]int{event.StateTopic: 0}
 	h.PowerLevels(levels)
+	h.GroupPowerLevels(owner, levels)
 	if len(levels) != 1 {
 		t.Errorf("nil hub changed the power levels: %v", levels)
 	}
@@ -77,6 +79,19 @@ func TestPowerLevels(t *testing.T) {
 	for k, v := range want {
 		if got, ok := levels[k]; !ok || got != v {
 			t.Errorf("levels[%s] = %d, %v; want %d", k.Type, got, ok, v)
+		}
+	}
+}
+
+// A group portal's entries come with the info sync of a user of group calls, else never (D83).
+func TestGroupPowerLevels(t *testing.T) {
+	cfg := groupCalls(true)
+	cfg.Enabled = true
+	h := New(waNet, cfg, Deps{}, zerolog.Nop())
+	for user, want := range map[id.UserID]map[event.Type]int{owner: groupLevels, carol: {}} {
+		levels := map[event.Type]int{}
+		if h.GroupPowerLevels(user, levels); !maps.Equal(levels, want) {
+			t.Errorf("%s: %v, want %v", user, levels, want)
 		}
 	}
 }

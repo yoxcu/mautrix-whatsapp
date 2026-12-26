@@ -133,7 +133,7 @@ var (
 		rtc.CallMemberEventType:                              0,
 		{Type: "m.call.member", Class: event.StateEventType}: 0,
 	}
-	// groupLevels are a group portal's, written at its first bridged call (m8-plan D57):
+	// groupLevels are a group portal's, for GroupPowerLevels and its first bridged call (m8-plan D57):
 	// callLevels, and your decline of the bot's ring at 0, which an announcement group
 	// (events_default 50) refuses otherwise. DM portals keep callLevels alone.
 	groupLevels = func() map[event.Type]int {
@@ -406,6 +406,15 @@ func (h *Hub) PowerLevels(events map[event.Type]int) {
 	}
 	for t, level := range callLevels {
 		events[t] = level
+	}
+}
+
+// GroupPowerLevels is PowerLevels for a group portal that a login of owner's syncs: groupLevels
+// for a user of group calls, so that the call button works before the first call (D83), and
+// nothing for anybody else.
+func (h *Hub) GroupPowerLevels(owner id.UserID, events map[event.Type]int) {
+	if h != nil && h.cfg.groupCalls(owner) {
+		maps.Copy(events, groupLevels)
 	}
 }
 

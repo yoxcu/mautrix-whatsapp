@@ -55,9 +55,15 @@ type person struct {
 	filming types.JID // the device whose frames the camera shows
 	filmed  time.Time // its last frame
 	other   bool      // another device's frames were dropped: logged
-	// held is how each of their devices is held, by its number: the last orientation its
-	// stanzas gave. The camera's is the filming device's.
-	held map[uint16]int
+	// said is what each of their devices' stanzas said last, by its number. The camera
+	// follows the filming device's.
+	said map[uint16]said
+}
+
+// said is a device's own word about its camera.
+type said struct {
+	orientation int  // -1: none
+	off         bool // it is off
 }
 
 var (
@@ -139,7 +145,7 @@ func (p *people) account(jids ...types.JID) *person {
 	if who == nil {
 		n := len(p.list) + 1
 		who = &person{p: p, number: n, camera: newCamera(p.request, p.log.With().Int("person", n).Logger()),
-			voice: newVoice(p.rx), held: map[uint16]int{}}
+			voice: newVoice(p.rx), said: map[uint16]said{}}
 		if len(names) > 0 {
 			who.id = names[0].String() // the LID, if one is known
 		}
@@ -183,18 +189,19 @@ func (p *people) packet(f meowcaller.ParticipantAudioFrame) {
 // until it has been off, by when bridge's cameras have ended the first's showing: the
 // other's starts at a key frame.
 func (p *people) video(now time.Time, f meowcaller.ParticipantVideoFrame) {
-	who, taken := p.films(now, f)
+	who, on := p.films(now, f)
 	if who == nil {
 		return
 	}
-	if taken { // the first device's off must not hide the other's picture
+	if on { // another device's off must not hide this one's picture
 		who.camera.out.SetVideoActive(true)
 	}
 	who.camera.frame(now, f)
 }
 
-// films is who f shows, nil if it goes nowhere; taken: from now on instead of another device.
-func (p *people) films(now time.Time, f meowcaller.ParticipantVideoFrame) (who *person, taken bool) {
+// films is who f shows, nil if it goes nowhere; on: its device starts to film, or does again
+// after a pause, and did not say that its camera is off.
+func (p *people) films(now time.Time, f meowcaller.ParticipantVideoFrame) (who *person, on bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.over {
@@ -204,23 +211,27 @@ func (p *people) films(now time.Time, f meowcaller.ParticipantVideoFrame) (who *
 	if who.self {
 		return nil, false
 	}
-	if f.Device != who.filming {
-		if who.shows(now) {
-			if !who.other {
-				who.other = true
-				who.camera.log.Info().Msg("a person sends the cameras of two devices: only the first is shown")
-			}
-			return nil, false
+	if shows := who.shows(now); shows && f.Device != who.filming {
+		if !who.other {
+			who.other = true
+			who.camera.log.Info().Msg("a person sends the cameras of two devices: only the first is shown")
 		}
-		taken = !who.filming.IsEmpty()
-		o, ok := who.held[f.Device.Device]
-		if !ok {
-			o = -1
-		}
-		who.camera.turn(o)
+		return nil, false
+	} else if !shows {
+		s := who.word(f.Device)
+		who.camera.turn(s.orientation)
+		on = !s.off
 	}
 	who.filming, who.filmed = f.Device, now
-	return who, taken
+	return who, on
+}
+
+// word is what device said last; p.mu must be held.
+func (who *person) word(device types.JID) said {
+	if s, ok := who.said[device.Device]; ok {
+		return s
+	}
+	return said{orientation: -1}
 }
 
 // shows reports whether the camera shows a device at now; p.mu must be held.
@@ -230,7 +241,7 @@ func (who *person) shows(now time.Time) bool {
 
 // state is a video stanza of a group call at now: how its sender's device is held and
 // whether its camera is on (D82). It goes to that person's camera alone, also before their
-// first frame; a device that is not the one shown only leaves how it is held. It returns
+// first frame; a device that is not the one shown only leaves its word. It returns
 // their number, 0 for a stanza that names nobody of the call's: nobody's camera changes then.
 func (p *people) state(now time.Time, s meowcaller.VideoState) int {
 	p.mu.Lock()
@@ -243,9 +254,14 @@ func (p *people) state(now time.Time, s meowcaller.VideoState) int {
 		p.mu.Unlock()
 		return 0
 	}
+	word := who.word(s.Sender)
 	if s.Orientation >= 0 {
-		who.held[s.Sender.Device] = s.Orientation
+		word.orientation = s.Orientation
 	}
+	if on, known := peerCameraOn(s.Raw); known {
+		word.off = !on
+	}
+	who.said[s.Sender.Device] = word
 	shown := s.Sender.Device == who.filming.Device || !who.shows(now)
 	p.mu.Unlock()
 	if shown { // the switch's sink may take its time: not under p.mu
