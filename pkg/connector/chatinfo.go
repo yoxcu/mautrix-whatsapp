@@ -372,6 +372,7 @@ func (wa *WhatsAppClient) wrapGroupInfo(ctx context.Context, info *types.GroupIn
 		wrapped.Type = ptr.Ptr(database.RoomTypeSpace)
 	} else {
 		wrapped.Type = ptr.Ptr(database.RoomTypeDefault)
+		wa.Main.calls.GroupPowerLevels(wa.UserLogin.UserMXID, wrapped.Members.PowerLevels.Events) // wa-rtc-bridge
 	}
 	return wrapped
 }

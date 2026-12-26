@@ -546,6 +546,7 @@ func TestNilHubHooks(t *testing.T) {
 	wa := &WhatsAppConnector{}
 	events := map[event.Type]int{}
 	wa.calls.PowerLevels(events)
+	wa.calls.GroupPowerLevels(bob, events)
 	if len(events) != 0 || wa.calls.Bridged("login", "call") {
 		t.Error("a nil hub changed the power levels or claims a call")
 	}
@@ -994,6 +995,39 @@ func TestGroupCallCommandGlue(t *testing.T) {
 			f := newResolverFixture(t, portal.Config{Enabled: true, GroupCalls: portal.GroupCalls{Users: tc.users}})
 			if got := f.wa.calls.CallCommand(ctx, tc.room, tc.sender, nil); got != tc.want {
 				t.Errorf("reply %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestGroupInfoPowerLevels: a group's info sync allows call memberships for a user of group
+// calls (D83), so that Element's call button works there before the first call; for others, in
+// a community's space and with calls disabled it is upstream's.
+func TestGroupInfoPowerLevels(t *testing.T) {
+	ctx := context.Background()
+	member := event.Type{Type: "org.matrix.msc3401.call.member", Class: event.StateEventType}
+	for _, tc := range []struct {
+		name            string
+		enabled, listed bool
+		space           bool
+		want            bool
+	}{
+		{"listed", true, true, false, true},
+		{"not listed", true, false, false, false},
+		{"a community", true, true, true, false},
+		{"calls disabled", false, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := portal.Config{Enabled: tc.enabled}
+			if tc.listed {
+				cfg.GroupCalls.Users = []id.UserID{bob}
+			}
+			f := newResolverFixture(t, cfg)
+			w := f.wa.Bridge.GetCachedUserLoginByID(f.bob).Client.(*WhatsAppClient)
+			info := &types.GroupInfo{JID: f.group, GroupParent: types.GroupParent{IsParent: tc.space}}
+			levels := w.wrapGroupInfo(ctx, info).Members.PowerLevels
+			if level, ok := levels.Events[member]; ok != tc.want || level != 0 || *levels.StateDefault != nobodyPL {
+				t.Errorf("call.member at %d, %v; want an entry: %v", level, ok, tc.want)
 			}
 		})
 	}
