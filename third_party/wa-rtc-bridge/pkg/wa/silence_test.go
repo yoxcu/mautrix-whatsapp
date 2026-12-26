@@ -94,10 +94,6 @@ func TestWatchdogWithTiles(t *testing.T) {
 				}
 				seq := uint16(0)
 				say := func() {
-					if !tc.group {
-						f.sink.WriteFrame(level60(0.1))
-						return
-					}
 					seq++
 					f.onVoice(meowcaller.ParticipantAudioFrame{Sender: member.ToNonAD(), Device: member,
 						SequenceNumber: seq, PCM: level60(0.1)})

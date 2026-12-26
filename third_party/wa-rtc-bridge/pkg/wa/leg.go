@@ -27,7 +27,7 @@ func (c RingConfig) new() *media.Ring {
 
 // Leg is a WhatsApp call as a bridge.Leg: a 1:1 call, or a group call, placed by us
 // (DialGroup) or by others (NewLeg), whose audio is one voice per member (people.go). meowcaller pushes
-// received audio into a ring (from its relay goroutine) and pulls outbound audio from a
+// received audio into rings (voice.go; from its relay goroutine) and pulls outbound audio from a
 // Switch set by Play (on its 60 ms ticker); both sides stay non-blocking.
 // It is also the call's bridge.VideoSource (video.go) and bridge.VideoTarget (send.go),
 // and the only sender of its video stanzas; it reads the call's group roster (group.go).
@@ -35,9 +35,9 @@ type Leg struct {
 	call     control
 	id       string // its call ID; "" in tests
 	log      zerolog.Logger
-	ring     RingConfig  // of rx and of each member's device
-	rx       *media.Ring // a 1:1 call's received audio; unused in a group call
-	people   *people     // whose voices AudioOut mixes; nil for a DM portal's call
+	ring     RingConfig // of each device we hear
+	rx       *voice     // a 1:1 call's received audio; unused in a group call
+	people   *people    // whose voices AudioOut mixes; nil for a DM portal's call
 	tx       media.Switch
 	src      *sourceAdapter // meowcaller's view of tx; counts the pulls
 	ready    chan struct{}
@@ -95,7 +95,6 @@ type control interface {
 	RequestPeerKeyframe() error
 	RequestParticipantKeyframe(ssrc uint32) error
 	SendVideoWithDuration(accessUnit []byte, duration time.Duration) error
-	Receive(sink meowcaller.AudioSink)
 	OnParticipantAudio(fn func(meowcaller.ParticipantAudioFrame))
 	SetMediaPaused(paused bool)
 }
@@ -149,7 +148,7 @@ func newLeg(call control, rx RingConfig, log zerolog.Logger) *Leg {
 		call:     call,
 		log:      log,
 		ring:     rx,
-		rx:       rx.new(),
+		rx:       newVoice(rx),
 		ready:    make(chan struct{}),
 		accepted: make(chan struct{}),
 		done:     make(chan struct{}),
@@ -164,14 +163,17 @@ func newLeg(call control, rx RingConfig, log zerolog.Logger) *Leg {
 	return l
 }
 
-// receive takes the call's audio: a 1:1 call's into rx, a group call's to its people,
-// without meowcaller's mixer, which has no other sink.
-func (l *Leg) receive() {
+// receive takes the call's audio, packet by packet: meowcaller's own playout and mixer have
+// no sink (D80).
+func (l *Leg) receive() { l.call.OnParticipantAudio(l.packet) }
+
+// packet puts f into rx, or in a group call to its people.
+func (l *Leg) packet(f meowcaller.ParticipantAudioFrame) {
 	if l.group {
-		l.call.OnParticipantAudio(l.people.packet)
+		l.people.packet(f)
 		return
 	}
-	l.call.Receive(sinkAdapter{l.rx})
+	l.rx.packet(f)
 }
 
 // mediaReady is meowcaller's OnReady (once media flows; at now): Ready closes, a video
@@ -288,11 +290,8 @@ func (l *Leg) Done() <-chan struct{} { return l.done }
 // fn, besides AudioOut (meowcaller's OnParticipantAudio: on its relay goroutine, so fn must
 // not block). wa-test -dial-group's table per person reads it.
 func (l *Leg) OnParticipantAudio(fn func(meowcaller.ParticipantAudioFrame)) {
-	if l.group { // whose people have meowcaller's one callback
-		voice := fn
-		fn = func(f meowcaller.ParticipantAudioFrame) { l.people.packet(f); voice(f) }
-	}
-	l.call.OnParticipantAudio(fn)
+	// meowcaller has one callback.
+	l.call.OnParticipantAudio(func(f meowcaller.ParticipantAudioFrame) { l.packet(f); fn(f) })
 }
 
 // EndReason is meowcaller's reason ("hangup", "rejected", the peer's terminate reason
@@ -319,10 +318,10 @@ func (l *Leg) Hangup(reason string) {
 	}
 }
 
-// Stats returns the rx ring counters, in a group call of everyone's rings, and the tx
+// Stats returns the counters of the rx rings, in a group call everyone's, and the tx
 // pull counters (see sourceAdapter) since the previous call.
 func (l *Leg) Stats() (rx, tx media.RingStats) {
-	rx = l.rx.Take()
+	rx = l.rx.stats()
 	if l.people != nil {
 		rx = rx.Add(l.people.stats())
 	}
@@ -407,13 +406,6 @@ func (l *Leg) finish(reason string) {
 		onDone()
 	}
 }
-
-// sinkAdapter feeds meowcaller's decoded inbound frames (16 kHz, variable length)
-// into a media.Sink.
-type sinkAdapter struct{ sink media.Sink }
-
-func (a sinkAdapter) WriteFrame(f []float32) error { a.sink.WritePCM(f); return nil }
-func (a sinkAdapter) Close() error                 { return nil }
 
 // sourceAdapter gives meowcaller exactly the 960-sample frames it needs, or nil for
 // silence. meowcaller encodes the frame before the next call, so one buffer suffices.

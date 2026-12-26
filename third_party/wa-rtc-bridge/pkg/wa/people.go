@@ -14,21 +14,10 @@ import (
 )
 
 // The people of a call from a group portal (m8b-plan sections 3 and 4.2), one voice and one camera each. A group
-// call's come from meowcaller's OnParticipantAudio, one ring per device; the 1:1 call to a
+// call's come from meowcaller's OnParticipantAudio, one voice each; the 1:1 call to a
 // group's one other member (m8-plan D51) has one person, whose voice is the whole call's
 // audio: meowcaller may name the answering device by phone number, and someone the member
 // adds is in its mix (D59). A DM portal's call has no people.
-
-// seqRestart is how far a sequence number must jump back to be a restarted sender rather
-// than a late packet (RFC 3550's MAX_MISORDER).
-const seqRestart = 100
-
-// LatePacket reports whether an audio packet numbered seq comes late or repeated after
-// one numbered last of the same device; OnParticipantAudio delivers those too.
-func LatePacket(last, seq uint16) bool {
-	step := int16(seq - last)
-	return step > -seqRestart && step <= 0
-}
 
 // people is a Leg's bridge.People. Its lock is taken before a mixer's and never by a
 // reader, so the pullers of the voices do not wait for it.
@@ -45,9 +34,7 @@ type people struct {
 	accounts map[types.JID]*person // by each JID, without its device, that named them
 	decided  bool                  // a roster named a connected device: rosters alone say who is connected
 	over     bool                  // the call ended: nobody is connected any more
-	gone     media.RingStats       // of the rings dropped since the last stats
 	heard    int                   // people heard at least once
-	late     int                   // late or repeated packets, dropped
 }
 
 // person is one account, a bridge.Person. The people's lock guards it, but for the camera,
@@ -59,19 +46,11 @@ type person struct {
 	self      bool // our own account on another device: not a person of the call, and not heard
 	connected bool
 	heard     bool
-	voice     *media.Mixer // of their devices
-	devices   map[types.JID]*voiceDevice
+	voice     *voice
 	leave     func() // takes voice out of AudioOut; nil while taken
 
 	filming types.JID // the device whose frames the camera shows
 	filmed  time.Time // its last frame
-}
-
-// voiceDevice is one device's audio.
-type voiceDevice struct {
-	ring   *media.Ring
-	remove func() // out of the person's voice
-	seq    uint16 // the last packet's
 }
 
 var (
@@ -149,7 +128,7 @@ func (p *people) account(jids ...types.JID) *person {
 		}
 	}
 	if who == nil {
-		who = &person{p: p, camera: newCamera(p.request, p.log), voice: media.NewMixer(), devices: map[types.JID]*voiceDevice{}}
+		who = &person{p: p, camera: newCamera(p.request, p.log), voice: newVoice(p.rx)}
 		if len(names) > 0 {
 			who.id = names[0].String() // the LID, if one is known
 		}
@@ -175,17 +154,9 @@ func (p *people) packet(f meowcaller.ParticipantAudioFrame) {
 	if who.self {
 		return
 	}
-	d := who.devices[f.Device]
-	if d == nil {
-		d = &voiceDevice{ring: p.rx.new()}
-		d.remove = who.voice.Add(d.ring)
-		who.devices[f.Device] = d
-	} else if LatePacket(d.seq, f.SequenceNumber) {
-		p.late++
+	if !who.voice.packet(f) {
 		return
 	}
-	d.seq = f.SequenceNumber
-	d.ring.WritePCM(f.PCM)
 	if !who.heard {
 		who.heard = true
 		p.heard++
@@ -272,11 +243,13 @@ func (p *people) end() {
 		return
 	}
 	p.over = true
+	late := 0
 	for _, who := range p.list {
 		p.connect(who, false)
+		late += who.voice.dropped()
 	}
 	if p.heard > 0 {
-		p.log.Info().Int("people", p.heard).Int("late_packets", p.late).Msg("whatsapp group call audio")
+		p.log.Info().Int("people", p.heard).Int("late_packets", late).Msg("whatsapp group call audio")
 	}
 }
 
@@ -288,12 +261,7 @@ func (p *people) connect(who *person, on bool) {
 	}
 	who.connected = on
 	if !on {
-		for _, d := range who.devices {
-			d.remove()
-			p.gone = p.gone.Add(d.ring.Take())
-		}
-		p.gone.Fill = 0
-		clear(who.devices)
+		who.voice.drop()
 	}
 	select {
 	case p.changed <- struct{}{}:
@@ -306,12 +274,9 @@ func (p *people) connect(who *person, on bool) {
 func (p *people) stats() media.RingStats {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	s := p.gone
-	p.gone = media.RingStats{}
+	var s media.RingStats
 	for _, who := range p.list {
-		for _, d := range who.devices {
-			s = s.Add(d.ring.Take())
-		}
+		s = s.Add(who.voice.stats())
 	}
 	return s
 }

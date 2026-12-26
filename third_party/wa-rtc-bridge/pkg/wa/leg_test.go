@@ -16,14 +16,11 @@ import (
 	"wa-rtc-bridge/pkg/media"
 )
 
-// The adapters must satisfy meowcaller's contract (design §0): ReadFrame returns
-// exactly FrameSamples or nil (= silence), never blocks; WriteFrame takes any length.
-var (
-	_ meowcaller.AudioSource = (*sourceAdapter)(nil)
-	_ meowcaller.AudioSink   = sinkAdapter{}
-)
+// The adapter must satisfy meowcaller's contract (design §0): ReadFrame returns exactly
+// FrameSamples or nil (= silence), never blocks.
+var _ meowcaller.AudioSource = (*sourceAdapter)(nil)
 
-func TestAdaptersThroughRings(t *testing.T) {
+func TestSourceAdapterThroughRing(t *testing.T) {
 	if meowcaller.FrameSamples != 3*media.FrameSamples || meowcaller.SampleRate != media.SampleRate {
 		t.Fatalf("meowcaller format changed: %d samples at %d Hz", meowcaller.FrameSamples, meowcaller.SampleRate)
 	}
@@ -54,14 +51,6 @@ func TestAdaptersThroughRings(t *testing.T) {
 	if st := src.take(); st != (media.RingStats{}) {
 		t.Fatalf("tx stats not reset: %+v", st)
 	}
-
-	rx := DefaultRing.new()
-	sink := sinkAdapter{rx}
-	_ = sink.WriteFrame(make([]float32, 1920)) // SplitRed: two frames in one packet
-	_ = sink.WriteFrame(make([]float32, 700))  // aligned to a timestamp gap
-	if st := rx.Take(); st.In != 2620 || st.Writes != 2 {
-		t.Fatalf("rx stats %+v", st)
-	}
 }
 
 // fakeCall stands in for *meowcaller.Call: like meowcaller it reports the end via
@@ -80,7 +69,6 @@ type fakeCall struct {
 	onEnd       func(reason string)
 	onKeyframe  func() // the Leg's OnVideoKeyframeRequest
 	onVoice     func(meowcaller.ParticipantAudioFrame)
-	sink        meowcaller.AudioSink        // the Leg's Receive
 	onState     func(meowcaller.VideoState) // the Leg's OnVideoState
 	sendErr     error
 	video       bool          // IsVideo
@@ -148,8 +136,7 @@ func (f *fakeCall) EndLocally(reason string) bool {
 	}
 	return !refused
 }
-func (f *fakeCall) IsVideo() bool                     { return f.video }
-func (f *fakeCall) Receive(sink meowcaller.AudioSink) { f.sink = sink }
+func (f *fakeCall) IsVideo() bool { return f.video }
 func (f *fakeCall) OnParticipantAudio(fn func(meowcaller.ParticipantAudioFrame)) {
 	f.onVoice = fn
 }

@@ -694,21 +694,17 @@ func TestRosterLineNamesNobody(t *testing.T) {
 	}
 }
 
-// OnParticipantAudio passes a member's packet on as meowcaller names it, and leaves
-// AudioOut as it is.
+// OnParticipantAudio passes a packet on as meowcaller names it, besides AudioOut.
 func TestLegParticipantAudio(t *testing.T) {
 	l, f := newFakeLeg()
 	defer l.finish("test over")
-	if f.onVoice != nil {
-		t.Fatal("a Leg nobody asked registers for the members' packets")
-	}
 	var got []meowcaller.ParticipantAudioFrame
 	l.OnParticipantAudio(func(f meowcaller.ParticipantAudioFrame) { got = append(got, f) })
 	f.onVoice(meowcaller.ParticipantAudioFrame{Device: memberLID, SequenceNumber: 7, PCM: []float32{0.5}})
 	if len(got) != 1 || got[0].Device != memberLID || got[0].SequenceNumber != 7 || len(got[0].PCM) != 1 {
 		t.Errorf("got %+v", got)
 	}
-	if rx, _ := l.Stats(); rx.In != 0 {
-		t.Errorf("%d samples in AudioOut", rx.In)
+	if rx, _ := l.Stats(); rx.In != 1 {
+		t.Errorf("%d samples in AudioOut, want 1", rx.In)
 	}
 }

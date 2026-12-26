@@ -426,14 +426,16 @@ func JoinWatching(t testing.TB, url, token, identity string, log zerolog.Logger)
 			}
 		},
 	}}
-	// Two retries: now and then lksdk's single-PeerConnection client fails to apply an
-	// answer ("could not set remote description: … stable->SetRemote(answer)->stable") and
-	// its connect times out; a new room then connects (once in about 25 joins here, and
-	// once twice in a row: m7-plan row S10).
+	// Retries: now and then lksdk's single-PeerConnection client fails to apply an answer
+	// ("could not set remote description: … stable->SetRemote(answer)->stable") and its
+	// connect times out; a new room then connects. Once in about 25 joins of a small room
+	// (m7-plan row S10), about every second one of a room with 31 tiles, three in a row once.
+	// The bridge joins with two PeerConnections (pkg/lk) and never showed it.
 	var err error
-	for try := range 3 {
+	for try := range 10 {
 		s.room = lksdk.NewRoom(cb)
-		if err = s.room.JoinWithToken(url, token, lksdk.WithSinglePeerConnection(), lksdk.WithAutoSubscribe(false)); err == nil {
+		if err = s.room.JoinWithToken(url, token, lksdk.WithSinglePeerConnection(),
+			lksdk.WithAutoSubscribe(false), lksdk.WithConnectTimeout(3*time.Second)); err == nil {
 			break
 		}
 		s.room.Disconnect()

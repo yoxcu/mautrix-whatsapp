@@ -305,13 +305,9 @@ func TestPeopleStats(t *testing.T) {
 	}
 }
 
-// A group call takes its audio from the packets alone: meowcaller's mix has no sink. A
-// second callback (wa-test's table) gets every packet besides the people.
+// A group call takes its audio from the packets. A second callback (wa-test's table) gets every packet besides the people.
 func TestGroupLegAudioSource(t *testing.T) {
 	pt := newPeopleTest(t)
-	if pt.f.sink != nil || pt.f.onVoice == nil {
-		t.Fatalf("sink %v, packets %v", pt.f.sink, pt.f.onVoice != nil)
-	}
 	n := 0
 	pt.l.OnParticipantAudio(func(meowcaller.ParticipantAudioFrame) { n++ })
 	pt.say(deviceOf(memberLID, 1), 0.1)
@@ -328,15 +324,14 @@ func TestPeopleOneMember(t *testing.T) {
 	l, f := newFakeCallLeg(&fakeCall{}, zerolog.New(&logs))
 	l.setMember(memberPN, testLID)
 	l.receive()
-	if f.onVoice != nil || f.sink == nil {
-		t.Fatal("a 1:1 call without meowcaller's playout")
-	}
 	checkConnected(t, l, "ringing", false)
 	l.markAccepted()
 	member := checkConnected(t, l, "accepted", true, memberLID)[0]
+	seq := uint16(0)
 	say := func(level float32) {
 		for range 2 {
-			f.sink.WriteFrame(level60(level))
+			seq++
+			f.onVoice(meowcaller.ParticipantAudioFrame{Sender: memberPN, Device: memberPN, SequenceNumber: seq, PCM: level60(level)})
 		}
 	}
 	say(0.1)
@@ -363,14 +358,14 @@ func TestPeopleOneMember(t *testing.T) {
 	checkConnected(t, l, "an accept after the end", false)
 }
 
-// A DM portal's call has no people, and its audio is the ring meowcaller's playout fills.
+// A DM portal's call has no people, and its audio is the whole call's.
 func TestDMLegHasNoPeople(t *testing.T) {
 	l, f := newFakeLeg()
 	l.receive()
-	if l.People() != nil || l.AudioOut() != media.Source(l.rx) || f.onVoice != nil {
-		t.Fatalf("people %v, AudioOut %T, packets %v", l.People(), l.AudioOut(), f.onVoice != nil)
+	if l.People() != nil || l.AudioOut() != media.Source(l.rx) {
+		t.Fatalf("people %v, AudioOut %T", l.People(), l.AudioOut())
 	}
-	f.sink.WriteFrame(level60(0.1))
+	f.onVoice(meowcaller.ParticipantAudioFrame{Device: memberLID, PCM: level60(0.1)})
 	if rx, _ := l.Stats(); rx.In != meowcaller.FrameSamples {
 		t.Errorf("rx %+v", rx)
 	}
