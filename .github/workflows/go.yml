@@ -4,6 +4,8 @@ on: [push, pull_request]
 
 env:
   GOTOOLCHAIN: local
+  GOEXPERIMENT: jsonv2
+  GOFLAGS: -tags=nolibopusfile # rtc-bridge
 
 jobs:
   lint:
@@ -23,13 +25,14 @@ jobs:
           go-version: ${{ matrix.go-version }}
           cache: true
 
-      - name: Install libolm
-        run: sudo apt-get install libolm-dev libolm3
+      - name: Install libopus # rtc-bridge
+        run: sudo apt-get update && sudo apt-get install -y libopus-dev
 
       - name: Install dependencies
         run: |
           go install golang.org/x/tools/cmd/goimports@latest
           go install honnef.co/go/tools/cmd/staticcheck@latest
+          go install github.com/beeper/pre-commit-go/bridgelint@latest
           export PATH="$HOME/go/bin:$PATH"
 
       - name: Run pre-commit

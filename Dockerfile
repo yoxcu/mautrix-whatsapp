@@ -1,4 +1,4 @@
-FROM golang:1-alpine3.24 AS builder
+FROM golang:1-alpine3.25 AS builder
 
 RUN apk add --no-cache git ca-certificates build-base su-exec olm-dev opus-dev # rtc-bridge
 
@@ -6,7 +6,7 @@ COPY . /build
 WORKDIR /build
 RUN ./build.sh -tags nolibopusfile # rtc-bridge
 
-FROM alpine:3.24
+FROM alpine:3.25
 
 ENV UID=1337 \
     GID=1337

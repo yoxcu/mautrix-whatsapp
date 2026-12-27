@@ -18,7 +18,10 @@ package msgconv
 
 import (
 	"context"
+	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -148,6 +151,26 @@ func TestConvertMediaMessage_CachedPartBody(t *testing.T) {
 	}
 }
 
+func TestConvertMediaMessage_CachedForwardedPartBody(t *testing.T) {
+	cached := &bridgev2.ConvertedMessagePart{
+		Type: event.EventMessage,
+		Content: &event.MessageEventContent{
+			MsgType:  event.MsgImage,
+			Body:     "Old caption",
+			FileName: "image.jpg",
+		},
+	}
+	cached.Content = cached.ToForward().WrapInContent()
+	mc := &MessageConverter{}
+	part, _ := mc.convertMediaMessage(context.Background(), &waE2E.ImageMessage{}, "photo", &types.MessageInfo{}, false, cached)
+	if part.Content.MSC4553Forwarded == nil {
+		t.Fatal("the edited part is no longer a forward")
+	}
+	if inner := part.Content.MSC4553Forwarded.Content; inner.Body != "image.jpg" || inner.FileName != "image.jpg" {
+		t.Errorf("unexpected body %q and filename %q in the forwarded content", inner.Body, inner.FileName)
+	}
+}
+
 func TestConvertAnimatedSticker_Body(t *testing.T) {
 	// A converter that always fails, to check the error notice too.
 	lottie.SetPath("/nonexistent/lottieconverter")
@@ -168,7 +191,7 @@ func TestConvertAnimatedSticker_Body(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			data, err := PackAnimatedSticker([]byte(test.animation))
+			data, err := packTestSticker(t, test.animation)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -190,4 +213,22 @@ func TestConvertAnimatedSticker_Body(t *testing.T) {
 			}
 		})
 	}
+}
+
+// packTestSticker returns a lottie animation in WhatsApp's zip format.
+func packTestSticker(t *testing.T, animation string) ([]byte, error) {
+	t.Helper()
+	file, err := os.Create(filepath.Join(t.TempDir(), "sticker.was"))
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	if _, err = file.WriteString(animation); err != nil {
+		return nil, err
+	} else if _, err = file.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	} else if err = PackAnimatedSticker(file); err != nil {
+		return nil, err
+	}
+	return io.ReadAll(file)
 }
