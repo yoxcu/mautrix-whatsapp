@@ -173,7 +173,7 @@ func (e *e2eEnv) testGroupCall(t *testing.T, x *e2eHub) {
 		t.Fatalf("CallCommand = %q, want %q", got, replyGroupRing)
 	}
 	ring := e.waitRing(t, start)
-	e.checkGroupRing(t, ring)
+	e.checkGroupRing(t, ring, rtc.IntentAudio)
 	tl := e.timeline(t, g.ID, start)
 	botKey := rtc.StateKey(e.botID, BotDevice, "10")
 	pl := slices.IndexFunc(tl, func(evt *event.Event) bool {
@@ -290,14 +290,14 @@ func (e *e2eEnv) testGroupCall(t *testing.T, x *e2eHub) {
 	time.Sleep(e2ePause)
 }
 
-// checkGroupRing: the bot rings bob alone (m8-plan D46) with a voice ring and Synapse's
-// msc4075 push actions.
-func (e *e2eEnv) checkGroupRing(t *testing.T, r e2eRing) {
+// checkGroupRing: the bot rings bob alone (m8-plan D46) with a ring of intent and
+// Synapse's msc4075 push actions.
+func (e *e2eEnv) checkGroupRing(t *testing.T, r e2eRing, intent rtc.Intent) {
 	t.Helper()
 	mentions, _ := r.Content["m.mentions"].(map[string]any)
 	if r.Sender != e.botID || !reflect.DeepEqual(mentions["user_ids"], []any{string(e.human.UserID)}) ||
-		r.Content["notification_type"] != "ring" || r.Content["m.call.intent"] != "audio" {
-		t.Errorf("ring from %s: %v; want the bot ringing bob only, voice", r.Sender, r.Content)
+		r.Content["notification_type"] != "ring" || r.Content["m.call.intent"] != string(intent) {
+		t.Errorf("ring from %s: %v; want the bot ringing bob only, %s", r.Sender, r.Content, intent)
 	}
 	wantActions := []any{"notify", map[string]any{"set_tweak": "sound", "value": "ring"}}
 	if !reflect.DeepEqual(r.Actions, wantActions) {
@@ -497,7 +497,7 @@ func (e *e2eEnv) testGroupInCall(t *testing.T, x *e2eHub) {
 		t.Fatalf("CallCommand with alice in the call = %q, want %q", got, replyGroupRing)
 	}
 	ring := e.waitRing(t, second)
-	e.checkGroupRing(t, ring)
+	e.checkGroupRing(t, ring, rtc.IntentAudio)
 	time.Sleep(4 * time.Second)
 	if e.notified(t, e.second, ring.ID) {
 		t.Error("alice's /notifications list the ring")

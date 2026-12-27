@@ -56,7 +56,8 @@ func TestE2EOffer(t *testing.T) {
 	t.Run("rung out, a late answer, !wa call after it", func(t *testing.T) { e.testOfferRungOut(t, x) })
 	t.Run("offered again: answered; the call ends; another one while you are still in Element's",
 		func(t *testing.T) { e.testOfferAgain(t, x) })
-	t.Run("not bridged: video, calls off, a shared portal", func(t *testing.T) { e.testOfferRefused(t, x) })
+	t.Run("a video call of others rings as one", func(t *testing.T) { e.testOfferVideo(t, x) })
+	t.Run("not bridged: calls off, a shared portal", func(t *testing.T) { e.testOfferRefused(t, x) })
 	t.Run("your connection lost: back in the hold; then for good, and the next call does not ring", func(t *testing.T) {
 		e.testOfferLost(t, x)
 	})
@@ -66,7 +67,7 @@ func TestE2EOffer(t *testing.T) {
 	t.Run("not listed", func(t *testing.T) {
 		e.groupCalls = GroupCalls{}
 		x := e.newHub(t, e.as.NewMautrixClient, nil, nil)
-		e.offerRefused(t, x, "E2E-O-UNLISTED", false, "group calls are not switched on for this account")
+		e.offerRefused(t, x, "E2E-O-UNLISTED", "group calls are not switched on for this account")
 		x.h.Detach(x.l.key)
 	})
 	t.Run("the log rule", func(t *testing.T) { e.testGroupLogRule(t, x, start) })
@@ -87,21 +88,25 @@ func (e *e2eEnv) offerLeg(members, in int) *e2eLeg {
 // the call.
 func (e *e2eEnv) offerCall(t *testing.T, x *e2eHub, callID string, members, in int) *tilesRun {
 	t.Helper()
-	r, _ := e.offerRing(t, x, callID, members, in)
+	r, _ := e.offerRing(t, x, callID, false, members, in)
 	return r
 }
 
-func (e *e2eEnv) offerRing(t *testing.T, x *e2eHub, callID string, members, in int) (*tilesRun, e2eRing) {
+func (e *e2eEnv) offerRing(t *testing.T, x *e2eHub, callID string, video bool, members, in int) (*tilesRun, e2eRing) {
 	t.Helper()
 	leg := e.offerLeg(members, in)
 	r := &tilesRun{e: e, x: x, start: time.Now(), leg: leg, people: leg.people.all}
-	x.offerLeg(t, callID, e2eGroupJID, false, leg)
+	x.offerLeg(t, callID, e2eGroupJID, video, leg)
 	if !x.h.Bridged(loginA, callID) {
 		t.Fatal("not recorded as bridged")
 	}
 	ring := e.waitRing(t, r.start)
 	t.Logf("MEASURED bob is rung %v after the offer", time.Since(r.start).Round(10*time.Millisecond))
-	e.checkGroupRing(t, ring)
+	intent := rtc.IntentAudio
+	if video { // as group video is on here (newTilesEnv)
+		intent = rtc.IntentVideo
+	}
+	e.checkGroupRing(t, ring, intent)
 	r.onlyTheBot(t)
 	return r, ring
 }
@@ -213,7 +218,7 @@ func (e *e2eEnv) testOfferAnswered(t *testing.T, x *e2eHub) {
 // testOfferUnanswered: end ends the ring; the notice begins with want, and WhatsApp was told
 // told.
 func (e *e2eEnv) testOfferUnanswered(t *testing.T, x *e2eHub, callID, want string, told []string, end func(*tilesRun, e2eRing)) {
-	r, ring := e.offerRing(t, x, callID, 3, 1)
+	r, ring := e.offerRing(t, x, callID, false, 3, 1)
 	time.Sleep(time.Second)
 	end(r, ring)
 	x.idle(t, e.rooms["G"].ID, 15*time.Second)
@@ -346,24 +351,38 @@ func (e *e2eEnv) notRung(t *testing.T, x *e2eHub, start time.Time, leg *e2eLeg, 
 	}
 }
 
+// testOfferVideo (D84): a video call that others start is bridged, with a video ring.
+func (e *e2eEnv) testOfferVideo(t *testing.T, x *e2eHub) {
+	r, ring := e.offerRing(t, x, "E2E-O-VIDEO", true, 3, 1)
+	if line := e.lastLine(t, "incoming call: bridging it into the portal"); line["video"] != true || line["people_video_mode"] != "call" {
+		t.Errorf("offer line %v", line)
+	}
+	e.decline(t, e.rooms["G"].ID, ring.ID)
+	x.idle(t, e.rooms["G"].ID, 15*time.Second)
+	if got := r.told(); !slices.Equal(got, []string{"reject"}) {
+		t.Errorf("WhatsApp was told %q", got)
+	}
+	r.ended(t, "Declined WhatsApp call from "+e2eGroupName)
+	time.Sleep(e2ePause)
+}
+
 func (e *e2eEnv) testOfferRefused(t *testing.T, x *e2eHub) {
-	e.offerRefused(t, x, "E2E-O-VIDEO", true, "a group video call")
 	e.res.mu.Lock()
 	e.res.inboundErr = ErrSharedPortal
 	e.res.mu.Unlock()
-	e.offerRefused(t, x, "E2E-O-SHARED", false, ErrSharedPortal.Error())
+	e.offerRefused(t, x, "E2E-O-SHARED", ErrSharedPortal.Error())
 	e.res.mu.Lock()
 	e.res.inboundErr = nil
 	e.res.mu.Unlock()
 	e.setting(t, x, "off")
-	e.offerRefused(t, x, "E2E-O-OFF", false, "calls are off for this account")
+	e.offerRefused(t, x, "E2E-O-OFF", "calls are off for this account")
 }
 
 // offerRefused: a call that is not bridged leaves G and WhatsApp alone, and one line.
-func (e *e2eEnv) offerRefused(t *testing.T, x *e2eHub, callID string, video bool, why string) {
+func (e *e2eEnv) offerRefused(t *testing.T, x *e2eHub, callID, why string) {
 	t.Helper()
 	leg, start := e.offerLeg(3, 1), time.Now()
-	x.offerLeg(t, callID, e2eGroupJID, video, leg)
+	x.offerLeg(t, callID, e2eGroupJID, false, leg)
 	if x.h.Bridged(loginA, callID) {
 		t.Errorf("%s: bridged", callID)
 	}
