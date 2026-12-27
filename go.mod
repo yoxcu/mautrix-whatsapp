@@ -11,6 +11,7 @@ require (
 	github.com/lib/pq v1.12.3
 	github.com/rs/zerolog v1.35.1
 	github.com/tidwall/gjson v1.20.0
+	github.com/yoxcu/rtc-bridge v0.1.0
 	github.com/yuin/goldmark v1.8.6
 	go.mau.fi/util v0.11.0
 	go.mau.fi/webp v0.3.0
@@ -21,7 +22,6 @@ require (
 	google.golang.org/protobuf v1.36.12
 	gopkg.in/yaml.v3 v3.0.1
 	maunium.net/go/mautrix v0.32.1-0.20261028161347-0907c3c7611e
-	wa-rtc-bridge v0.0.0
 )
 
 require (
@@ -122,7 +122,4 @@ require (
 	maunium.net/go/mauflag v1.0.0 // indirect
 )
 
-replace (
-	github.com/purpshell/meowcaller => ./third_party/wa-rtc-bridge/third_party/meowcaller
-	wa-rtc-bridge => ./third_party/wa-rtc-bridge
-)
+replace github.com/purpshell/meowcaller => github.com/yoxcu/meowcaller v0.0.0-20261227002921-843d26aeb78e

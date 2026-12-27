@@ -219,6 +219,10 @@ github.com/vektah/gqlparser/v2 v2.5.27 h1:RHPD3JOplpk5mP5JGX8RKZkt2/Vwj/PZv0HxTd
 github.com/vektah/gqlparser/v2 v2.5.27/go.mod h1:D1/VCZtV3LPnQrcPBeR/q5jkSQIPti0uYCP/RI0gIeo=
 github.com/wlynxg/anet v0.0.5 h1:J3VJGi1gvo0JwZ/P1/Yc/8p63SoW98B5dHkYDmpgvvU=
 github.com/wlynxg/anet v0.0.5/go.mod h1:eay5PRQr7fIVAMbTbchTnO9gG65Hg/uYGdc7mguHxoA=
+github.com/yoxcu/meowcaller v0.0.0-20261227002921-843d26aeb78e h1:aAdl+idhKxZBQAZjAv5z36iMIl8DKmt77AMre+zwCqQ=
+github.com/yoxcu/meowcaller v0.0.0-20261227002921-843d26aeb78e/go.mod h1:WXkvRLp19XXGLrWhUh4DOgWh36wtbRjL4X+K3LXfnKw=
+github.com/yoxcu/rtc-bridge v0.1.0 h1:xZfDoxY8bIddbotEy/fLPN7XeBevLxYNIdayODjGqyw=
+github.com/yoxcu/rtc-bridge v0.1.0/go.mod h1:/KXcf5IJ24GGIu84O7OGLcLgnY7/UU/girf+a4IV6HU=
 github.com/yuin/goldmark v1.8.6 h1:d0VcaP1sx9GkFVkoW+KtggpGi2KZ965i14b0+bDQST4=
 github.com/yuin/goldmark v1.8.6/go.mod h1:ip/1k0VRfGynBgxOz0yCqHrbZXhcjxyuS66Brc7iBKg=
 github.com/zeebo/assert v1.3.0 h1:g7C04CbJuIDKNPFHmsk4hwZDO5O+kntRxzaUoNXj+IQ=

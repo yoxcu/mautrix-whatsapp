@@ -76,7 +76,7 @@ type Config struct {
 
 		BackwardsOnDemand bool `yaml:"backwards_on_demand"`
 	} `yaml:"history_sync"`
-	Calls callConfig `yaml:"calls"` // wa-rtc-bridge
+	Calls callConfig `yaml:"calls"` // rtc-bridge
 
 	displaynameTemplate *template.Template `yaml:"-"`
 }
@@ -151,7 +151,7 @@ func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.Int, "history_sync", "media_requests", "request_local_time")
 	helper.Copy(up.Int, "history_sync", "media_requests", "max_async_handle")
 	helper.Copy(up.Bool, "history_sync", "backwards_on_demand")
-	upgradeCallsConfig(helper) // wa-rtc-bridge
+	upgradeCallsConfig(helper) // rtc-bridge
 }
 
 type DisplaynameParams struct {

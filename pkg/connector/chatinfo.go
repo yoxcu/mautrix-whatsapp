@@ -196,7 +196,7 @@ func (wa *WhatsAppClient) wrapDMInfo(ctx context.Context, jid types.JID) *bridge
 		},
 		ExcludeChangesFromTimeline: true,
 	}
-	wa.Main.calls.PowerLevels(info.Members.PowerLevels.Events) // wa-rtc-bridge
+	wa.Main.calls.PowerLevels(info.Members.PowerLevels.Events) // rtc-bridge
 	var err error
 	info.UserBlocked, err = wa.isUserBlocked(ctx, jid)
 	if err != nil {
@@ -372,7 +372,7 @@ func (wa *WhatsAppClient) wrapGroupInfo(ctx context.Context, info *types.GroupIn
 		wrapped.Type = ptr.Ptr(database.RoomTypeSpace)
 	} else {
 		wrapped.Type = ptr.Ptr(database.RoomTypeDefault)
-		wa.Main.calls.GroupPowerLevels(wa.UserLogin.UserMXID, wrapped.Members.PowerLevels.Events) // wa-rtc-bridge
+		wa.Main.calls.GroupPowerLevels(wa.UserLogin.UserMXID, wrapped.Members.PowerLevels.Events) // rtc-bridge
 	}
 	return wrapped
 }

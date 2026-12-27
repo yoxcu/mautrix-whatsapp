@@ -1,5 +1,5 @@
 // mautrix-whatsapp - A Matrix-WhatsApp puppeting bridge.
-// Copyright (C) 2026 The wa-rtc-bridge authors
+// Copyright (C) 2026 The rtc-bridge authors
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Affero General Public License as published by
@@ -16,12 +16,12 @@
 
 package connector
 
-// The glue between mautrix-whatsapp and wa-rtc-bridge's call layer (pkg/portal), which
+// The glue between mautrix-whatsapp and rtc-bridge's call layer (pkg/portal), which
 // bridges 1:1 WhatsApp voice and video calls into the DM portals and, from a group
 // portal's call button (D83) or `call` command, WhatsApp group calls (m8-plan D43-D65), whose people join
 // as their ghosts (m8b-plan), and rings a group portal for one that someone else starts
 // (D76); pkg/waportal is WhatsApp's half of it. Everything here is
-// reached from the one-line hooks tagged "wa-rtc-bridge" in the upstream files; with
+// reached from the one-line hooks tagged "rtc-bridge" in the upstream files; with
 // network.calls.enabled false the hub is nil and every hook does what upstream does.
 
 import (
@@ -42,10 +42,10 @@ import (
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 
-	"wa-rtc-bridge/pkg/bridge"
-	"wa-rtc-bridge/pkg/logid"
-	"wa-rtc-bridge/pkg/portal"
-	"wa-rtc-bridge/pkg/waportal"
+	"github.com/yoxcu/rtc-bridge/pkg/bridge"
+	"github.com/yoxcu/rtc-bridge/pkg/logid"
+	"github.com/yoxcu/rtc-bridge/pkg/portal"
+	"github.com/yoxcu/rtc-bridge/pkg/waportal"
 
 	"go.mau.fi/mautrix-whatsapp/pkg/waid"
 )

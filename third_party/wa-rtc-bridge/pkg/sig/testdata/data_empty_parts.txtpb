@@ -1,6 +1,0 @@
-# proto-message: rtp_data.Message
-# Every part present but empty: present, not absent.
-accepted {}
-hangup {}
-senderStatus {}
-receiverStatus {}

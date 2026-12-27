@@ -1,3 +1,0 @@
-# Written by wa-rtc-bridge's scripts/sync-fork.sh: the synced tree is tracked whole,
-# whatever the fork's ignore rules say (m5-plan §4.6).
-!*
