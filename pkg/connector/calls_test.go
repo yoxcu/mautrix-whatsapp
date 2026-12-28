@@ -293,8 +293,8 @@ func TestCallsHelp(t *testing.T) {
 		"calls a group with your camera (where group video is switched on). For a video call to a contact, use the video call button.\n" +
 		"**calls** [off/voice/video] - Show or change how your WhatsApp calls are bridged: off, voice or " +
 		"video (the default).\n" +
-		"**ring** [_name_] - During a WhatsApp group call: ring someone again who is not in it. Without a name: the only " +
-		"one, or a list.\n\n"
+		"**ring** [_name_] - During a WhatsApp group call: ring again who is not in it. Without a name: everyone. " +
+		"With one: that person; a part of the name is enough, and a small typing error does no harm.\n\n"
 	for _, enabled := range []bool{false, true} {
 		wa, _, _ := testConnector(t, portal.Config{Enabled: enabled}, false)
 		u := testUser(wa)
