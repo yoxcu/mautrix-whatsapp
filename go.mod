@@ -11,7 +11,7 @@ require (
 	github.com/lib/pq v1.12.3
 	github.com/rs/zerolog v1.35.1
 	github.com/tidwall/gjson v1.21.3
-	github.com/yoxcu/rtc-bridge v0.1.1-0.20261228004225-26ef20514dbd
+	github.com/yoxcu/rtc-bridge v0.1.1-0.20261228075544-7fe2c6b8e6de
 	github.com/yuin/goldmark v1.8.8
 	go.mau.fi/util v0.12.0
 	go.mau.fi/webp v0.3.0
