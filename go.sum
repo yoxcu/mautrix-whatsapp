@@ -216,10 +216,10 @@ github.com/vektah/gqlparser/v2 v2.5.27 h1:RHPD3JOplpk5mP5JGX8RKZkt2/Vwj/PZv0HxTd
 github.com/vektah/gqlparser/v2 v2.5.27/go.mod h1:D1/VCZtV3LPnQrcPBeR/q5jkSQIPti0uYCP/RI0gIeo=
 github.com/wlynxg/anet v0.0.5 h1:J3VJGi1gvo0JwZ/P1/Yc/8p63SoW98B5dHkYDmpgvvU=
 github.com/wlynxg/anet v0.0.5/go.mod h1:eay5PRQr7fIVAMbTbchTnO9gG65Hg/uYGdc7mguHxoA=
-github.com/yoxcu/meowcaller v0.0.0-20270101001848-0af2ff5cc8f9 h1:jBRJVY/aVXnkOqhA0N2yR79bVZ2F8Rgxm2ZoL1TFmW8=
-github.com/yoxcu/meowcaller v0.0.0-20270101001848-0af2ff5cc8f9/go.mod h1:6ixeDQTQPJ0ito5HEaxTAFJHxebxiqguCgAILuDLNJw=
-github.com/yoxcu/rtc-bridge v0.1.1-0.20270101001929-6d4a09f6e492 h1:JFccsf/fpLKBOHSJ8s0DgAYgvRFEmA+tX1GCIfIr2cM=
-github.com/yoxcu/rtc-bridge v0.1.1-0.20270101001929-6d4a09f6e492/go.mod h1:8XckJHSil8Lyeqx5m9nuzQ7qC4gqsfIpvSwdHwgjkRw=
+github.com/yoxcu/meowcaller v0.0.0-20270101131535-df5e177a0fca h1:mdvOA6uD8/sMDQVGESF+rYA0wLCqOGARKfiyM3TRi6k=
+github.com/yoxcu/meowcaller v0.0.0-20270101131535-df5e177a0fca/go.mod h1:6ixeDQTQPJ0ito5HEaxTAFJHxebxiqguCgAILuDLNJw=
+github.com/yoxcu/rtc-bridge v0.1.1-0.20270101131550-2eee60bdb67f h1:KkAJw58tQPZrFe6gbS3RBXstQORBoz5+X9mdkKEsbYY=
+github.com/yoxcu/rtc-bridge v0.1.1-0.20270101131550-2eee60bdb67f/go.mod h1:LQKzEGIC4c2snEHH+kayZO+WGe8ybQh/U3V+ZzhtDGU=
 github.com/yuin/goldmark v1.8.8 h1:3d904NfCeRD2QNSLf6VB0NRJlQTiYQZG5rBdaiaA5CI=
 github.com/yuin/goldmark v1.8.8/go.mod h1:ip/1k0VRfGynBgxOz0yCqHrbZXhcjxyuS66Brc7iBKg=
 github.com/zeebo/assert v1.3.0 h1:g7C04CbJuIDKNPFHmsk4hwZDO5O+kntRxzaUoNXj+IQ=
