@@ -11,7 +11,7 @@ require (
 	github.com/lib/pq v1.12.3
 	github.com/rs/zerolog v1.35.1
 	github.com/tidwall/gjson v1.21.3
-	github.com/yoxcu/rtc-bridge v0.1.1-0.20270101181320-0c5dbb8b9670
+	github.com/yoxcu/rtc-bridge v0.1.1-0.20270101214554-ab1796c1b532
 	github.com/yuin/goldmark v1.8.8
 	go.mau.fi/util v0.12.0
 	go.mau.fi/webp v0.3.0
@@ -122,4 +122,6 @@ require (
 	maunium.net/go/mauflag v1.0.0 // indirect
 )
 
-replace github.com/purpshell/meowcaller => github.com/yoxcu/meowcaller v0.0.0-20270101181118-912ef01719a3
+replace github.com/purpshell/meowcaller => github.com/yoxcu/meowcaller v0.0.0-20270101214521-8f51104871a2
+
+replace github.com/pion/sctp => github.com/yoxcu/meowcaller/third_party/sctp v0.0.0-20270101214521-8f51104871a2
